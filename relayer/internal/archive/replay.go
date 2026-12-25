@@ -155,6 +155,9 @@ type ReplayState interface {
 	Orders(ctx context.Context, from uint64, n int) ([]contracts.OrderRecord, error)
 	FalseClaim(ctx context.Context, id uint64) (contracts.FalseClaimRec, bool, error)
 	NextOrderID(ctx context.Context) (uint64, error)
+	// ParkedInfo and Parked are Token's parked balances in the state; Parked is false for a bucket there is not.
+	ParkedInfo(ctx context.Context) (contracts.ParkedInfo, error)
+	Parked(ctx context.Context, bucket uint64) (contracts.ParkedList, bool, error)
 	// NextID is the id the next burn, credit or debit takes in the state.
 	NextID(ctx context.Context, src Source) (uint64, error)
 	// Transactions is how many transactions of the history, the deploy included, the state has seen.
@@ -298,6 +301,26 @@ func (s *replayState) Order(ctx context.Context, id uint64) (contracts.OrderReco
 
 func (s *replayState) FalseClaim(ctx context.Context, id uint64) (contracts.FalseClaimRec, bool, error) {
 	return replayOne(ctx, s, "getFalseClaim", id, contracts.ParseFalseClaims)
+}
+
+func (s *replayState) ParkedInfo(ctx context.Context) (contracts.ParkedInfo, error) {
+	text, err := s.text(ctx, "getParkedInfo")
+	if err != nil {
+		return contracts.ParkedInfo{}, err
+	}
+	return contracts.ParseParkedInfo(text)
+}
+
+func (s *replayState) Parked(ctx context.Context, bucket uint64) (contracts.ParkedList, bool, error) {
+	if bucket > math.MaxInt64 {
+		return contracts.ParkedList{}, false, fmt.Errorf("archive: bucket %d", bucket)
+	}
+	text, err := s.text(ctx, "getParked", credits.VLong(int64(bucket)))
+	if err != nil || text == "" {
+		return contracts.ParkedList{}, false, err
+	}
+	l, err := contracts.ParseParked(text)
+	return l, err == nil, err
 }
 
 func (s *replayState) NewestSnapshot(ctx context.Context) (uint64, error) {

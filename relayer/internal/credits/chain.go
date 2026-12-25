@@ -37,7 +37,7 @@ const (
 	// at most 100 KiB, so no accepted one is over these.
 	maxRowBytes  = 1 << 17 // of the method and the arguments, and of the user fields
 	maxRowValues = 1 << 14 // variants of the arguments, nested ones included
-	maxReturn    = 32      // of a call's answer that is kept
+	maxReturn    = 256     // of a call's answer that is kept: a batch call answers a line for each of 16 entries
 )
 
 // SyncInfo is the node's position.

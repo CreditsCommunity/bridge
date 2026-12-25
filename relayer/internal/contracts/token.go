@@ -347,6 +347,11 @@ func (t *token) ParkedInfo(ctx context.Context) (ParkedInfo, error) {
 	if err != nil {
 		return ParkedInfo{}, err
 	}
+	return ParseParkedInfo(s)
+}
+
+// ParseParkedInfo reads the answer of getParkedInfo.
+func ParseParkedInfo(s string) (ParkedInfo, error) {
 	return parseOne(s, 4, func(r *record, v *ParkedInfo) {
 		v.Buckets, v.Max, v.FirstKept, v.Parked = r.u64(), r.u64(), r.u64(), r.usdc()
 		if v.Buckets > v.Max || v.FirstKept > v.Buckets {
@@ -364,12 +369,13 @@ func (t *token) Parked(ctx context.Context, bucket uint64) (ParkedList, bool, er
 	if err != nil || s == "" {
 		return ParkedList{}, false, err
 	}
-	l, err := parkedList(s)
+	l, err := ParseParked(s)
 	return l, err == nil, err
 }
 
-// parkedList reads the root and, when they are shown, the rows wallet|amount or - of a bucket.
-func parkedList(s string) (ParkedList, error) {
+// ParseParked reads the answer of getParked for a bucket there is: the root and, when they are shown, the rows
+// wallet|amount or -.
+func ParseParked(s string) (ParkedList, error) {
 	l, err := lines(s, parkedRows+1)
 	if err != nil {
 		return ParkedList{}, err

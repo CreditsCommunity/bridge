@@ -173,6 +173,10 @@ var forms = map[string]string{
 	"mint":            "long,String,BigDecimal,BigDecimal,String,String",
 	"reportMintSigs":  "long,String,BigDecimal,BigDecimal,String,String",
 	"closeAccounting": "",
+	// the calls of several certificates (spec 5.4)
+	"relayMany":  "String,String",
+	"mintMany":   "String",
+	"reportMany": "String",
 }
 
 // history reads the calls of the ten contracts as the loops do, and checks the forms of the arguments the loops parse

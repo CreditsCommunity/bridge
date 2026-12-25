@@ -46,6 +46,8 @@ type fakeState struct {
 	LastMs                          int64    // the contract's clock: the latest block time it has seen
 	Periods                         []uint64
 	Words                           [][]uint64
+	// Parked are the buckets made: one for each "park" call, its rows of the wallet of the bucket's number
+	Parked int
 }
 
 func (s *fakeState) keep() {
@@ -94,6 +96,8 @@ func (s *fakeState) run(caller [32]byte, method string, params []*general.Varian
 		return string(p.VByteArray)
 	}
 	switch method {
+	case "park":
+		s.Parked++
 	case "burnForEvm", "burnMany":
 		n := 1
 		if method == "burnMany" {
@@ -205,6 +209,18 @@ func (s *fakeState) get(target cert.Target, method string, params []*general.Var
 	}
 	var out string
 	switch method {
+	case "getParkedInfo":
+		out = fmt.Sprintf("%d|8192|%d|0.000000", s.Parked, max(0, s.Parked-4))
+	case "getParked":
+		if int(id) < s.Parked {
+			out = "0x" + strings.Repeat("ab", 32)
+			if int(id) >= s.Parked-4 {
+				for i := range 256 {
+					k := [32]byte{0: byte(id), 31: byte(i)}
+					out += "\n" + base58.Encode(k[:]) + "|0.020000"
+				}
+			}
+		}
 	case "getBurnsFrom":
 		out = listFrom(s.Burns, id, n, func(r contracts.BurnRecord) uint64 { return r.ID }, burnLine)
 	case "getCreditsFrom":

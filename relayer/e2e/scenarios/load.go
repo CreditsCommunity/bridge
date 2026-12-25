@@ -18,6 +18,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
@@ -120,14 +121,12 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 // measure reads the chain for the times and the node's log for the calls.
 func measure(ctx context.Context, e *harness.Env, logPath string, from int64) (loadReport, error) {
 	out := loadReport{Deposits: loadDeposits}
-	first, mint, err := callTimes(ctx, e, e.Contracts.Mint, func(t credits.ContractTx) bool { return t.Method == "mint" })
+	first, mint, err := callTimes(ctx, e, e.Contracts.Mint, func(t credits.ContractTx) bool { return carries(t, cert.Mint) })
 	if err != nil {
 		return out, err
 	}
-	_, order, err := callTimes(ctx, e, e.Contracts.Token, func(t credits.ContractTx) bool {
-		return t.Method == "relay" && len(t.Params) > 0 && t.Params[0] != nil && t.Params[0].VString != nil &&
-			*t.Params[0].VString == "MintOrder"
-	})
+	_, order, err := callTimes(ctx, e, e.Contracts.Token,
+		func(t credits.ContractTx) bool { return carries(t, cert.MintOrder) })
 	if err != nil {
 		return out, err
 	}
@@ -170,6 +169,12 @@ func measure(ctx context.Context, e *harness.Env, logPath string, from int64) (l
 		return out, fmt.Errorf("the node's log holds %d mints and %d orders", out.Mint.Sent, out.MintOrder.Sent)
 	}
 	return out, lines.Err()
+}
+
+// carries reports that call t was sent with certificates of type ty, alone or in a batch.
+func carries(t credits.ContractTx, ty cert.Type) bool {
+	h := hopsOf(t, "", false)
+	return len(h) > 0 && h[0].kind == ty.Name()
 }
 
 type at struct{ seq, ms int64 }

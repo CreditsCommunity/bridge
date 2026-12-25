@@ -12,6 +12,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
@@ -166,6 +167,10 @@ func (e *Env) evictedOrder(ctx context.Context, id uint64) (*contracts.OrderReco
 func (e *Env) mintBlocks(ctx context.Context, ids []uint64) (map[uint64]int64, error) {
 	out := map[uint64]int64{}
 	offset, short := int64(0), false
+	// the answers of state rows whose call is below what was read: kept while the search goes on from where it stopped
+	if e.mintOffset == 0 || e.mintAnswers == nil || len(e.mintAnswers) > historyPages*orderPage {
+		e.mintAnswers = map[credits.TxID]string{}
+	}
 	read := func(pages int) error {
 		for ; pages > 0 && !short && len(out) < len(ids); pages-- {
 			rows, err := e.Chain.ContractTxs(ctx, e.mintAddress(), offset, orderPage)
@@ -173,12 +178,23 @@ func (e *Env) mintBlocks(ctx context.Context, ids []uint64) (map[uint64]int64, e
 				return fmt.Errorf("loops: history of Mint: %w", err)
 			}
 			for _, r := range rows {
-				if r.Method != "mint" || !r.Succeeded() || len(r.Params) == 0 || r.Params[0] == nil ||
-					r.Params[0].VLong == nil || *r.Params[0].VLong < 0 {
+				// a batch call's answer says which of its entries it applied, and only its state row carries it; that
+				// row is the newer one and is read first
+				if r.Kind == credits.KindState {
+					if r.Success && r.Return != "" {
+						e.mintAnswers[r.StartTx] = r.Return
+					}
 					continue
 				}
-				if id := uint64(*r.Params[0].VLong); slices.Contains(ids, id) {
-					out[id] = r.StateTx.Seq
+				answer := e.mintAnswers[r.ID]
+				delete(e.mintAnswers, r.ID)
+				for _, x := range contracts.AppliedEntries(cert.TargetMint, r, answer) {
+					if x.Type != cert.Mint || x.Report {
+						continue
+					}
+					if id, err := strconv.ParseUint(x.ID, 10, 64); err == nil && slices.Contains(ids, id) {
+						out[id] = r.StateTx.Seq
+					}
 				}
 			}
 			offset += int64(len(rows))

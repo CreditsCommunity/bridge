@@ -65,3 +65,20 @@ func TestTogetherCountsEveryFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A batch call is as many certificates as entries answered applied.
+func TestLandedReadsBatches(t *testing.T) {
+	v := credits.VString
+	call, st := credits.TxID{Seq: 1}, credits.TxID{Seq: 2}
+	rows := []credits.ContractTx{{ID: call, Kind: credits.KindCall, Method: "relayMany", State: credits.StateSuccess,
+		StateTx: st, Params: []*general.Variant{v("Burn"), v("5|0|a#s\n6|0|a#s")}},
+		{ID: st, Kind: credits.KindState, TimeMs: 20, StartTx: call, Return: "applied\norder"}}
+	got, err := landed(rows)
+	if err != nil || len(got["Burn"]) != 1 || got["Burn"]["5"] != 20 {
+		t.Fatalf("%v %v", got, err)
+	}
+	rows = append(rows, relayRow(4, "Burn", "5|0|a", credits.StateSuccess)...)
+	if _, err := landed(rows); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Fatalf("a second record of one burn: %v", err)
+	}
+}

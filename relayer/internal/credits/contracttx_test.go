@@ -207,10 +207,12 @@ func TestSendResultStateID(t *testing.T) {
 
 // A state row carries what the call returned, when it is a short string: the contracts' answers are.
 func TestContractTxReturnValue(t *testing.T) {
-	long := strings.Repeat("x", 33)
+	long := strings.Repeat("x", 257)
 	number := int64(1)
+	// the longest answer of a batch call: a line for each of its 16 entries (spec 5.4)
+	batch := strings.Repeat("signature\n", 15) + "signature"
 	for want, v := range map[string]*general.Variant{
-		"ok 1 0": VString("ok 1 0"), "": nil,
+		"ok 1 0": VString("ok 1 0"), "": nil, batch: VString(batch),
 	} {
 		s := stateRow(2, 1, true)
 		s.Trxn.SmartInfo.VSmartState.ReturnValue = v

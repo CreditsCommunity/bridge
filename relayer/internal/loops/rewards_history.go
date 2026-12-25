@@ -546,6 +546,8 @@ func (r *rwReader) finish(s *rwState) error {
 		calls = append(calls, o.rwCall)
 	}
 	seen := map[credits.TxID]bool{}
+	// the answers of batch calls, from their state rows: newer than the calls, so read first
+	answers := map[credits.TxID]string{}
 	overlap := max(r.rows/10, 1)
 	for offset := int64(0); ; {
 		rows, err := r.page(offset, r.rows)
@@ -557,12 +559,15 @@ func (r *rwReader) finish(s *rwState) error {
 		}
 		deep := false
 		for _, x := range rows {
+			if x.Kind == credits.KindState && x.Success {
+				answers[x.StartTx] = x.Return
+			}
 			if x.ID.Seq <= r.deep {
 				deep = true
 			} else if x.Succeeded() && !seen[x.ID] {
 				seen[x.ID] = true
 				if c, ok := parseCall(x, r.target); ok {
-					c.State = credits.StateSuccess
+					c.State, c.Lines = credits.StateSuccess, answers[x.ID]
 					calls = append(calls, c)
 				}
 			}
@@ -582,6 +587,11 @@ func (r *rwReader) finish(s *rwState) error {
 		if r.target == cert.TargetMint {
 			if c.Method == rwMintMethod {
 				s.Waiting[rwCountMints]++
+			}
+			if c.Method == rwMintBatch {
+				// not told: not counted, and the history does not match the channel until it is read
+				applied, _ := c.entries()
+				s.Waiting[rwCountMints] += uint64(len(applied))
 			}
 			continue
 		}
@@ -638,10 +648,22 @@ func (r *rwReader) drain(s *rwState, seq int64) {
 		if c.StateTx == (credits.TxID{}) && seq-c.ID.Seq <= credits.GiveUpBlocks {
 			break
 		}
-		var minted [32]byte
-		if r.target == cert.TargetMint && c.State == credits.StateSuccess && c.Method == rwMintMethod && c.Args != nil {
-			if minted, r.err = r.e.mintedHash(r.ctx, c.Args, c.Answer == rwApplied); r.err != nil {
-				return
+		// a batch is applied as the calls its answer says it stands for
+		calls, told := []rwCall{c}, true
+		if c.batch() {
+			calls, told = nil, false
+			if c.State == credits.StateSuccess {
+				calls, told = c.entries()
+			}
+		}
+		// every hash is found before anything is applied: a pass that stops here applies the whole call again
+		minted := make([][32]byte, len(calls))
+		for i, one := range calls {
+			if r.target == cert.TargetMint && one.State == credits.StateSuccess && one.Method == rwMintMethod &&
+				one.Args != nil {
+				if minted[i], r.err = r.e.mintedHash(r.ctx, one.Args, one.Answer == rwApplied); r.err != nil {
+					return
+				}
 			}
 		}
 		s.pop()
@@ -649,8 +671,15 @@ func (r *rwReader) drain(s *rwState, seq int64) {
 			continue
 		}
 		if r.target == cert.TargetMint {
-			r.e.mintCall(s, c, minted, r.t0)
-		} else {
+			// a successful call closes the epochs that are due, whatever it applied
+			s.mintClose(c.TimeMs, r.t0)
+			if !told {
+				s.unknownBatch(c, r.t0)
+			}
+			for i, one := range calls {
+				r.e.mintCall(s, one, minted[i], r.t0)
+			}
+		} else if !c.batch() { // no batch is Rewards'
 			rewardsCall(s, c, r.t0)
 		}
 		s.LastMs = max(s.LastMs, c.TimeMs)
@@ -1167,6 +1196,20 @@ func (e *Env) mintSigners(s *rwState, hash [32]byte, sigs [][]byte) (who []strin
 		}
 	}
 	return who
+}
+
+// unknownBatch is a successful batch whose answer does not say what it did: neither the epoch of its time nor those of
+// the mints it names can be rebuilt.
+func (s *rwState) unknownBatch(c rwCall, t0 int64) {
+	s.unreadable(c.TimeMs, t0)
+	for _, a := range c.Batch {
+		if a == nil {
+			continue
+		}
+		if rec := s.Mints[a.ID]; rec != nil {
+			s.Unreadable[rec.Epoch] = true
+		}
+	}
 }
 
 // unreadable marks the Mint epoch of ms as one that cannot be rebuilt.

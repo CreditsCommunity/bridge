@@ -34,6 +34,9 @@ const (
 	FalseClaims Source = publish.SourceFalseClaims
 	Digests     Source = publish.SourceDigests
 	SignerSets  Source = publish.SourceSignerSets
+	// Parked names the replays for the leaves of Token's parked buckets (ParkedRows): no record and nothing of
+	// archive/.
+	Parked Source = "parked"
 )
 
 var (
@@ -44,7 +47,8 @@ var (
 
 // targets is the contract each source is read from.
 var targets = map[Source]cert.Target{Burns: cert.TargetToken, Credits: cert.TargetToken, Debits: cert.TargetExchange,
-	Orders: cert.TargetMint, FalseClaims: cert.TargetCustody, Digests: cert.TargetTally, SignerSets: cert.TargetRegistry}
+	Orders: cert.TargetMint, FalseClaims: cert.TargetCustody, Digests: cert.TargetTally, SignerSets: cert.TargetRegistry,
+	Parked: cert.TargetToken}
 
 func replayed(src Source) bool {
 	switch src {
@@ -230,6 +234,7 @@ type Archive struct {
 	jobs    map[cert.Target]*job
 	pending map[recordKey]replayedRecord
 	wanted  map[Source]time.Time // since when a source waits for a replay that has not given its records
+	parked  parkedRead           // ParkedRows
 
 	alarmMu sync.Mutex
 	alarms  []alarm

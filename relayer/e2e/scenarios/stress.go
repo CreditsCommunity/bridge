@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
-	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -34,6 +34,8 @@ type stressParams struct {
 	Spammers int
 	// Break has as many relayers sign no Burn as leave too few: a wave with withdrawals must then fail
 	Break bool
+	// Wake has a user burn once in each hour the outage waits: Token's lazy work, its hourly snapshot too, then runs
+	Wake bool
 }
 
 func parseStress(s string) (p stressParams, err error) {
@@ -69,6 +71,8 @@ func parseStress(s string) (p stressParams, err error) {
 			p.Burns = v
 		case "break":
 			p.Break = v > 0
+		case "wake":
+			p.Wake = v > 0
 		case "spammers":
 			p.Spammers = v
 		default:
@@ -158,6 +162,17 @@ func (s *stress) getters(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
+	ms, err := s.getterMs(ctx, 21)
+	if err != nil {
+		return "", err
+	}
+	s.e.Facts["quietGetterMs"] = ms
+	return fmt.Sprintf("median ms of a getter on a quiet node: %v", ms), nil
+}
+
+// getterMs is the median of n readings of a getter of four contracts: the state of Mint, Token and Custody grows with every
+// transfer, that of Bonds does not.
+func (s *stress) getterMs(ctx context.Context, n int) (map[string]float64, error) {
 	ten := s.e.Ten
 	ms := map[string]float64{}
 	for _, g := range []struct {
@@ -170,18 +185,17 @@ func (s *stress) getters(ctx context.Context) (string, error) {
 		{"Bonds.Bond", func() error { _, _, err := ten.Bonds.Bond(ctx, s.e.NodeWallet(0)); return err }},
 	} {
 		var took []time.Duration
-		for range 21 {
+		for range n {
 			begun := time.Now()
 			if err := g.get(); err != nil {
-				return "", fmt.Errorf("%s: %w", g.name, err)
+				return nil, fmt.Errorf("%s: %w", g.name, err)
 			}
 			took = append(took, time.Since(begun))
 		}
 		slices.Sort(took)
-		ms[g.name] = float64(took[10].Microseconds()) / 1000
+		ms[g.name] = float64(took[n/2].Microseconds()) / 1000
 	}
-	s.e.Facts["quietGetterMs"] = ms
-	return fmt.Sprintf("median ms of a getter on a quiet node: %v", ms), nil
+	return ms, nil
 }
 
 // stressLoad is a wave for each n: n deposits seen together by relayers that start, then n deposits, n withdrawals and
@@ -299,6 +313,10 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	// far above the node's 1,260 ms the executor is what gave, and the delays are the machine's
 	if last, err := s.e.Credits.Node.Sync(ctx); err == nil && last.LastBlock > first.LastBlock {
 		fact["blockMs"] = stop2.Milliseconds() / (last.LastBlock - first.LastBlock)
+	}
+	// beside the running relayers, which ask the same executor
+	if ms, err := s.getterMs(ctx, 5); err == nil {
+		fact["getterMs"] = ms
 	}
 	if served != nil {
 		stop()

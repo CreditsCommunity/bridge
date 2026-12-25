@@ -12,6 +12,9 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/e2e/rpcproxy"
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -354,18 +357,29 @@ func (s *stress) outage(ctx context.Context) (string, error) {
 	// what Token keeps no more is replayed, and a replayed record holds only once an hourly snapshot taken after it
 	// is certified: the clock has to pass the hour
 	hours := 0
+	var seen []string
+	look := func() { seen = append(seen, s.tokenHour(ctx)) }
+	look()
 	for err = until(ctx, begun.Add(8*time.Minute), "the first burn", recorded(before+1)); err != nil && hours < 4; hours++ {
 		if err := e.Live(ctx, time.Hour, time.Hour, 0); err != nil {
 			return "", err
 		}
+		if s.p.Wake {
+			if _, err := e.BurnForEvm(credits.WithSubject(ctx, "wake"), rich.wallet, least.String(), rich.polygon.Address); err != nil {
+				return "", err
+			}
+			after++
+		}
 		err = until(ctx, time.Now().Add(6*time.Minute), "the first burn", recorded(before+1))
+		look()
 	}
 	if err == nil {
 		err = until(ctx, time.Now().Add(90*time.Minute), "Custody to record every burn", recorded(after))
 	}
 	e.Facts["outage"] = map[string]any{"burns": s.p.Burns, "recorded": int64(held) - int64(before),
-		"seconds": time.Since(begun).Seconds(), "hoursJumped": hours}
+		"seconds": time.Since(begun).Seconds(), "hoursJumped": hours, "token": seen}
 	if err != nil {
+		e.Facts["outageReplay"] = s.replayToken(ctx)
 		return "", fmt.Errorf("%w; Custody stands at %d of %d to %d; %s", err, held, before, after, s.states(ctx))
 	}
 	list, err := s.owedFrom(ctx, before, after)
@@ -381,6 +395,74 @@ func (s *stress) outage(ctx context.Context) (string, error) {
 	s.owed += list
 	return fmt.Sprintf("%d burns asked while no relayer ran, all recorded %s after they came back; the first and the last "+
 		"claimed", s.p.Burns, time.Since(begun).Round(time.Second)), nil
+}
+
+// tokenHour is what a replay of Token is confirmed by: the hours of the snapshots Token serves, beside the clock's.
+func (s *stress) tokenHour(ctx context.Context) string {
+	snaps, err := s.e.Ten.Token.Snapshot(ctx)
+	epoch, err1 := s.e.Ten.Token.Epoch(ctx)
+	var hours []uint64
+	for _, x := range snaps {
+		hours = append(hours, x.Period)
+	}
+	return fmt.Sprintf("clock %d, snapshots %v, epoch %d slot %d (%v)", s.e.Now().UnixMilli()/3_600_000, hours, epoch.Epoch,
+		epoch.Slot, errors.Join(err, err1))
+}
+
+// replayToken replays Token as a relayer does, with the snapshots Token serves now, and tells each hour of it: the calls
+// that succeeded, the next burn, the snapshots of the replayed state and the hour that is confirmed.
+func (s *stress) replayToken(ctx context.Context) (out []string) {
+	e := s.e
+	fail := func(err error) []string { return append(out, err.Error()) }
+	classes, err := e.ClassHashes()
+	if err != nil {
+		return fail(err)
+	}
+	key, err := harness.Key(e.Contracts.Token)
+	if err != nil {
+		return fail(err)
+	}
+	protected, err := replayGuard(e)
+	if err != nil {
+		return fail(err)
+	}
+	jar, jdk := e.ExecutorJar()
+	asked := map[uint64]bool{}
+	r := archive.NewReplayer(config.ReplayCfg{ExecutorJar: jar, JDK: jdk, Classes: classes}, e.Chain(),
+		archive.WithTargets(map[cert.Target][32]byte{cert.TargetToken: key}), archive.WithProtected(protected),
+		archive.WithSnapshots(func(ctx context.Context, _ cert.Target, period uint64) ([][32]byte, bool, error) {
+			snaps, err := e.Ten.Token.Snapshot(ctx)
+			for _, x := range snaps {
+				if x.Period == period {
+					asked[period] = true
+					return x.Words, true, err
+				}
+			}
+			asked[period] = asked[period]
+			return nil, false, err
+		}))
+	bounded, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+	last, calls := uint64(0), map[string]int{}
+	state, err := r.Replay(bounded, key, func(st archive.ReplayState) bool {
+		method, _, ok, seq := st.Applied()
+		calls[fmt.Sprintf("%s %v", method, ok)]++
+		hour, _ := st.NewestSnapshot(bounded)
+		if hour != last {
+			verified, proven := st.Verified()
+			out = append(out, fmt.Sprintf("transaction %d (%s, block %d): newest snapshot %d, confirmed %d %v, before it %v",
+				st.Transactions(), method, seq, hour, verified, proven, calls))
+			last, calls = hour, map[string]int{}
+		}
+		return false
+	})
+	if err != nil {
+		return fail(fmt.Errorf("replay: %w; snapshots asked %v", err, asked))
+	}
+	defer state.Close()
+	verified, proven := state.Verified()
+	return append(out, fmt.Sprintf("end after %d transactions: confirmed %d %v, then %v, snapshots asked %v",
+		state.Transactions(), verified, proven, calls, asked))
 }
 
 // owedFrom is the sum of Custody's withdrawals between the first id and the one past the last, which nobody claims, but
@@ -402,6 +484,7 @@ func (s *stress) owedFrom(ctx context.Context, from, to uint64) (sum units.CsUSD
 		}
 		for _, w := range list {
 			if w.ID >= id && w.ID < to {
+				sum += w.Amount * units.CsUSDC(w.ID-id) // the list starts at the oldest one kept
 				sum, id = sum+w.Amount, w.ID+1
 			}
 		}

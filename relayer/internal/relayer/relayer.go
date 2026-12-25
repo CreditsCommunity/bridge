@@ -84,10 +84,12 @@ const (
 	// reads the peers; FlagStep reads up to 512 Mint records a run.
 	participationEvery = 10 * time.Minute
 	genesisEvery       = time.Minute
-	flagsEvery         = 5 * time.Minute
-	proverEvery        = time.Minute
-	bondClearEvery     = time.Minute
-	slashUnboundEvery  = 10 * time.Minute
+	// queueEvery is well below a queue payment's turn of 30 s.
+	queueEvery        = 10 * time.Second
+	flagsEvery        = 5 * time.Minute
+	proverEvery       = time.Minute
+	bondClearEvery    = time.Minute
+	slashUnboundEvery = 10 * time.Minute
 	// stepCuts is how many runs in a row a step's deadline may end before AlarmStepCut stands; goesOnEvery is how soon
 	// a step that runs only every so often runs again when it stopped at its budget with more to read.
 	stepCuts    = 3
@@ -565,6 +567,9 @@ func (r *Relayer) wire() {
 	signs("Updates", loops.UpdatesStep)
 	plain("RelayersFile", r.writeRelayers).every = relayersEvery
 	plain("Submitter", loops.SubmitterStep)
+	// after the submitter step, which says whether an update waits; it pays only while the watchdog passes, and counts
+	// the queue all the same
+	plain("QueuePay", loops.QueuePayStep).every = queueEvery
 	prover := plain("Prover", loops.ProverStep)
 	prover.every, prover.group = proverEvery, "claims"
 	plain("SlashUnbound", loops.SlashUnboundStep).every = slashUnboundEvery
@@ -1073,6 +1078,11 @@ func (r *Relayer) publishStatus(v verdict) {
 	r.status = done
 	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: loops.Published(v.waits), Version: r.d.Version,
 		AtMs: r.now.View.NowMs, WalletHeldUntilMs: r.noteHold(), Incidents: loops.PublishedIncidents(r.d.Store)}
+	if n, sum, err := loops.QueueWaiting(r.d.Store); err != nil {
+		r.log.Warn("status.json: the vault queue", "error", err)
+	} else if n > 0 {
+		s.QueueWaiting, s.QueueUSDC = n, loops.USDC(sum)
+	}
 	if r.firstWave {
 		s.Phase = phaseFirstWave
 	}

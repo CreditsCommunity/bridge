@@ -198,6 +198,10 @@ func (s *rpcSource) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]t
 
 func (s *rpcSource) CallContract(ctx context.Context, msg ethereum.CallMsg, block *big.Int) ([]byte, error) {
 	out, err := s.eth.CallContract(ctx, msg, block)
+	var coded rpc.Error
+	if errors.As(err, &coded) && (coded.ErrorCode() == 3 || strings.Contains(coded.Error(), "revert")) {
+		return nil, fmt.Errorf("evm: %s call: %w%s", s.host, ErrReverted, vaultError(err))
+	}
 	return out, s.clean("call", err)
 }
 

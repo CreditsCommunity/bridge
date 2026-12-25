@@ -111,7 +111,9 @@ type Status struct {
 	Sets            []SetStatus
 	Pause           *PauseStatus
 	Vault           *VaultStatus
-	Mint            *MintStatus
+	// Queue is nil while nothing waits.
+	Queue *QueueStatus
+	Mint  *MintStatus
 	// OpenMints are the deposits Mint holds other data of, that no decision has closed.
 	OpenMints []uint64
 	Watchdog  string // ok, failing or unknown
@@ -189,6 +191,12 @@ type VaultStatus struct {
 	UserUsdc, Cap, DailyCap string
 	Block                   uint64
 	AgeS                    int64
+}
+
+// QueueStatus is the vault's queued claims that are not paid, as this relayer has read them.
+type QueueStatus struct {
+	Waiting int
+	USDC    string
 }
 
 // MintStatus is Mint's conflict.

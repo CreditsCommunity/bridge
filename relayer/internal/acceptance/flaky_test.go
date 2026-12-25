@@ -82,13 +82,6 @@ func (f flakyToken) CopySet(a0 context.Context, a1 int64) (r0 contracts.CopySet,
 	return f.in.CopySet(a0, a1)
 }
 
-func (f flakyToken) NextCreditID(a0 context.Context) (r0 uint64, err error) {
-	if err = f.p.call(f.class, "Token.NextCreditID", ""); err != nil {
-		return r0, err
-	}
-	return f.in.NextCreditID(a0)
-}
-
 func (f flakyToken) Credit(a0 context.Context, a1 uint64) (r0 contracts.CreditRecord, r1 bool, err error) {
 	if err = f.p.call(f.class, "Token.Credit", ""); err != nil {
 		return r0, r1, err
@@ -129,6 +122,13 @@ func (f flakyToken) Genesis(a0 context.Context) (r0 [32]uint8, r1 bool, err erro
 		return r0, r1, err
 	}
 	return f.in.Genesis(a0)
+}
+
+func (f flakyToken) NextCreditID(a0 context.Context) (r0 uint64, err error) {
+	if err = f.p.call(f.class, "Token.NextCreditID", ""); err != nil {
+		return r0, err
+	}
+	return f.in.NextCreditID(a0)
 }
 
 func (f flakyToken) NextWithdrawalID(a0 context.Context) (r0 uint64, err error) {
@@ -722,13 +722,6 @@ type flakyExchange struct {
 	class string
 }
 
-func (f flakyExchange) Register(a0 context.Context) (err error) {
-	if err = f.p.call(f.class, "Exchange.Register", ""); err != nil {
-		return err
-	}
-	return f.in.Register(a0)
-}
-
 func (f flakyExchange) BandDay(a0 context.Context, a1 uint64) (r0 contracts.BandDaySums, err error) {
 	if err = f.p.call(f.class, "Exchange.BandDay", ""); err != nil {
 		return r0, err
@@ -846,6 +839,13 @@ func (f flakyExchange) Pot(a0 context.Context, a1 uint64) (r0 contracts.Pot, err
 		return r0, err
 	}
 	return f.in.Pot(a0, a1)
+}
+
+func (f flakyExchange) Register(a0 context.Context) (err error) {
+	if err = f.p.call(f.class, "Exchange.Register", ""); err != nil {
+		return err
+	}
+	return f.in.Register(a0)
 }
 
 func (f flakyExchange) Relay(a0 context.Context, a1 cert.Signed) (r0 contracts.RelayResult, err error) {
@@ -1833,6 +1833,13 @@ func (f flakyVault) QueueRange(a0 context.Context, a1 uint64, a2 int, a3 uint64)
 		return r0, r1, err
 	}
 	return f.in.QueueRange(a0, a1, a2, a3)
+}
+
+func (f flakyVault) QueueState(a0 context.Context, a1 uint64) (r0 evm.QueueState, err error) {
+	if err = f.p.call(f.class, "Vault.QueueState", ""); err != nil {
+		return r0, err
+	}
+	return f.in.QueueState(a0, a1)
 }
 
 func (f flakyVault) Signers(a0 context.Context, a1 uint64) (r0 uint64, r1 []common.Address, err error) {

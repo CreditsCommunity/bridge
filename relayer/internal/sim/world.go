@@ -111,13 +111,15 @@ type World struct {
 	delegations map[[32]byte][]credits.Delegation
 
 	// Polygon
-	logs    []types.Log
-	reorgs  []reorg
-	faults  map[int]Fault
-	pol     map[common.Address]*big.Int
-	noCode  map[common.Address]bool // Polygon accounts without a contract (SetCode)
-	vault   vaultModel
-	submits int
+	logs   []types.Log
+	reorgs []reorg
+	faults map[int]Fault
+	pol    map[common.Address]*big.Int
+	// queue payments the relayers sent and simulated (queue.go)
+	queuePays, queueSims []QueueUse
+	noCode               map[common.Address]bool // Polygon accounts without a contract (SetCode)
+	vault                vaultModel
+	submits              int
 
 	lastRefusal string
 	relays      map[cert.Type][]RelayCall
@@ -323,7 +325,7 @@ func (w *World) newVault() {
 		minDeposit: 5_000_000, removals: map[common.Address]int64{}, nodeOf: map[common.Address][32]byte{},
 		pausedInEpisode: map[[32]byte]uint64{}, pauseNonces: map[common.Address]uint64{},
 		lastPauseBy: map[[32]byte]int64{}, bannedUntil: map[[32]byte]int64{}, claimed: map[uint64]bool{},
-		queueSigs: map[uint64][][65]byte{}, gasFee: initialGasFee, poolTarget: initialTarget, maxPerTx: initialPerTx,
+		queueSigs: map[uint64][][65]byte{}, blacklisted: map[common.Address]bool{}, gasFee: initialGasFee, poolTarget: initialTarget, maxPerTx: initialPerTx,
 		maxPerHour: initialPerHour, submitterOf: map[common.Address]common.Address{}}
 	for i, id := range w.Identities[:w.opts.Relayers] {
 		a := id.Signer.Address()

@@ -592,6 +592,9 @@ func (r *ctlRun) status() (int, error) {
 		p.line("vault: paused %v, withdraw only %v, user USDC %s, cap %s, daily cap %s (block %d, %ds old)", v.Paused,
 			v.WithdrawOnly, v.UserUsdc, v.Cap, v.DailyCap, v.Block, v.AgeS)
 	}
+	if x := s.Queue; x != nil {
+		p.line("vault queue: %d claims waiting, %s USDC", x.Waiting, x.USDC)
+	}
 	if m := s.Mint; m != nil && m.Mismatch {
 		p.line("Mint is in mismatch: %s", m.Duty)
 	}

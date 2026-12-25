@@ -382,12 +382,14 @@ func TestWalletHoldArgs(t *testing.T) {
 			t.Fatal(x.args, code, errOut, f.Prepared)
 		}
 	}
-	f := &controltest.Fake{StatusV: control.Status{WalletHeldUntilMs: 1_900_000_000_000}}
+	f := &controltest.Fake{StatusV: control.Status{WalletHeldUntilMs: 1_900_000_000_000,
+		Queue: &control.QueueStatus{Waiting: 3, USDC: "1250.5"}}}
 	out, _, code := runCtl(t, f, "", "status")
 	if code != 0 {
 		t.Fatal(code)
 	}
-	has(t, out, "node wallet held", "2030-03-17 17:46 UTC", "wallet-release")
+	has(t, out, "node wallet held", "2030-03-17 17:46 UTC", "wallet-release",
+		"vault queue: 3 claims waiting, 1250.5 USDC")
 }
 
 func TestAcceptIncidentAsksForTheID(t *testing.T) {

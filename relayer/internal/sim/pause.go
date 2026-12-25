@@ -75,7 +75,7 @@ const (
 	refundPerCall  = 200_000 * 30
 	initialGasFee  = gweiPerEther / 10 // 0.1 POL, the top a vote can only lower (D13)
 	initialTarget  = 50 * gweiPerEther
-	initialPerTx   = gweiPerEther / 2
+	initialPerTx   = gweiPerEther
 	initialPerHour = 5 * gweiPerEther / 2
 )
 

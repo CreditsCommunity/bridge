@@ -370,12 +370,15 @@ func TestScenario16_2_B(t *testing.T) {
 	if c.W.Paid(id) {
 		t.Fatal("paid before 24 hours")
 	}
+	// after 24 hours the relayers pay it by themselves (spec 7.10), one of them, once
 	c.jump(time.Hour)
-	c.run(2)
 	before := c.userUsdc()
-	must(t, c.W.ExecuteQueued(8))
+	c.run(2)
 	if got := before - c.userUsdc(); got != 1_194_000_000 || !c.W.Paid(id) {
 		t.Fatal("after 24 hours:", got)
+	}
+	if pays := c.W.QueuePays(); len(pays) != 1 || pays[0].Paid != 1 {
+		t.Fatal("queue payments of the relayers:", pays)
 	}
 	if c.W.PauseState().Kind != 0 {
 		c.dump()

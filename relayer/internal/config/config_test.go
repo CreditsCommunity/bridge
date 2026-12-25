@@ -79,6 +79,9 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Polygon.LogWindow != 5000 || c.Polygon.MinSubmitterPOL != "2" {
 		t.Errorf("polygon defaults: %+v", c.Polygon)
 	}
+	if !c.Polygon.QueuePayments || c.Polygon.QueueMinUSDC != "0.1" {
+		t.Errorf("queue defaults: %+v", c.Polygon)
+	}
 	d := func(v time.Duration) Duration { return Duration{v} }
 	want := RelayerCfg{
 		CycleInterval: d(2 * time.Second), FullNodeMinAge: 1000000,
@@ -134,6 +137,7 @@ func TestValidateRejects(t *testing.T) {
 		{"confirmations", "confirmations", func(c *Config) { c.Credits.Confirmations = 9 }},
 		{"min balance", "min_balance_cs", func(c *Config) { c.Credits.MinBalanceCS = "-1" }},
 		{"min pol", "min_submitter_pol", func(c *Config) { c.Polygon.MinSubmitterPOL = "0.1234567890123456789" }},
+		{"queue minimum", "queue_min_usdc", func(c *Config) { c.Polygon.QueueMinUSDC = "0,1" }},
 		{"same key files", "submitter_key_file", func(c *Config) { c.Polygon.SubmitterKeyFile = c.Polygon.SignerKeyFile }},
 		{"same key files, other spelling", "submitter_key_file", func(c *Config) { c.Polygon.SubmitterKeyFile = "/var/lib/relayer/keys/./signer.key" }},
 		{"bad contract key", "contracts.registry", func(c *Config) { c.Contracts.Registry = "0OIl" }},

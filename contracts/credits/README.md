@@ -288,6 +288,9 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcBonds`** (review F2: every lowering restarts the excess wait, a whole bond displaces the smallest young deposit; before: 89,746 / 91,653) | F2 fixes | **89,491** | 27 | **91,398** |
 | **`CsUsdcRegistry`** (review F2: a `Slashed` applies in every status but Slashed, no key compared; before: 88,750 / 90,288) | F2 fixes | **88,613** | 25 | **90,151** |
 | **`CsUsdcAttest`** (review F2: the ended epochs close before the day's expected; the same size, 34 B under its 95,000 B target) | F2 fixes | **94,966** | 30 | **96,929** |
+| **`CsUsdcExchange`** (pruned; `relayMany`, `getCertsDone`; +1,534) | speed C1 | **75,474** | 23 | **77,316** (77,394 / 77,316) |
+| **`CsUsdcCustody`** (pruned; `relayMany`, `getCertsDone`; +1,419) | speed C1 | **73,146** | 30 | **75,305** (75,383 / 75,305) |
+| **`CsUsdcMint`** (pruned; `mintMany`, `reportMany`, `getMintsFrom`, `getCertsDone`; +2,655) | speed C2 | **85,908** | 32 | **87,989** (88,067 / 87,989) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit

@@ -24,7 +24,9 @@ import (
 
 const (
 	// maxIdleReads and maxLoadedReads bound the reads of one cycle of one relayer.
-	maxIdleReads   = 450
+	// An idle cycle in which FlagStep takes its periodic reading of the flags (Flag, about 35 reads, which has no page
+	// getter) goes above 450.
+	maxIdleReads   = 500
 	maxLoadedReads = 900
 	readCycles     = 4
 )

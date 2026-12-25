@@ -222,13 +222,7 @@ public class CsUsdcBonds extends SmartContract {
             if (kind == K_BLOCK) {
                 bonds.block(executedAt, members());
             } else if (kind == K_BOND) {
-                long u = amount(key, value);
-                for (Bond b : bonds.bonds.values()) {
-                    if (u < bonds.bondAmount && b.held() && b.cs > u && b.excessAt == 0) {
-                        b.excessAt = now + EXIT_MS;
-                    }
-                }
-                bonds.bondAmount = u;
+                bonds.amount(amount(key, value), now);
             } else if (kind == K_RESERVE) {
                 reserve(key, value, proposalId, executedAt, now);
             } else if (kind == K_BOND_RELEASE && release(key)) {
@@ -3007,6 +3001,19 @@ public class CsUsdcBonds extends SmartContract {
                 s += b.cs;
             }
             return s;
+        }
+
+        /**
+         * bondAmount becomes u (a `bond` decision): a lowering gives every held bond above u its excess from now + EXIT_MS,
+         * every time (a second lowering starts the wait anew, so it never releases at once).
+         */
+        void amount(long u, long now) {
+            for (Bond b : bonds.values()) {
+                if (u < bondAmount && b.held() && b.cs > u) {
+                    b.excessAt = now + EXIT_MS;
+                }
+            }
+            bondAmount = u;
         }
 
         /**

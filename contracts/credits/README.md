@@ -1018,8 +1018,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   not under appeal, less its unpaid share) covers it, in full (`state` otherwise, the entry stays unpaid: final review I-3), and spends the slashes oldest first, never below an unpaid share. A slash
   is **settled** when nothing is left: its bond record is then compacted (the wallet may bond again) and its record
   may be evicted; an unsettled slash keeps its bond record, so at most 64 are unsettled and the 257th slash always
-  evicts the oldest settled record. `bond` (two thirds, at once, key `""`, CS with 6 decimals, ≥ `MIN_BOND` `cap`): a
-  decrease sets `excessReleaseAt` 30 days on for every held bond above it; `releaseExcessBond` (anyone) then pays the
+  evicts the oldest settled record. `bond` (two thirds, at once, key `""`, CS with 6 decimals, ≥ `MIN_BOND` `cap`): every
+  decrease sets `excessReleaseAt` 30 days on for every held bond above it (anew for a bond that already had one); `releaseExcessBond` (anyone) then pays the
   excess to `csReturn`.
 - **End of life** (§5.6.5, Q2-B). `block` at once records `blockedAt` and the members at the block (packed, 64);
   `payable bond` and `bindBond` close; a member at the block is held on `withdrawBond` and `releaseExcessBond` until a

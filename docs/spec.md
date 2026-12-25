@@ -1636,8 +1636,9 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
      an applied `bondRelease`.
 5. **Amount (D20, D21).** `bondAmount` comes only from a `Decision` of kind `bond` (two thirds, at once; ≥
    `MIN_BOND` = 50,000 CS in code; a `param` of key `bondAmount` is refused `state`, since it would bypass the
-   two thirds) and applies to later `bindBond` calls; existing bonds keep what they paid. A decrease sets
-   `excessReleaseAt = arrival + 30 days` for every unslashed bond above the new amount;
+   two thirds) and applies to later `bindBond` calls; existing bonds keep what they paid. Every decrease sets
+   `excessReleaseAt = arrival + 30 days` for every unslashed bond above the new amount, also for one whose earlier wait
+   is over (a second decrease never releases at once);
    `releaseExcessBond(nodeWallet)` (A) then emits the excess to `csReturn` from `excessReleaseAt`, void if
    slashed before; while blocked it follows the end-of-life rule.
 6. **Unbonded members.** A member of Bonds' copy without a bound and locked bond (possible only if `T` relayers

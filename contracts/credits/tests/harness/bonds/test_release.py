@@ -118,6 +118,20 @@ def test_never_member_needs_no_bond_clear(deploy, clock):
     assert res["ok"] and emitted(res) == [(cm.b58(a.ret), Decimal(100000))]
 
 
+def test_second_lowering_starts_the_excess_wait_anew(deploy, clock):
+    """Every lowering sets excessReleaseAt 30 days on, also for a bond whose earlier wait is over and whose excess was
+    not taken: the second lowering releases nothing at once (review F2 M-3)."""
+    b, f, rest = ex_member(deploy, clock, 4)
+    assert b.decide(1, K_BOND, "", "80000.000000") == "applied"
+    clock.advance(days=31)
+    assert b.decide(2, K_BOND, "", "60000.000000", seq=2) == "applied"
+    assert b.bond(f[1])["excessReleaseAt"] == str(clock.now + 30 * DAY)
+    assert b.c.fails(b.relayer, "releaseExcessBond", cm.S(f[1].b58), prefix="time") == "time: excess"
+    clock.advance(days=30)
+    res = b.c.call(b.relayer, "releaseExcessBond", cm.S(f[1].b58))
+    assert res["ok"] and emitted(res) == [(cm.b58(f[1].ret), Decimal(40000))]
+
+
 def test_excess_release_needs_no_bond_clear(deploy, clock):
     """A lowering bond decision (two thirds, at once) sets excessReleaseAt 30 days on; releaseExcessBond (anyone)
     then emits the excess to csReturn, for a member as for a former member, without BondClear."""

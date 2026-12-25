@@ -477,7 +477,7 @@ func (m *bondsModel) apply(c *callCtx, kind uint8, key, value string, pid uint64
 	case kindBond:
 		u := bondDecision(key, value)
 		for _, b := range m.bonds {
-			if u < m.bondAmount && b.held() && b.cs > u && b.excessAt == 0 {
+			if u < m.bondAmount && b.held() && b.cs > u {
 				b.excessAt = c.now + exitMs
 			}
 		}

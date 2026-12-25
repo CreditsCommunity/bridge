@@ -119,6 +119,19 @@
         }
 
         /**
+         * bondAmount becomes u (a `bond` decision): a lowering gives every held bond above u its excess from now + EXIT_MS,
+         * every time (a second lowering starts the wait anew, so it never releases at once).
+         */
+        void amount(long u, long now) {
+            for (Bond b : bonds.values()) {
+                if (u < bondAmount && b.held() && b.cs > u) {
+                    b.excessAt = now + EXIT_MS;
+                }
+            }
+            bondAmount = u;
+        }
+
+        /**
          * A `bond` payment of units by w at now (§5.6.3 item 1): a wallet with a bound bond pays none (`state`);
          * each payment at least BOND_MIN_PAYMENT CS and the total at most bondAmount (`bond`). A new depositor
          * on a full table evicts the stalest deposit, its last payment at least 7 days old, of a wallet with no

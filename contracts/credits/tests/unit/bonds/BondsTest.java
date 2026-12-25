@@ -63,6 +63,26 @@ final class BondsTest {
         Check.eq(64, s.deps.length / CsUsdcBonds.Bonds.DEP);
     }
 
+    /** Every lowering of bondAmount starts the 30 days of the excess anew: a second one releases nothing at once (review F2 M-3). */
+    static void testEveryLoweringRestartsTheExcessWait() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond b = bound(s, 0, T0);
+        CsUsdcBonds.Bond low = bound(s, 1, T0);
+        low.cs = AMOUNT / 2;                                                // never above the amounts below: no excess
+        s.amount(AMOUNT - 20_000 * UNIT, T0);
+        Check.eq(T0 + 30 * DAY, b.excessAt);
+        s.amount(AMOUNT - 40_000 * UNIT, T0 + 40 * DAY);                    // the first wait is over, the excess not taken
+        Check.eq(T0 + 70 * DAY, b.excessAt);
+        Check.eq(AMOUNT - 40_000 * UNIT, s.bondAmount);
+        s.amount(AMOUNT, T0 + 41 * DAY);                                    // a raise: no excess is left, the time stays
+        Check.eq(T0 + 70 * DAY, b.excessAt);
+        s.amount(AMOUNT - 10_000 * UNIT, T0 + 100 * DAY);                   // lowered again: 30 days from now
+        Check.eq(T0 + 130 * DAY, b.excessAt);
+        s.amount(AMOUNT - 10_000 * UNIT, T0 + 101 * DAY);                   // the same amount: not a lowering
+        Check.eq(0L, low.excessAt);
+        Check.eq(T0 + 130 * DAY, b.excessAt);
+    }
+
     /** Spec 9.8 N-1: every set-0 bond must be bound with its set-0 key; only the signers' bonds are locked. */
     static void testLockSet0OnlySigners() {
         CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();

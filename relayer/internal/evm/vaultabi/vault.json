@@ -322,6 +322,19 @@
   },
   {
     "type": "function",
+    "name": "PAYOUT_GAS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "REFUND_STIPEND",
     "inputs": [],
     "outputs": [
@@ -689,6 +702,30 @@
     "type": "function",
     "name": "executeQueued",
     "inputs": [
+      {
+        "name": "count",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "paid",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "executeQueuedFrom",
+    "inputs": [
+      {
+        "name": "from",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
       {
         "name": "count",
         "type": "uint256",
@@ -2648,6 +2685,11 @@
         "internalType": "address"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "LowGas",
+    "inputs": []
   },
   {
     "type": "error",

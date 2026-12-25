@@ -7,6 +7,7 @@ Consumed by the Polygon `UsdcVault` tests, the Java Credits contract and the Go 
 | `eip712.json` | USDC vault plan | `cd contracts/evm && forge script script/GenVectors.s.sol` |
 | `bind.json` | Credits contract plan | `python3 contracts/credits/tests/harness/eip712.py bind-vectors > testvectors/bind.json` |
 | `certs.json` | Credits split plan (Task 6) | `python3 tools/vectors/gen_certs.py > testvectors/certs.json` |
+| `fees.txt` | bridge fee of 0.5 % with a minimum (spec §11) | written once by hand from an independent reference (`certs.mint_order`'s rule); Java `FeeTest` of token and mint, Go `sim/fees_test.go` |
 
 Check any file with `python -I tools/vectors/verify_eip712.py <file>` (needs `tools/vectors/requirements.txt`, eth-account 0.13.4).
 

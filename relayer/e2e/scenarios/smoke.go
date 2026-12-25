@@ -23,12 +23,12 @@ import (
 
 const (
 	cs = units.CS(1_000_000)
-	// a deposit of 100 USDC with Mint's initial parameters: bridge fee 0.05, conversion budget 2 % of 99.95 = 1.999,
-	// swap fee 0.1 % of it rounded up, so 100 - 0.05 - 1.999 is credited
+	// a deposit of 100 USDC with Mint's initial parameters: bridge fee 0.5 % (at least 0.05) = 0.5, conversion budget
+	// 2 % of 99.5 = 1.99, so 100 - 0.5 - 1.99 is credited (the swap fee is taken out of the budget)
 	deposit    = 100_000_000
-	credited   = units.CsUSDC(97_951_000)
+	credited   = units.CsUSDC(97_510_000)
 	burnAmount = "40"
-	burnPaid   = 39_950_000 // less the bridge fee of 0.05
+	burnPaid   = 39_800_000 // less the bridge fee of 0.5 %
 )
 
 func smoke(e *harness.Env) []Scenario {

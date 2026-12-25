@@ -72,11 +72,11 @@ def test_single_pause_stops_mint_orders_to_exchange_migrate_large_burns(deploy, 
     assert t.c.get("getCertDone", cm.S("MintOrder"), cm.S(str(t.next_id))) == "none"
     t.c.fails(ALICE, "toExchange", cm.D("10"), cm.D("0"), prefix="paused")
     # burns: net 1,000 or more wait, below go on
-    burn_refused(t, ALICE, "1000.05")                                      # net 1,000.00
+    burn_refused(t, ALICE, "1005.025125")                                  # net 1,000.00
     burn_refused(t, ALICE, "3000")
-    assert burn(t, ALICE, "1000") == 0                                     # net 999.95
+    assert burn(t, ALICE, "1005.025124") == 0                              # net 999.999999
     assert burn(t, ALICE, "5") == 1
-    assert t.balance(ALICE) == Decimal("3995")
+    assert t.balance(ALICE) == Decimal("3989.974876")
     # transfers and allowances go on
     assert t.transfer(ALICE, BOB, "10")
     t.c.ok(ALICE, "approve", cm.S(cm.b58(CAROL)), cm.D("5"))
@@ -124,7 +124,7 @@ def test_full_pause_second_distinct_pauser_72h_renewable_by_third(deploy, clock)
     clock.advance(ms=1)                                                    # the full level expired
     assert kind(t) == 1
     assert burn(t, ALICE, "10") == 1
-    burn_refused(t, ALICE, "1000.05")                                      # still paused at the single level
+    burn_refused(t, ALICE, "1005.025125")                                  # still paused at the single level
     renew = clock.now
     assert pause(t, 2, "renew") == "full"                                  # a third distinct pauser renews it
     assert t.c.get("getPause") == f"2|1|{hex32(node(t, 0))}|{hex32(node(t, 1))}|{at}|{renew + 72 * HOUR}"
@@ -223,10 +223,10 @@ def test_small_burn_open_while_paused_closed_full_pause(deploy, clock):
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "5000")
     pause(t, 0)
-    assert burn(t, ALICE, "999.95") == 0                                   # net 999.90
-    assert t.c.get("getBurn", cm.L(0)).split("|")[4] == "999900000"
-    burn_refused(t, ALICE, "1000.05")                                      # net exactly 1,000: closed
-    assert burn(t, ALICE, "1000") == 1                                     # net 999.95
+    assert burn(t, ALICE, "999.95") == 0                                   # net 994.95025
+    assert t.c.get("getBurn", cm.L(0)).split("|")[4] == "994950250"
+    burn_refused(t, ALICE, "1005.025125")                                  # net exactly 1,000: closed
+    assert burn(t, ALICE, "1000") == 1                                     # net 995
     pause(t, 1)
     burn_refused(t, ALICE, "5")
     assert t.c.get("getNextWithdrawalId") == 2

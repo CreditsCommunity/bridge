@@ -61,7 +61,7 @@ var govTargetOrder = []cert.Target{cert.TargetToken, cert.TargetCustody, cert.Ta
 
 var govParamNames = []string{"bridgeFee", "swapFee", "minWithdrawal", "conversionRate", "conversionMin",
 	"conversionMax", "bandDown", "bandUp", "bandMinTrade", "bandIdleDays", "ownerShare", "delegationMin",
-	"minDonors", "maxDonorShare", "creditsConfirmations"}
+	"minDonors", "maxDonorShare", "creditsConfirmations", "bridgeFeeRate"}
 
 const bandFirst = 6
 
@@ -69,7 +69,7 @@ func govTargets(kind int, key string) []cert.Target {
 	switch kind {
 	case kindParam:
 		switch slices.Index(govParamNames, key) {
-		case 0, 1:
+		case 0, 1, 15:
 			return []cert.Target{cert.TargetToken, cert.TargetMint}
 		case 2:
 			return []cert.Target{cert.TargetToken}

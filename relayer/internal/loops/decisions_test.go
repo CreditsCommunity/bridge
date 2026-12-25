@@ -509,14 +509,14 @@ func TestLoweringDecisionSignedWhileWatchdogFails(t *testing.T) {
 
 func TestLowersRisk(t *testing.T) {
 	t.Parallel()
-	params := map[string]string{"swapFee": "0.001", "delegationMin": "100", "maxDonorShare": "0.5",
+	params := map[string]string{"swapFee": "0.001", "bridgeFeeRate": "0.005", "delegationMin": "100", "maxDonorShare": "0.5",
 		"cap": "100", "dailyCap": "10"}
 	for _, x := range []struct {
 		kind       uint8
 		key, value string
 		want       bool
 	}{
-		{1, "swapFee", "0.0005", true}, {1, "swapFee", "0.002", false}, {1, "delegationMin", "200", true},
+		{1, "bridgeFeeRate", "0.004", true}, {1, "bridgeFeeRate", "0.006", false}, {1, "swapFee", "0.0005", true}, {1, "swapFee", "0.002", false}, {1, "delegationMin", "200", true},
 		{1, "delegationMin", "50", false}, {1, "maxDonorShare", "0.4", true}, {1, "minDeposit", "1", false},
 		{1, "unknown", "1", false}, {2, "v1", "", false}, {3, "v1", "", true}, {5, "", "90|9", true},
 		{5, "", "90|11", false}, {8, "", "1", false}, {9, "", "", true}, {10, "k", "0x", false},

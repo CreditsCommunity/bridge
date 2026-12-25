@@ -31,7 +31,7 @@ contract ConstructorTest is VaultTestBase {
         }
         assertEq(vault.signerNonce(), 0);
         assertFalse(vault.foundersFrozen());
-        assertEq(vault.gasFee(), 0.01 ether);
+        assertEq(vault.gasFee(), 0.1 ether);
         assertEq(vault.founders().length, 3);
         assertEq(vault.whitelist().length, 3);
         assertEq(vault.minDeposit(), 5 * USDC);

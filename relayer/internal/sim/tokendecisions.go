@@ -40,6 +40,8 @@ func (t *tokenModel) param(key string) *int64 {
 		return &t.minWithdrawal
 	case "swapFee":
 		return &t.swapFeePpm
+	case "bridgeFeeRate":
+		return &t.bridgeFeeRate
 	}
 	return nil
 }
@@ -50,8 +52,10 @@ func (t *tokenModel) fits(key string, v int64) bool {
 		return v <= oneUsd && t.minWithdrawal-v >= oneUsd
 	case "swapFee":
 		return v <= swapFeeCap
+	case "bridgeFeeRate":
+		return v <= bridgeRateCap && t.minWithdrawal-bridgeFee(t.minWithdrawal, t.bridgeFee, v) >= oneUsd
 	}
-	return v-t.bridgeFee >= oneUsd
+	return v-bridgeFee(v, t.bridgeFee, t.bridgeFeeRate) >= oneUsd
 }
 
 func voidIDs(v string) []uint64 {

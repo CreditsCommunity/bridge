@@ -68,16 +68,36 @@ def test_exchange_never_swept_to_dust(deploy, clock):
 
 
 def test_mint_order_hard_caps(deploy, clock):
-    """MAX_DEPOSIT, MAX_ORDER_FEE 2 csUSDC, CONVERSION_MAX_HARD 100 `cap`; to = EXCHANGE (the zero key) `address`;
+    """MAX_DEPOSIT, fee ≤ 2 csUSDC + 1 % of the order, CONVERSION_MAX_HARD 100 `cap`; to = EXCHANGE (the zero key) `address`;
     nothing changes; the exact caps apply."""
     t = tenv.setup(deploy, clock)
-    for args in ((1_000_000_000_001, 0, 0), (999_898_000_001, 2_000_000, 100_000_000), (1, 2_000_001, 0),
-                 (1, 0, 100_000_001), (0, 0, 0)):
+    for args in ((1_000_000_000_001, 0, 0), (999_898_000_001, 2_000_000, 100_000_000), (96_999_999, 3_000_001, 0),
+                 (0, 2_020_203, 0), (1, 0, 100_000_001), (0, 0, 0)):
         accounts_unchanged(t, lambda: t.refused(t.order_cert(0, ALICE, *args), "cap"))
     accounts_unchanged(t, lambda: t.refused(t.order_cert(0, bytes(32), 1_000_000), "address"))
     assert t.c.get("getCertDone", cm.S("MintOrder"), cm.S("0")) == "none"
     assert t.order(0, ALICE, 999_898_000_000, 2_000_000, 100_000_000) == "applied"
     assert t.accounts()["supply"] == Decimal("1000000")
+
+
+def test_mint_order_fee_bound_exact(deploy, clock):
+    """fee = 2 csUSDC + floor(1 % of net + fee + conversion) is applied; one unit more is refused and not recorded."""
+    t = tenv.setup(deploy, clock)
+    accounts_unchanged(t, lambda: t.refused(t.order_cert(0, ALICE, 96_999_999, 3_000_001), "cap"))
+    assert t.order(0, ALICE, 97_000_000, 3_000_000) == "applied"
+    a = t.accounts()
+    assert a["supply"] == 100 and a["fund"] == 3 and t.balance(ALICE) == 97
+
+
+def test_mint_order_waiting_across_a_cut_and_a_raise(deploy, clock):
+    """An order computed before the parameters changed is applied with its own fee: the bound does not depend on them."""
+    t = tenv.setup(deploy, clock)
+    assert t.decide(1, tenv.K_PARAM, "bridgeFeeRate", "0") == "applied"
+    assert t.order(0, ALICE, 99_000_000, 1_000_000) == "applied"            # made at 1 %
+    assert t.decide(2, tenv.K_PARAM, "bridgeFeeRate", "0.01", seq=2).startswith("pending ")
+    assert t.order(1, BOB, 99_950_000, 50_000) == "applied"                  # made at the minimum
+    a = t.accounts()
+    assert a["supply"] == 200 and a["fund"] == Decimal("1.05")
 
 
 def test_mint_order_pending_at_block_credited_in_full(deploy, clock):

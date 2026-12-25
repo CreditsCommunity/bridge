@@ -1,0 +1,124 @@
+name: Stress (contracts and vault)
+
+# Stress tests of the Credits contracts and of the Polygon vault, far above the depth of the green suites. Never part of them: the
+# tests marked as faults show what an open fault does. The rows are contracts/credits/tests/harness/multi/stress/run.json; a push to
+# stress/contracts that changes run.json starts them (a workflow that is not on the default branch cannot be dispatched).
+
+on:
+  push:
+    branches: ['stress/contracts']
+    paths: ['contracts/credits/tests/harness/multi/stress/run.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_REF: community-v4.2.532-community.16
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      harness: ${{ steps.p.outputs.harness }}
+      vault: ${{ steps.p.outputs.vault }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          f=contracts/credits/tests/harness/multi/stress/run.json
+          echo "harness=$(jq -c .harness $f)" >> "$GITHUB_OUTPUT"
+          echo "vault=$(jq -c .vault $f)" >> "$GITHUB_OUTPUT"
+
+  harness:
+    name: ${{ matrix.row.name }} (${{ matrix.row.executor }})
+    needs: plan
+    if: needs.plan.outputs.harness != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.harness) }}
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+      STRESS_SEEDS: ${{ matrix.row.seeds }}
+      STRESS_STEPS: ${{ matrix.row.steps }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+      - name: Python packages
+        run: python3 -m pip install --user --quiet pytest thriftpy2 base58 -r tools/vectors/requirements.txt
+      - name: Stress
+        run: |
+          jar="$OFFICIAL_JAR"; [ "${{ matrix.row.executor }}" = official ] || jar="$COMMUNITY_JAR"
+          python3 -m pytest contracts/credits/tests/harness/multi/stress/${{ matrix.row.path }} ${{ matrix.row.args }} -v -rxXs --tb=short \
+            -p no:cacheprovider --node node --jar "$jar" --jdk "$PROBE_JDK" --executor ${{ matrix.row.executor }} \
+            --trace-dir out --durations=0 | tee stress.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          retention-days: 7
+          name: stress-${{ matrix.row.name }}-${{ matrix.row.executor }}-${{ github.run_id }}
+          path: |
+            stress.log
+            out/stress.jsonl
+            out/harness-run/executor/executor.log
+          if-no-files-found: ignore
+
+  vault:
+    name: ${{ matrix.row.name }}
+    needs: plan
+    if: needs.plan.outputs.vault != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.vault) }}
+    defaults:
+      run:
+        working-directory: contracts/evm
+    env:
+      FOUNDRY_PROFILE: ci
+      FOUNDRY_TEST: ${{ matrix.row.dir }}
+      FOUNDRY_FUZZ_RUNS: ${{ matrix.row.fuzz }}
+      FOUNDRY_INVARIANT_RUNS: ${{ matrix.row.runs }}
+      FOUNDRY_INVARIANT_DEPTH: ${{ matrix.row.depth }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+      - name: Stress
+        run: |
+          forge test -vv --gas-limit 100000000000 --fuzz-seed ${{ matrix.row.seed }} ${{ matrix.row.args }} | tee ../../stress.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          retention-days: 7
+          name: stress-${{ matrix.row.name }}-${{ github.run_id }}
+          path: |
+            stress.log
+            contracts/evm/cache/invariant/failures/**
+          if-no-files-found: ignore

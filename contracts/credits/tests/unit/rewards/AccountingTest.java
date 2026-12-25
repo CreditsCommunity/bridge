@@ -17,7 +17,7 @@ final class AccountingTest {
     static final long NOW = T0 + EPOCH + 2 * DAY;      // epoch 1 is current: epoch 0 ended 2 days ago
     static final byte[] BRIDGE = Keys.key(1, 0);
     static final long PPB = 1_000_000_000L;
-    static final long OWNER = 200_000L;
+    static final long OWNER = 500_000L;
 
     static byte[] node(int i) {
         return Keys.key(2, i);
@@ -107,19 +107,19 @@ final class AccountingTest {
 
     static void testSplitIsExactAndMergesSmallParts() {
         Check.eq(java.util.Arrays.toString(new long[] {125_000_000L}), java.util.Arrays.toString(CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[0])));
-        long[] p = CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[] {75, 25});   // owner 25M, rest 100M: 75M and 25M
-        Check.eq(java.util.Arrays.toString(new long[] {25_000_000L, 75_000_000L, 25_000_000L}), java.util.Arrays.toString(p));
+        long[] p = CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[] {75, 25});   // owner 62.5M, rest 62.5M: 3 : 1
+        Check.eq(java.util.Arrays.toString(new long[] {62_500_000L, 46_875_000L, 15_625_000L}), java.util.Arrays.toString(p));
         // a payee part below 1,000,000 ppb goes to csReturn
         p = CsUsdcRewards.Accounting.split(100_000_000L, OWNER, new long[] {1_000_000L, 1});
-        Check.eq(79_999_920L, p[1]);                                               // 80,000,000 x 1,000,000 / 1,000,001
-        Check.eq(0L, p[2]);                                                        // 79 ppb: merged into csReturn
-        Check.eq(20_000_080L, p[0]);
+        Check.eq(49_999_950L, p[1]);                                               // 50,000,000 x 1,000,000 / 1,000,001
+        Check.eq(0L, p[2]);                                                        // 49 ppb: merged into csReturn
+        Check.eq(50_000_050L, p[0]);
         Check.eq(100_000_000L, p[0] + p[1] + p[2]);
-        // no owner share: everything to the payees, the rounding to csReturn
-        p = CsUsdcRewards.Accounting.split(10_000_000L, 0L, new long[] {1, 1, 1});
+        // the rounding of the payees' split goes to csReturn
+        p = CsUsdcRewards.Accounting.split(10_000_000L, OWNER, new long[] {1, 1, 1});
         Check.eq(10_000_000L, p[0] + p[1] + p[2] + p[3]);
-        Check.eq(3_333_333L, p[1]);
-        Check.eq(1L, p[0]);
+        Check.eq(1_666_666L, p[1]);
+        Check.eq(5_000_002L, p[0]);
         // the widest amounts: 16 payees of 10^12 whole CS and a share of 10^9: no overflow, the sum is the share
         long[] big = new long[16];
         java.util.Arrays.fill(big, 1_000_000_000_000L);
@@ -137,7 +137,7 @@ final class AccountingTest {
         java.util.Random r = new java.util.Random(31);
         for (int k = 0; k < 2000; k++) {
             long share = 1 + (long) (r.nextDouble() * PPB);
-            long owner = r.nextInt(500_001);
+            long owner = 500_000 + r.nextInt(300_001);
             int m = r.nextInt(17);
             long[] amounts = new long[m];
             for (int i = 0; i < m; i++) {
@@ -367,15 +367,15 @@ final class AccountingTest {
         a.payees(payees(0, 0, big + ":3," + small + ":1"), 1, m);
         CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
         Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, OWNER));
-        // share = 333,333,333; owner 66,666,666 to csReturn of relayer 100; rest 266,666,667 split 3 : 1 = 200,000,000 / 66,666,666
+        // share = 333,333,333; owner 166,666,666 to csReturn of relayer 100; rest 166,666,667 split 3 : 1 = 125,000,000 / 41,666,666
         java.util.Map<String, Long> got = new java.util.TreeMap<>();
         for (String e : payoutPayload(a, 0, 0).split(",")) {
             got.put(e.substring(0, e.indexOf(':')), Long.parseLong(e.substring(e.indexOf(':') + 1)));
         }
         String cs0 = CsUsdcRewards.Enc.encode(Keys.key(3, 100));
-        Check.eq(66_666_666L + 1L, got.get(cs0));                                  // owner + the rounding of the payees (1)
-        Check.eq(200_000_000L, got.get(big));
-        Check.eq(66_666_666L, got.get(small));
+        Check.eq(166_666_666L + 1L, got.get(cs0));                                 // owner + the rounding of the payees (1)
+        Check.eq(125_000_000L, got.get(big));
+        Check.eq(41_666_666L, got.get(small));
         Check.eq(333_333_333L, got.get(CsUsdcRewards.Enc.encode(Keys.key(3, 101))));
         Check.eq(333_333_333L, got.get(CsUsdcRewards.Enc.encode(Keys.key(3, 102))));
         long sum = 0;
@@ -392,7 +392,7 @@ final class AccountingTest {
         String big = wallet(6, 1);
         String dust = wallet(6, 2);
         boolean bigFirst = true;
-        // share 71,428,571; rest 57,142,857: 1 : 1,000,000,000,000 gives the second wallet everything but < 1,000,000 ppb for the first
+        // share 71,428,571; rest 35,714,286: 1 : 1,000,000,000,000 gives the second wallet everything but < 1,000,000 ppb for the first
         a.payees(payees(0, 0, dust + ":1000000000000," + big + ":1"), 1, m);
         CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
         Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, OWNER));
@@ -401,11 +401,11 @@ final class AccountingTest {
     }
 
     static void testPartsAreAtMost64WalletsAndSumAtMost1e9() {
-        // 40 of the 64 eligible (the rest report 0 of 10): a share of 25,000,000 leaves each of 16 payees 1,250,000 (above the 10^6 floor)
+        // 30 of the 64 eligible (the rest report 0 of 10): a share of 33,333,333 leaves each of 16 payees 1,041,666 (above the 10^6 floor)
         CsUsdcRewards.Accounting a = acct(64);
         CsUsdcRewards.Mirror mir = mirror(64, T0);
         CsUsdcRewards.Members m = members(64);
-        a.participate(participation(0, 9, payload(64, i -> i < 40 ? new long[] {10, 10} : new long[] {0, 10})), 1, m);
+        a.participate(participation(0, 9, payload(64, i -> i < 30 ? new long[] {10, 10} : new long[] {0, 10})), 1, m);
         a.participate(participation(0, 5, payload(64, i -> new long[] {0, 0})), 1, m);
         for (int i = 0; i < 64; i++) {
             List<String> ws = new ArrayList<>();
@@ -419,30 +419,30 @@ final class AccountingTest {
         CsUsdcRewards.Budget b = budget();
         int calls = 0;
         boolean done = false;
-        while (!done) {                                                              // 1 + 64 + 40 + 11 + 1 updates: three calls of 50
+        while (!done) {                                                              // 1 + 64 + 30 + 8 + 1 updates: three calls of 50
             done = a.close(0, NOW, T0, mir, m, new CsUsdcRewards.Budget(50), out, BRIDGE, OWNER);
             Check.isTrue(++calls < 10);
         }
         Check.isTrue(calls >= 3);
-        Check.eq(40 * 17, a.planEntries());                                           // 40 eligible, 680 wallets
-        Check.eq(11, a.emitted);
-        Check.eq(11L, out.count);
+        Check.eq(30 * 17, a.planEntries());                                           // 30 eligible, 510 wallets
+        Check.eq(8, a.emitted);
+        Check.eq(8L, out.count);
         long total = 0;
         java.util.TreeSet<String> seen = new java.util.TreeSet<>();
-        for (int j = 0; j < 11; j++) {
+        for (int j = 0; j < 8; j++) {
             String[] es = payoutPayload(a, 0, j).split(",");
             Check.isTrue(es.length <= 64);
-            Check.isTrue(j == 10 ? es.length == 40 : es.length == 64);
+            Check.isTrue(j == 7 ? es.length == 62 : es.length == 64);
             for (String e : es) {
                 Check.isTrue(seen.add(e.substring(0, e.indexOf(':'))));              // a wallet is in one part, once
                 total += Long.parseLong(e.substring(e.indexOf(':') + 1));
             }
         }
         Check.isTrue(total <= PPB);
-        Check.eq(40 * (PPB / 40), total);
+        Check.eq(30 * (PPB / 30), total);
         // the record of a part is the Payout certificate: key epoch:part, hashStruct of its fields and payload
         CsUsdcRewards.Chan want = new CsUsdcRewards.Chan("payouts");
-        for (int j = 0; j < 11; j++) {
+        for (int j = 0; j < 8; j++) {
             String pl = payoutPayload(a, 0, j);
             CsUsdcRewards.Cert c = CsUsdcRewards.Cert.parse("Payout", "0|" + j + "|" + CsUsdcRewards.Enc.of(CsUsdcRewards.Enc.text(pl)), pl, BRIDGE);
             want.add("0:" + j, CsUsdcRewards.Cert.hashStruct(c));
@@ -530,23 +530,25 @@ final class AccountingTest {
 
     // ---- fix round 1: no zero line, exact ratios, done <= expected ----------------------------------------
 
-    /** ownerShare 0 and one payee each: the owner's part and the rounding are 0 and no line is emitted for them (Exchange refuses a `:0` entry for the whole part). */
-    static void testZeroOwnerShareEmitsNoZeroLine() {
+    /** A payee below the floor gets no line (Exchange refuses a `:0` entry for the whole part). */
+    static void testDustPayeeEmitsNoZeroLine() {
         CsUsdcRewards.Accounting a = full(3);
         CsUsdcRewards.Members m = members(3);
         CsUsdcRewards.Mirror mir = mirror(3, T0);
         for (int i = 0; i < 3; i++) {
-            a.payees(payees(0, i, wallet(7, i) + ":5"), 1, m);
+            String big = wallet(7, i);
+            String dust = wallet(8, i);
+            a.payees(payees(0, i, big + ":1000000000000," + dust + ":1"), 1, m);
         }
         CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
-        Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, 0L));
+        Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, OWNER));
         long sum = 0L;
         String text = payoutPayload(a, 0, 0);
         for (String e : text.split(",")) {
             Check.isTrue(e.matches("[A-Za-z0-9]+:[1-9][0-9]{0,9}"), e);
             sum += Long.parseLong(e.substring(e.indexOf(':') + 1));
         }
-        Check.eq(3, text.split(",").length);                                              // the three payees; no csReturn line
+        Check.eq(6, text.split(",").length);                                              // three csReturns and three payees
         Check.eq(3L * (PPB / 3), sum);
     }
 
@@ -637,22 +639,28 @@ final class AccountingTest {
 
     static void testPolicyOwnerShareCapRiskAndBlock() {
         CsUsdcRewards.RewardsPolicy p = new CsUsdcRewards.RewardsPolicy();
-        Check.eq(200_000L, p.ownerPpm);
+        Check.eq(500_000L, p.ownerPpm);
         Check.eq(CsUsdcRewards.Decisions.RISK_NOW, p.risk(9, "", ""));
-        Check.eq(CsUsdcRewards.Decisions.RISK_RAISE, p.risk(1, "ownerShare", "0.3"));       // more to the owners: held 7 days
-        Check.eq(CsUsdcRewards.Decisions.RISK_LOWER, p.risk(1, "ownerShare", "0.1"));
+        Check.eq(CsUsdcRewards.Decisions.RISK_RAISE, p.risk(1, "ownerShare", "0.6"));       // more to the owners: held 7 days
+        Check.eq(CsUsdcRewards.Decisions.RISK_LOWER, p.risk(1, "ownerShare", "0.5"));
         Check.eq(CsUsdcRewards.Decisions.RISK_NOW, p.risk(2, "9.0.0", ""));
         Check.eq(-1, p.risk(1, "delegationMin", "600000"));                                // not Tally's key
-        Check.eq(-1, p.risk(5, "ownerShare", "0.3"));
-        p.risk(1, "ownerShare", "0.5");                                                     // the cap is 50 %
-        Check.throwsPrefix("cap", () -> p.risk(1, "ownerShare", "0.500001"));
+        Check.eq(-1, p.risk(5, "ownerShare", "0.6"));
+        p.risk(1, "ownerShare", "0.8");                                                     // 50 % to 80 %, both included
+        Check.throwsPrefix("cap", () -> p.risk(1, "ownerShare", "0.800001"));
         Check.throwsPrefix("cap", () -> p.risk(1, "ownerShare", "1"));
-        Check.throwsPrefix("mismatch", () -> p.risk(1, "ownerShare", "0,3"));
+        Check.throwsPrefix("cap", () -> p.risk(1, "ownerShare", "0.499999"));
+        Check.throwsPrefix("cap", () -> p.risk(1, "ownerShare", "0"));
+        Check.throwsPrefix("mismatch", () -> p.risk(1, "ownerShare", "0,6"));
         Check.throwsPrefix("mismatch", () -> p.risk(1, "ownerShare", "0.1234567"));
         Check.throwsPrefix("mismatch", () -> p.risk(1, "ownerShare", ""));
         Check.eq(2, p.threshold(1, "ownerShare", 3) );
-        p.apply(1, "ownerShare", "0.3", 1, T0, T0);
-        Check.eq(300_000L, p.ownerPpm);
+        p.apply(1, "ownerShare", "0.7", 1, T0, T0);
+        Check.eq(700_000L, p.ownerPpm);
+        Check.eq(CsUsdcRewards.Decisions.RISK_LOWER, p.risk(1, "ownerShare", "0.6"));
+        p.apply(1, "ownerShare", "0.4", 1, T0, T0);                                        // outside the range: ignored
+        p.apply(1, "ownerShare", "0.9", 1, T0, T0);
+        Check.eq(700_000L, p.ownerPpm);
         p.apply(9, "", "", 2, T0, T0);
         Check.isTrue(p.blocked);
         p.apply(2, "9.0.0", "", 3, T0, T0);

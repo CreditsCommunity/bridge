@@ -378,6 +378,23 @@ func TestQueue(t *testing.T) {
 	}
 }
 
+// An entry set aside is unpaid behind the head: the watchdog must still read it at its index.
+func TestQueueRangeReadsBehindTheHead(t *testing.T) {
+	a, b, m := vaultPair(t)
+	queueViews(a, b, 2, 3, map[int64]queuedTuple{
+		0: {WithdrawalId: 5, UnlockTime: SetAside, To: user, Amount: big.NewInt(100)},
+		1: {WithdrawalId: 6, Paid: true, To: user, Amount: big.NewInt(1)},
+		2: {WithdrawalId: 7, To: user, Amount: big.NewInt(2)},
+	})
+	q, tail, err := NewVaultReader(m, vaultAddr).QueueRange(ctx, 0, 1, 90)
+	if err != nil || tail != 3 || len(q) != 1 || q[0].Index != 0 || q[0].ID != 5 || q[0].Paid || q[0].UnlockTime != SetAside {
+		t.Fatal(q, tail, err)
+	}
+	if q, _, err = NewVaultReader(m, vaultAddr).QueueRange(ctx, 0, 10, 90); err != nil || len(q) != 3 || q[2].Index != 2 {
+		t.Fatal(q, err)
+	}
+}
+
 func sameClaim(a, b eip712.Claim) bool {
 	return a.WithdrawalID == b.WithdrawalID && a.Kind == b.Kind && a.To == b.To && a.Amount.Cmp(b.Amount) == 0 &&
 		a.CreditsTo == b.CreditsTo && a.Fallback == b.Fallback

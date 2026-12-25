@@ -344,7 +344,7 @@ final class DebitsTest {
         Check.eq(50_000L, t.bridgeFee);
         t.apply(1, "bridgeFee", "1", 3, 0L, 0L);
         t.apply(1, "swapFee", "0.0025", 4, 0L, 0L);
-        Check.eq("1.000000|2.000000|0.002500|1000.000000", t.paramsText());
+        Check.eq("1.000000|2.000000|0.002500|1000.000000|0.005000", t.paramsText());
         Check.throwsPrefix("cap", () -> t.risk(1, "minWithdrawal", "1.999999"));
     }
 

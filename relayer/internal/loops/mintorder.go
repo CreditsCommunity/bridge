@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	// The hard caps of Token on an order (spec 5.5.3), in 10^-6 csUSDC.
+	// The hard caps of Token on an order (spec 5.5.3), in 10^-6 csUSDC; its fee is at most maxOrderFee plus 1 %
+	// of the order.
 	maxOrderFee   = 2_000_000
 	maxConversion = 100_000_000
 	// orderScan bounds the ids one MintOrderStep looks at.
@@ -279,7 +280,7 @@ func orderDiffers(o contracts.OrderRecord, d deposit) string {
 	switch {
 	case err1 != nil || err2 != nil || amount <= 0 || amount > maxDeposit:
 		return "deposit " + d.Amount
-	case net < 0 || net > maxDeposit || fee < 0 || fee > maxOrderFee || conv < 0 || conv > maxConversion:
+	case net < 0 || net > maxDeposit || fee < 0 || fee > maxOrderFee+amount/100 || conv < 0 || conv > maxConversion:
 		return "a part above its cap"
 	case net+fee+conv != amount: // cannot overflow: each part is bounded
 		return "the parts do not add up to " + d.Amount

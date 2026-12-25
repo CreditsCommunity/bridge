@@ -67,11 +67,11 @@ def test_withdrawal_through_burn(deploy, clock):
     log = w.settle()
     assert any(x.startswith(f"Burn {wid} -> Custody: applied") for x in log)
     rec = w["Custody"].get("getWithdrawal", cm.L(wid)).split("|")
-    assert rec[0] == str(wid) and rec[1] == "0" and rec[3] == EVM and Decimal(rec[6]) == Decimal("50") - Decimal("0.05")
+    assert rec[0] == str(wid) and rec[1] == "0" and rec[3] == EVM and Decimal(rec[6]) == Decimal("50") - Decimal("0.25")
     assert w.balance(ALICE) == before - 50
     w.vault.claim(wid)                                       # the vault pays Custody's record
     w.settle()
-    assert w.vault.paid_claims()[0]["amount"] == 49_950_000
+    assert w.vault.paid_claims()[0]["amount"] == 49_750_000
 
 
 def test_buy_through_to_exchange(deploy, clock):

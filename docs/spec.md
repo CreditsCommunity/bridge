@@ -811,6 +811,11 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    of 100 csUSDC a day, so a new user still gets the CS for its fees; to use that part up as well takes 500
    deposits with conversion a day, each paying the bridge fee (0.5 %) and the Polygon costs. Accepted: a share
    per wallet would need a table, and the window is first of all the bound of item 17, which is unchanged.
+42. **Holders beyond the cap and the node's executor.** `HOLDER_CAP` (22,000) stops transfers from opening new
+   holders; mint orders and Exchange's debits are exempt (N1), so Token's state can grow beyond it, and a contract
+   executor needs memory in proportion. **Before Token reaches 50,000 holders, a node should run the community
+   executor or give its executor more heap than the 768 MB of the node packages** (measured with margin on the
+   stress runs of S1-4; relayers watch `holders` in Token's `getState`).
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18
@@ -3782,7 +3787,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 **Where each governable parameter lives** (the `Decision` of a `param` goes to that contract; Gov keeps the
 master copy; revision 9.6): Token: `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (for `toExchange`); Mint: `bridgeFee`,
 `bridgeFeeRate`, `minDeposit`, `conversionRate`/`Min`/`Max`, `swapFee` (for the conversion's fee); `bridgeFee`, `bridgeFeeRate` and `swapFee` live in
-both Token and Mint, and a `param` on either goes to both (R2 as amended); Custody: `creditsConfirmations` (and so
+both Token and Mint, and a `param` on either goes to both (R2 as amended). The two check a value each against its own state (Token also that the fee leaves 1 csUSDC of `minWithdrawal`, Mint that `bridgeFee` stays below `minDeposit`), so one of them can refuse `cap` a value the other took and the two then hold different fees until a value both accept is decided: relayers propose a fee value only when both would take it, and `minWithdrawal` below 1.02 csUSDC, the only range where Token refuses a rate Mint takes, is never proposed; Custody: `creditsConfirmations` (and so
 `proofDepth`); Bonds: none (`bondAmount` comes only from a decision of kind `bond`, D21); Exchange: none, it receives
 no decision; the band parameters (`bandDown`, `bandUp`, `bandMinTrade`, `bandIdleDays`) and `conservativePrice` are
 executed in Gov and read by the relayers for `BandDay`; Attest: delegation minimum, donors, maximum donor share;

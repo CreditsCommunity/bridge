@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 )
 
 // The contracts' list getters show the kept records among 100 ids. A store whose cursor is more than 100 ids below
@@ -175,5 +176,37 @@ func TestReplayLateNamesTheRecordsAndTheCause(t *testing.T) {
 	if !r.a.AwaitsSnapshot(Burns) || r.a.AwaitsSnapshot(Credits) || r.a.AwaitsSnapshot(Debits) {
 		t.Errorf("awaits a snapshot: burns %v, credits %v, debits %v", r.a.AwaitsSnapshot(Burns),
 			r.a.AwaitsSnapshot(Credits), r.a.AwaitsSnapshot(Debits))
+	}
+}
+
+// lateBurn is Token on which a burn is made just after it was asked for, once.
+type lateBurn struct {
+	contracts.Token
+	then *func()
+}
+
+func (l lateBurn) Burn(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+	v, ok, err := l.Token.Burn(ctx, id)
+	if f := *l.then; f != nil {
+		*l.then = nil
+		f()
+	}
+	return v, ok, err
+}
+
+// Review of the night's fixes, M-4: a record made while Get looks for it is not one that has left the contract.
+func TestGetOfARecordMadeMeanwhileStartsNoReplay(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	for range 3 {
+		r.w.call("burnForEvm", str("1"))
+	}
+	then := func() { r.w.call("burnForEvm", str("1")) }
+	ten := contracts.Ten{Token: lateBurn{liveToken{w: r.w}, &then}}
+	r.a = New(r.st, r.pub, r.peers, func() contracts.Ten { return ten }, Options{Chain: r.w, Replayer: r.w.replayer(),
+		Bridge: bridgeKey, Contracts: map[cert.Target][32]byte{r.w.target: r.w.contract}})
+	_, err := r.a.Get(context.Background(), Burns, r.w.state.NextBurn)
+	r.a.wg.Wait()
+	if then != nil || !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrNotFinal) {
+		t.Errorf("a record made meanwhile: %v", err)
 	}
 }

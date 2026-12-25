@@ -976,6 +976,9 @@ func (a *Archive) stepSets(ctx context.Context) error {
 
 // ---- Get ----------------------------------------------------------------------------------------------------
 
+// listed says that src is a list of its contract, with a next id.
+func listed(src Source) bool { return src == Burns || src == Credits || src == Debits }
+
 // Get is a final record: from the store, else, once it left its contract, from a replay of the contract's
 // history, which a peer's copy never replaces (a copy that differs is refused). The replay runs on its own:
 // ErrReplaying is a record it is reading, ErrUnverified one that nothing confirms yet. ErrNotFinal is a record that exists and may not be used yet;
@@ -1004,6 +1007,13 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 		}
 		return none, ErrNotFound
 	}
+	// the next id first: a record made between the two reads is then found, or not yet counted
+	var end uint64
+	if listed(src) {
+		if end, err = a.next(ctx, src); err != nil {
+			return none, err
+		}
+	}
 	_, live, err := a.one(ctx, src, id)
 	if err != nil {
 		return none, err
@@ -1016,10 +1026,6 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 	switch src {
 	case Burns, Credits, Debits:
 		// the contract shows no record it no longer keeps: only its next id says whether it made this one
-		end, err := a.next(ctx, src)
-		if err != nil {
-			return none, err
-		}
 		if id >= end {
 			return none, ErrNotFound
 		}

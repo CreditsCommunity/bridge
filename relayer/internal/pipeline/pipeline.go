@@ -10,6 +10,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +59,9 @@ const (
 	AlarmEpochExpired = "epoch-expired"
 	// AlarmUnconfigured is a certificate left out of the queue: its remaining targets have no adapter.
 	AlarmUnconfigured = "unconfigured-target"
+	// AlarmSubmitBehind: for ten minutes no submit step has read the queue to its end. Everything in it is still
+	// reached in turn; the cause is a slow node or more certificates than the relays keep up with.
+	AlarmSubmitBehind = "submit-behind"
 )
 
 // Item is one certificate to sign and relay.
@@ -85,6 +89,9 @@ type Store interface {
 	ReplaceCertSigner(t cert.Type, key string, structHash, digest [32]byte, sig [65]byte) error
 	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
 	CertsSince(ms int64) ([]store.CertRecord, error)
+	CertsAfter(seq uint64, n int) ([]store.SeqCert, error)
+	Report(key string) ([]byte, bool, error)
+	PutReport(key string, data []byte) error
 	RelayState(t cert.Type, key string, target cert.Target) (store.RelayRec, bool, error)
 	SetRelayState(t cert.Type, key string, target cert.Target, rec store.RelayRec) error
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
@@ -143,6 +150,9 @@ type Deps struct {
 	// says that this relayer has already published a signature of another fact for it: nothing is signed. nil:
 	// not asked.
 	Prior func(ctx context.Context, f cert.Fact) error
+	// FormerKey says that every one of targets still holds this relayer with a former key, not the running one: a
+	// signature made with that key is then the one that counts, and is left in place. nil: never.
+	FormerKey func(targets []cert.Target) bool
 	// MaxInFlight is the relays made at once; 0 or 1 sends each before the next is decided.
 	MaxInFlight int
 	// Turn is how long each relayer waits for the one before it to send a certificate.
@@ -183,6 +193,8 @@ type Pipeline struct {
 	log *slog.Logger
 	mu  sync.Mutex
 	q   map[id]*entry
+	// former: a queued certificate keeps a signature of a former key (Deps.FormerKey)
+	former bool
 	// awaiting are the queued certificates delivered to every configured target and not yet confirmed at depth.
 	awaiting map[id]bool
 	ids      []id // in first-seen order
@@ -217,6 +229,12 @@ type Pipeline struct {
 	maxQueue   int
 	// rechecks counts the certificates the running SubmitStep has read again.
 	rechecks int
+	// resume is where the SubmitStep that was last cut by its time stopped reading; behindSince is the wall time (ms)
+	// since which no step has read the queue to its end, 0 when the last one did.
+	// reads are the values the running SubmitStep read for ready; nil outside a step.
+	reads       map[string]keptRead
+	resume      pair
+	behindSince int64
 }
 
 // New is a pipeline with an empty queue (Restore fills it from the store).
@@ -350,7 +368,7 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		panic("fault: crash-after-store " + f.Type.Name())
 	}
 	digest := cert.Digest(p.d.ChainID, f, p.d.Bridge, p.d.Vault)
-	sig := rec.Sig
+	sig, own := rec.Sig, p.self
 	if sig == ([65]byte{}) {
 		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
@@ -358,8 +376,23 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		if err := p.d.Store.SetCertSig(f.Type, k.key, hash, sig); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
-	} else if a, err := recovered(digest, sig); err != nil || a != p.self {
+	} else if a, err := recovered(digest, sig); err == nil && a != p.self && p.d.FormerKey != nil &&
+		p.d.FormerKey(it.Targets) {
+		// signed with a former key, which every target still holds: that signature counts there and one of the
+		// running key does not. It is left until a target knows the running key (review F3-3); Collect looks again
+		own, p.former = a, true
+	} else if err != nil || a != p.self {
 		// signed with a former key of this relayer: the same fact is signed again
+		if e := p.q[k]; e != nil {
+			if err == nil {
+				delete(e.sigs, a)
+			}
+			defer func() {
+				if sig != ([65]byte{}) {
+					e.sigs[p.self] = sig
+				}
+			}()
+		}
 		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
@@ -385,13 +418,33 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		return nil
 	}
 	delete(p.unconfigured, k)
-	p.enqueue(k, it, hash, digest, sig, rec.AtMs)
+	p.enqueue(k, it, hash, digest, sig, own, rec.AtMs)
 	return nil
 }
 
-func (p *Pipeline) enqueue(k id, it Item, hash, digest [32]byte, sig [65]byte, atMs int64) {
+// resignFormer signs again, with the running key, the queued certificates left with a signature of a former key,
+// once a target of theirs no longer holds that key; p.mu is held.
+func (p *Pipeline) resignFormer(ctx context.Context) error {
+	if !p.former {
+		return nil
+	}
+	p.former = false
+	var errs []error
+	for _, k := range slices.Clone(p.ids) {
+		e := p.q[k]
+		if _, mine := e.sigs[p.self]; mine {
+			continue
+		}
+		if err := p.sign(ctx, e.Item); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (p *Pipeline) enqueue(k id, it Item, hash, digest [32]byte, sig [65]byte, own common.Address, atMs int64) {
 	e := &entry{Item: it, hash: hash, digest: digest, signedAtMs: atMs,
-		sigs: map[common.Address][65]byte{p.self: sig}, delay: map[cert.Target]int64{}, again: map[cert.Target]int64{}}
+		sigs: map[common.Address][65]byte{own: sig}, delay: map[cert.Target]int64{}, again: map[cert.Target]int64{}}
 	for _, s := range p.posted.take(k) {
 		e.add(s)
 	}
@@ -433,16 +486,23 @@ func (p *Pipeline) publish(f cert.Fact, hash, digest [32]byte, sig [65]byte) err
 	if p.d.Faults.Has(faults.NoHTTPS) {
 		return nil
 	}
+	file := publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+		Fields: f.FieldsText(), Payload: f.Payload, Signature: hexutil.Encode(sig[:])}
+	old, found, err := p.d.Pub.GetCert(f.Type, f.Key())
+	if found = err == nil && found; found {
+		// the same signature over the same fact is the same signer's: it is not recovered again (a start reads every
+		// certificate ever signed)
+		file.Signer = old.Signer
+		if old == file && common.IsHexAddress(old.Signer) {
+			p.published = id{f.Type, f.Key()}
+			return nil
+		}
+	}
 	signer, err := recovered(digest, sig)
 	if err != nil {
 		signer = p.self
 	}
-	file := publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
-		Fields: f.FieldsText(), Payload: f.Payload, Signer: signer.Hex(), Signature: hexutil.Encode(sig[:])}
-	if old, ok, err := p.d.Pub.GetCert(f.Type, f.Key()); err == nil && ok && old == file {
-		p.published = id{f.Type, f.Key()}
-		return nil
-	}
+	file.Signer = signer.Hex()
 	if err := p.d.Pub.PutCert(file); err != nil {
 		return fmt.Errorf("pipeline: publishing %s %s: %w", f.Type.Name(), f.Key(), err)
 	}
@@ -522,47 +582,135 @@ func (p *Pipeline) itemOf(rec store.CertRecord) (Item, error) {
 	return it, nil
 }
 
-// Restore queues every stored certificate that is not settled at all its targets, in the order first signed. A fact
+const (
+	// restorePage is how many stored certificates Restore holds at a time.
+	restorePage = 2000
+	// restoredReport is Restore's mark in the store; maxOpenBelow bounds its list.
+	restoredReport = "restart/restored"
+	maxOpenBelow   = 1024
+)
+
+// restoredMark says how far the stored certificates were found settled at an earlier start: every one recorded up to
+// Through (in the order of the store's records) was settled at all its targets, with its file published, but those of
+// Open. A settled relay never changes, so a later start looks at those only for their files (stress S2-3).
+type restoredMark struct {
+	Through uint64   `json:"through"`
+	Open    []uint64 `json:"open,omitempty"`
+}
+
+func (p *Pipeline) restored() (m restoredMark, err error) {
+	data, ok, err := p.d.Store.Report(restoredReport)
+	if err != nil || !ok {
+		return m, err
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return restoredMark{}, nil // not readable: everything is looked at again
+	}
+	return m, nil
+}
+
+// Restore queues every stored certificate that is not settled at all its targets, in the order first recorded. A fact
 // recorded and not yet signed (a crash in between) is signed: it is the same fact. So is one signed with a former key.
+// The certificates are read a page at a time, and what was found settled is marked in the store: a start with years
+// behind it reads the old ones without working on them again. A Restore that is cut (ctx) has kept what it did.
 func (p *Pipeline) Restore(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	recs, err := p.d.Store.CertsSince(0)
+	mark, err := p.restored()
 	if err != nil {
 		return fmt.Errorf("pipeline: %w", err)
 	}
-	if err := p.keepDecided(recs); err != nil {
-		return err
+	wasOpen := map[uint64]bool{}
+	for _, seq := range mark.Open {
+		wasOpen[seq] = true
 	}
-	slices.SortStableFunc(recs, func(a, b store.CertRecord) int { return int(a.AtMs - b.AtMs) })
+	next := restoredMark{Through: mark.Through}
+	advancing, complete := true, false
 	var errs []error
-	for _, rec := range recs {
-		if rec.Fields == "" && rec.Payload == "" {
-			continue // recorded without its fact
+	var seq uint64
+	for !complete {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
 		}
-		it, err := p.itemOf(rec)
-		if err == nil {
-			p.note(it.Fact)
-			err = p.recallExpired(it)
+		page, err := p.d.Store.CertsAfter(seq, restorePage)
+		if err != nil {
+			return fmt.Errorf("pipeline: %w", err)
 		}
-		if err == nil {
-			var settled bool
-			settled, err = p.settled(id{rec.Type, rec.Key}, it.Targets)
+		complete = len(page) == 0
+		for _, sc := range page {
+			seq = sc.Seq
+			ok, err := p.restore(ctx, sc.CertRecord, seq <= mark.Through && !wasOpen[seq])
+			if err != nil {
+				errs = append(errs, err)
+			}
 			switch {
-			case err != nil:
-			case settled && rec.Sig != ([65]byte{}):
-				// a deleted file is written again. Nobody needs a signature of the present key: none is made
-				digest := cert.Digest(p.d.ChainID, it.Fact, p.d.Bridge, p.d.Vault)
-				err = p.publish(it.Fact, rec.Hash, digest, rec.Sig)
+			case seq <= mark.Through:
+				if !ok {
+					next.Open = append(next.Open, seq)
+				}
+			case !advancing:
+			case ok:
+				next.Through = seq
+			case len(next.Open) < maxOpenBelow:
+				next.Open, next.Through = append(next.Open, seq), seq
 			default:
-				err = p.sign(ctx, it)
+				advancing = false // too many are open: from here on the next start looks at all again
 			}
 		}
-		if err != nil {
-			errs = append(errs, err)
+	}
+	for _, old := range mark.Open {
+		if old > seq { // not reached by a Restore that was cut
+			next.Open = append(next.Open, old)
 		}
 	}
+	if complete {
+		p.decidedRead = true
+	}
+	if data, err := json.Marshal(next); err != nil {
+		errs = append(errs, err)
+	} else if err := p.d.Store.PutReport(restoredReport, data); err != nil {
+		errs = append(errs, fmt.Errorf("pipeline: %w", err))
+	}
 	return errors.Join(errs...)
+}
+
+// restore is Restore for one record. known: an earlier start found it settled and published. ok says that it is
+// settled and published now.
+func (p *Pipeline) restore(ctx context.Context, rec store.CertRecord, known bool) (ok bool, err error) {
+	if rec.Fields == "" && rec.Payload == "" {
+		return true, nil // recorded without its fact
+	}
+	// the decisions are all kept, and an expired certificate of an epoch raises its alarm again
+	if known && rec.Type != cert.Decision && !epochFact(rec.Type) && rec.Sig != ([65]byte{}) {
+		if p.d.Faults.Has(faults.NoHTTPS) {
+			return true, nil
+		}
+		if has, err := p.d.Pub.HasCert(rec.Type, rec.Key); err == nil && has {
+			return true, nil
+		}
+	}
+	it, err := p.itemOf(rec)
+	if err != nil {
+		return false, err
+	}
+	if rec.Type == cert.Decision {
+		p.decided[rec.Key] = it.Fact
+	}
+	p.note(it.Fact)
+	if err := p.recallExpired(it); err != nil {
+		return false, err
+	}
+	settled, err := p.settled(id{rec.Type, rec.Key}, it.Targets)
+	switch {
+	case err != nil:
+		return false, err
+	case settled && rec.Sig != ([65]byte{}):
+		// a deleted file is written again. Nobody needs a signature of the present key: none is made
+		digest := cert.Digest(p.d.ChainID, it.Fact, p.d.Bridge, p.d.Vault)
+		return true, p.publish(it.Fact, rec.Hash, digest, rec.Sig)
+	}
+	return false, p.sign(ctx, it)
 }
 
 // keepDecided takes the Decisions of all the stored certificates.
@@ -738,6 +886,9 @@ func (p *Pipeline) Alarms() []string {
 	}
 	if len(p.unconfigured) > 0 {
 		out = append(out, AlarmUnconfigured)
+	}
+	if p.behindSince != 0 && p.nowMs()-p.behindSince >= behindAfter.Milliseconds() {
+		out = append(out, AlarmSubmitBehind)
 	}
 	for _, k := range p.ids {
 		for _, t := range p.q[k].Targets {

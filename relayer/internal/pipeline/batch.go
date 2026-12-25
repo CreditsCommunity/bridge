@@ -6,7 +6,6 @@ package pipeline
 
 import (
 	"context"
-	"sync"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -45,28 +44,9 @@ func line(f cert.Fact) string {
 	return ""
 }
 
-// together sends the relays of out, at most MaxInFlight at once, and records their outcomes.
-func (p *Pipeline) together(ctx context.Context, out []*outgoing) []error {
-	before, measured := p.balance(ctx)
-	places := make(chan struct{}, p.d.MaxInFlight)
-	var wg sync.WaitGroup
-	for _, o := range out {
-		places <- struct{}{}
-		if ctx.Err() != nil || p.held() {
-			<-places
-			break
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-places }()
-			if o.err = p.start(o); o.err == nil {
-				p.call(ctx, o)
-			}
-		}()
-	}
-	wg.Wait()
-	// the fee of each is its share of what the wallet lost over all of them
+// record stores the outcomes of the relays of out, which have all ended. The fee of each is its share of what the
+// wallet lost over all of them, from before.
+func (p *Pipeline) record(ctx context.Context, out []*outgoing, before units.CS, measured bool) []error {
 	var fee, rest units.CS
 	handed := 0
 	for _, o := range out {

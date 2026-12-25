@@ -826,7 +826,10 @@ func TestResendMissingKeysReusesStoredFacts(t *testing.T) {
 	}
 	n.collect()
 	w.DropRelay("burns", "5")
-	n.run()
+	// a turn begins when Custody can take the id (spec 7.10): each id after the one before it
+	for i := 0; i < 6 && n.state(cert.Burn, "5", cert.TargetCustody).State != store.RelayDone; i++ {
+		n.run()
+	}
 	if _, ok := w.Record(5); ok {
 		t.Fatal("5 not dropped")
 	}

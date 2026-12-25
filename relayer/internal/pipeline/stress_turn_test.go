@@ -1,7 +1,6 @@
 package pipeline_test
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -13,9 +12,6 @@ import (
 // In a strict channel the turns of a certificate run from when it is signed, not from when the one before it applied:
 // after a queue all turns are over, and every relayer sends each of its certificates at the same moment.
 func TestStressTurnsHoldInAQueuedStrictChannel(t *testing.T) {
-	if os.Getenv("STRESS_FAULTS") == "" {
-		t.Skip("fault S3-1 is open: STRESS_FAULTS=1 runs it")
-	}
 	t.Parallel()
 	r := newRig(t, 5, 0)
 	for _, x := range r.nodes {

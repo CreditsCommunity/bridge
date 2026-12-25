@@ -2,7 +2,6 @@ package pipeline_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -34,9 +33,6 @@ func (s slowReads) CertDone(ctx context.Context, t cert.Type, key string) (contr
 // when its deadline (60 s) ends the reading: a queue that takes longer to read is not sent, a withdrawal, first in the
 // order, included, and every step begins at the front again. In a strict channel nothing is read past the one chosen.
 func TestStressSubmitGetsOnWithALongQueue(t *testing.T) {
-	if os.Getenv("STRESS_FAULTS") == "" {
-		t.Skip("fault S3-3 is open: STRESS_FAULTS=1 runs it")
-	}
 	t.Parallel()
 	for name, limit := range map[string]time.Duration{
 		"control: time for all":    20 * time.Second,

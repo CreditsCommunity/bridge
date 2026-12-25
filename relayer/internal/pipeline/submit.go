@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -170,9 +171,27 @@ func raisedBar(f cert.Fact, target cert.Target) bool {
 
 func hourly(f cert.Fact) bool { return f.Type == cert.Decision && f.Fields[1] == kindBondRelease }
 
-// SubmitStep relays, in Order, each queued certificate to each of its targets that has not received it and whose copy
-// signed it enough. Those chosen go together, at most MaxInFlight at once; with 1 each goes before the next is
-// decided. One failing certificate does not stop the others.
+// submitReserve is the end of a SubmitStep's time in which nothing more is read or started: it is left to the relays
+// under way, whose outcome would else be unknown. Of a step shorter than three times that, a third.
+const submitReserve = 20 * time.Second
+
+// behindAfter is how long the queue may go without being read to its end before AlarmSubmitBehind stands.
+const behindAfter = 10 * time.Minute
+
+type pair struct {
+	k id
+	t cert.Target
+}
+
+// SubmitStep relays each queued certificate to each of its targets that has not received it and whose copy signed it
+// enough, at most MaxInFlight at once; with 1 each goes before the next is decided. One failing certificate does not
+// stop the others.
+//
+// The order is Order's, in two parts (stress S3-3). First the signer sets, the strict channels and the superseding
+// ones: what goes one at a time is read again as soon as the one before it is in, for at most half of the step, so
+// that a withdrawal never waits behind the rest. Then the rest, each sent as soon as it is chosen, while the reading
+// goes on. A step that is cut by its time has sent what it chose, and the next one starts the rest where this one
+// stopped: no part of a long queue waits for ever behind another.
 func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -180,74 +199,185 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	for i, k := range p.ids {
 		items[i] = p.q[k].Item
 	}
-	type pair struct {
-		k id
-		t cert.Target
-	}
-	var queue []pair
+	var front, rest []pair
 	for _, it := range Order(items) {
 		k := id{it.Fact.Type, it.Fact.Key()}
 		if p.withheld(k.t) {
 			continue
 		}
+		group, _ := rank(it)
 		for _, t := range p.q[k].Targets {
 			if k.t == cert.SignerSet && p.d.Faults.Has(faults.DropCopy) && p.d.Faults.Arg(faults.DropCopy) == t.String() {
 				continue
 			}
-			queue = append(queue, pair{k, t})
+			if group < 3 {
+				front = append(front, pair{k, t})
+			} else {
+				rest = append(rest, pair{k, t})
+			}
 		}
 	}
-	var errs []error
+	if i := slices.Index(rest, p.resume); i > 0 {
+		rest = append(slices.Clone(rest[i:]), rest[:i]...)
+	}
+	// reading ends before the step does; the first part has half of the reading
+	read, frontEnd, cancel := ctx, ctx, func() {}
+	if end, ok := ctx.Deadline(); ok {
+		left := time.Until(end)
+		readEnd := end.Add(-min(submitReserve, left/3))
+		var cancelFront context.CancelFunc
+		read, cancel = context.WithDeadline(ctx, readEnd)
+		frontEnd, cancelFront = context.WithDeadline(read, readEnd.Add(-time.Until(readEnd)/2))
+		defer cancelFront()
+	}
+	defer cancel()
+
+	run := &submitRun{p: p, ctx: ctx, parallel: p.d.MaxInFlight > 1, setGoes: map[cert.Target]bool{}}
+	if run.parallel {
+		run.places = make(chan struct{}, p.d.MaxInFlight)
+	}
 	p.rechecks = 0
-	parallel := p.d.MaxInFlight > 1
-	setGoes := map[cert.Target]bool{} // the targets that get a signer set in this step, and nothing else
-	for len(queue) > 0 {
-		var batch []*outgoing
-		var later []pair
-		taken := map[string]bool{}
-		for _, x := range queue {
-			if ctx.Err() != nil {
-				return errors.Join(append(errs, ctx.Err())...)
-			}
-			if setGoes[x.t] {
-				continue
-			}
-			e := p.q[x.k]
-			channel := ""
-			if l := line(e.Fact); parallel && l != "" {
-				channel = l + " " + x.t.String()
-				if taken[channel] {
-					later = append(later, x)
-					continue
-				}
-			}
-			o, err := p.submit(ctx, x.k, e, x.t)
-			if err != nil {
-				errs = append(errs, relayError(x.k, x.t, err))
-			}
-			switch {
-			case o == nil:
-			case !parallel:
-				if err := p.send(ctx, o); err != nil {
-					errs = append(errs, relayError(x.k, x.t, err))
-				}
-			default:
-				batch = append(batch, o)
-				if channel != "" {
-					taken[channel] = true
-				}
-				if x.k.t == cert.SignerSet {
-					setGoes[x.t] = true
-				}
-			}
-		}
-		if len(batch) == 0 {
+	p.reads = map[string]keptRead{}
+	defer func() { p.reads = nil }()
+	for queue := front; len(queue) > 0; {
+		later, started, _ := run.pass(frontEnd, queue, true)
+		run.finish()
+		if started == 0 || frontEnd.Err() != nil {
 			break
 		}
-		errs = append(errs, p.together(ctx, batch)...)
 		queue = later
 	}
-	return errors.Join(append(errs, p.prune())...)
+	_, _, cut := run.pass(read, rest, false)
+	run.finish()
+	switch {
+	case cut == nil:
+		p.resume, p.behindSince = pair{}, 0
+	default:
+		p.resume = *cut
+		if p.behindSince == 0 {
+			p.behindSince = p.nowMs()
+		}
+		p.log.Info("the queue is longer than a submit step reads: the next one goes on from here",
+			"type", cut.k.t.Name(), "key", cut.k.key, "target", cut.t.String(), "queued", len(front)+len(rest))
+	}
+	if err := ctx.Err(); err != nil {
+		run.errs = append(run.errs, err)
+	}
+	return errors.Join(append(run.errs, p.prune())...)
+}
+
+// submitRun is one SubmitStep: the relays under way and what they gave.
+type submitRun struct {
+	p        *Pipeline
+	ctx      context.Context // the step's: a relay under way has all of it
+	parallel bool
+	places   chan struct{}
+	wg       sync.WaitGroup
+	out      []*outgoing // started and not yet recorded
+	before   units.CS    // the wallet before the first of out
+	measured bool
+	setGoes  map[cert.Target]bool // the targets that get a signer set in this step, and nothing else
+	errs     []error
+}
+
+// pass reads queue once, until read ends, and sends what is chosen. Of what goes one at a time (lines) it sends the
+// first of each line and gives the others back as later. cut is where the reading was ended by its time, nil when it
+// reached the end.
+func (r *submitRun) pass(read context.Context, queue []pair, lines bool) (later []pair, started int, cut *pair) {
+	p := r.p
+	taken := map[string]bool{}
+	for i, x := range queue {
+		if read.Err() != nil {
+			return later, started, &queue[i]
+		}
+		if r.setGoes[x.t] {
+			continue
+		}
+		e := p.q[x.k]
+		channel := ""
+		if l := line(e.Fact); r.parallel && lines && l != "" {
+			channel = l + " " + x.t.String()
+			if taken[channel] {
+				later = append(later, x)
+				continue
+			}
+		}
+		o, err := p.submit(read, x.k, e, x.t)
+		if err != nil {
+			if read.Err() != nil { // cut in a read: nothing is wrong with the certificate
+				return later, started, &queue[i]
+			}
+			r.errs = append(r.errs, relayError(x.k, x.t, err))
+		}
+		if o == nil {
+			// a strict channel takes its keys in order: behind one that is not in, none is asked about
+			if channel != "" && e.Strict {
+				if rec, _, err := p.d.Store.RelayState(x.k.t, x.k.key, x.t); err == nil && !settledFor(rec) &&
+					rec.State != store.RelayDone {
+					taken[channel] = true
+				}
+			}
+			continue
+		}
+		if !r.parallel {
+			if err := p.send(r.ctx, o); err != nil {
+				r.errs = append(r.errs, relayError(x.k, x.t, err))
+			}
+			clear(p.reads)
+			started++
+			continue
+		}
+		if !r.start(read, o) {
+			return later, started, &queue[i]
+		}
+		started++
+		if channel != "" {
+			taken[channel] = true
+		}
+		if x.k.t == cert.SignerSet {
+			r.setGoes[x.t] = true
+		}
+	}
+	return later, started, nil
+}
+
+// start sends o beside those under way, once one of the MaxInFlight places is free. false: the time to start one
+// is over, or the operator holds the wallet.
+func (r *submitRun) start(read context.Context, o *outgoing) bool {
+	p := r.p
+	select {
+	case r.places <- struct{}{}:
+	case <-read.Done():
+		return false
+	}
+	if read.Err() != nil || p.held() {
+		<-r.places
+		return false
+	}
+	if len(r.out) == 0 {
+		r.before, r.measured = p.balance(r.ctx)
+	}
+	r.out = append(r.out, o)
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer func() { <-r.places }()
+		if o.err = p.start(o); o.err == nil {
+			p.call(r.ctx, o)
+		}
+	}()
+	return true
+}
+
+// finish waits for the relays under way and records their outcomes.
+func (r *submitRun) finish() {
+	if len(r.out) == 0 {
+		return
+	}
+	r.wg.Wait()
+	clear(r.p.reads) // the relays changed what they tell
+	r.errs = append(r.errs, r.p.record(r.ctx, r.out, r.before, r.measured)...)
+	r.out = nil
 }
 
 func relayError(k id, t cert.Target, err error) error {
@@ -460,6 +590,16 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 	if waiting {
 		delays = e.again
 	}
+	// The turns start when the target can take the certificate, not when it was signed (stress S3-1): what waits in
+	// a queue (a strict channel behind its next id, an order outside Token's window, a pause) would else have all
+	// its turns behind it when its time comes, and every relayer would send it at the same moment, all but one
+	// refused and paid.
+	if !p.held() {
+		if ready, err := p.ready(ctx, e.Fact, t); !ready || err != nil {
+			delete(delays, t)
+			return nil, err
+		}
+	}
 	due, chosen := delays[t]
 	if !chosen {
 		due = now + p.wait(set.Members, k, t, rec.Refusals+rec.Moves).Milliseconds()
@@ -498,32 +638,60 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 
 // ready checks, before a paid call that would be refused, Mint's mismatch, the strict channels' next id, Token's window
 // and Token's pause (Decision 36).
+//
+// Inside a SubmitStep a value read for one certificate serves the others for readyFresh, and until a relay of the step
+// has ended: a queue of hundreds asks Token's window and pause (which can be a paid read) once, not once each. A value
+// that old can only hold a certificate back for a moment, or let through one that a pause begun in those seconds
+// refuses.
 func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool, error) {
 	ten := p.d.Ten()
 	n, _ := strconv.ParseUint(f.Fields[0], 10, 64)
 	switch {
 	case f.Type == cert.Mint && ten.Mint != nil:
-		_, open, err := ten.Mint.Mismatch(ctx) // a plain getter; Mint refuses every mint meanwhile
+		open, err := kept(p, "mismatch", func() (bool, error) {
+			_, open, err := ten.Mint.Mismatch(ctx) // a plain getter; Mint refuses every mint meanwhile
+			return open, err
+		})
 		return err == nil && !open, err
 	case f.Type == cert.Burn && ten.Custody != nil:
-		next, err := ten.Custody.NextWithdrawalID(ctx)
+		next, err := kept(p, "withdrawal", func() (uint64, error) { return ten.Custody.NextWithdrawalID(ctx) })
 		return err == nil && next == n, err
 	case f.Type == cert.ExchangeDebits && ten.Token != nil:
-		d, err := ten.Token.Debits(ctx)
+		d, err := kept(p, "debits", func() (contracts.DebitsState, error) { return ten.Token.Debits(ctx) })
 		if err != nil || d.Next != n {
 			return false, err
 		}
-		pause, err := ten.Token.Pause(ctx)
+		pause, err := kept(p, "pause", func() (contracts.PauseState, error) { return ten.Token.Pause(ctx) })
 		return err == nil && pause.Kind != 2, err
 	case f.Type == cert.MintOrder && ten.Token != nil:
-		w, err := ten.Token.OrdersApplied(ctx)
+		w, err := kept(p, "orders", func() (contracts.Window, error) { return ten.Token.OrdersApplied(ctx) })
 		if err != nil || n >= w.MintedBelow+mintWindow {
 			return false, err
 		}
-		pause, err := ten.Token.Pause(ctx)
+		pause, err := kept(p, "pause", func() (contracts.PauseState, error) { return ten.Token.Pause(ctx) })
 		return err == nil && pause.Kind == 0, err
 	}
 	return true, nil
+}
+
+// readyFresh is how long a SubmitStep relies on a value it read for ready.
+const readyFresh = 5 * time.Second
+
+type keptRead struct {
+	v  any
+	at time.Time
+}
+
+// kept is read's value, from this SubmitStep's reads when one is fresh; outside a step it is always read.
+func kept[T any](p *Pipeline, name string, read func() (T, error)) (T, error) {
+	if k, ok := p.reads[name]; ok && time.Since(k.at) < readyFresh {
+		return k.v.(T), nil
+	}
+	v, err := read()
+	if err == nil && p.reads != nil {
+		p.reads[name] = keptRead{v, time.Now()}
+	}
+	return v, err
 }
 
 // epochFact is a certificate Rewards takes only during the epoch after its own, which its NotBefore starts.

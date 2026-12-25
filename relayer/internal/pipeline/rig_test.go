@@ -71,6 +71,8 @@ type node struct {
 	urls   map[common.Address]string
 	// hook changes the adapters this relayer's pipeline uses.
 	hook func(contracts.Ten) contracts.Ten
+	// formerKey is Deps.FormerKey.
+	formerKey func([]cert.Target) bool
 	// wrapStore changes the store the pipeline uses.
 	wrapStore func(*store.Store) pipeline.Store
 	// decisions is what Gov shows (Deps.Decisions).
@@ -149,6 +151,7 @@ func (n *node) build() {
 		Depth:       func() pipeline.Depth { return rigDepth{n.r} },
 		Head:        n.r.head,
 		MaxInFlight: n.inFlight, Turn: n.turn, Wallet: n.wallet,
+		FormerKey: func(t []cert.Target) bool { return n.formerKey != nil && n.formerKey(t) },
 	})
 }
 

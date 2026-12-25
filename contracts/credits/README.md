@@ -276,7 +276,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
-| **`CsUsdcToken`** (pruned; `relayMany`, `getCertsDone`, parking and `unpark`, revision 9.19) | speed C3-C4 | **93,545** | 27 | **95,519** (95,597 / 95,519) |
+| **`CsUsdcToken`** (pruned; `relayMany`, `getCertsDone`, parking and `unpark`, revision 9.19) | speed C3-C4 | **92,271** | 26 | **94,212** (94,290 / 94,212) |
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |

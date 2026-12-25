@@ -6,9 +6,7 @@ import com.credits.scapi.v3.SmartContract;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 
 /**
  * CsUsdcToken (spec §5.5, §5.10, §5.14; plan Tasks 15-19): the csUSDC ledger with the EXCHANGE account, allowances,
@@ -1376,54 +1374,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             byte[] r = new byte[len];
             System.arraycopy(key, 0, r, 0, key.length);
             return r;
-        }
-    }
-
-//! module: Merkle
-//! requires: Enc Err
-    /** Merkle trees of keccak(left ‖ right) over 32-byte leaves (Decision 13). */
-    static final class Merkle {
-        private Merkle() {
-        }
-
-        /** The root; an odd last node is promoted to the next level unchanged. */
-        static byte[] root(List<byte[]> leaves) {
-            if (leaves == null || leaves.isEmpty()) {
-                throw Err.err("proof", "no leaves");
-            }
-            byte[][] level = new byte[leaves.size()][];
-            for (int i = 0; i < level.length; i++) {
-                level[i] = Enc.b32(leaves.get(i));
-            }
-            while (level.length > 1) {
-                byte[][] up = new byte[(level.length + 1) / 2][];
-                for (int i = 0; i < up.length; i++) {
-                    up[i] = 2 * i + 1 < level.length ? Enc.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
-                }
-                level = up;
-            }
-            return level[0];
-        }
-
-        /**
-         * True when leaf at index, hashed up with the siblings (bottom first), gives root. Full trees
-         * only: every level must have a sibling, so a leaf that root promoted unchanged (an odd last
-         * node) has no path here and never verifies.
-         */
-        static boolean verify(byte[] leaf, int index, byte[][] siblings, byte[] root) {
-            if (leaf == null || leaf.length != 32 || root == null || root.length != 32 || siblings == null
-                    || siblings.length > 30 || index < 0 || index >= (1 << siblings.length)) {
-                return false;
-            }
-            byte[] node = leaf;
-            for (int d = 0; d < siblings.length; d++) {
-                byte[] s = siblings[d];
-                if (s == null || s.length != 32) {
-                    return false;
-                }
-                node = ((index >> d) & 1) == 0 ? Enc.hash(node, s) : Enc.hash(s, node);
-            }
-            return Arrays.equals(node, root);
         }
     }
 
@@ -3098,7 +3048,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     }
 
 //! module: Ledger
-//! requires: Amt Cert Decisions Enc Err Merkle Recs
+//! requires: Amt Cert Decisions Enc Err Recs
 //! consts: HOLDER_CAP
     /**
      * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
@@ -3895,20 +3845,26 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             }
             byte[] keep = new byte[bal.length - PARK * BAL];
             byte[] rows = new byte[PARK * BAL];
-            List<byte[]> leaves = new ArrayList<>();
+            byte[][] tree = new byte[PARK][];
+            int taken = 0;
             int kept = 0;
             for (int i = 0; i < n; i++) {
                 long x = Recs.getLong(bal, i * BAL + 32);
                 if (may[i] && (x < cut || x == cut && equal-- > 0)) {
-                    System.arraycopy(bal, i * BAL, rows, leaves.size() * BAL, BAL);
-                    leaves.add(Enc.hash(Recs.slice(bal, i * BAL, BAL)));
+                    System.arraycopy(bal, i * BAL, rows, taken * BAL, BAL);
+                    tree[taken++] = Enc.hash(Recs.slice(bal, i * BAL, BAL));
                     parked += x;
                 } else {
                     System.arraycopy(bal, i * BAL, keep, kept++ * BAL, BAL);
                 }
             }
             bal = keep;
-            parkRoots = Recs.insert(parkRoots, 32, bucket, Merkle.root(leaves));
+            for (int w = PARK / 2; w > 0; w /= 2) {
+                for (int i = 0; i < w; i++) {
+                    tree[i] = Enc.hash(tree[2 * i], tree[2 * i + 1]);
+                }
+            }
+            parkRoots = Recs.insert(parkRoots, 32, bucket, tree[0]);
             int old = Math.min(parkRows.length, (PARK_KEPT - 1) * PARK * BAL);
             byte[] r = new byte[old + rows.length];
             System.arraycopy(parkRows, parkRows.length - old, r, 0, old);
@@ -3928,22 +3884,23 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
          */
         void unpark(byte[] k, byte[] t, long bucket, int index, long u, byte[] path) {
             arg(t);
-            if (bucket < 0 || bucket >= parkRoots.length / 32) {
+            if (bucket < 0 || bucket >= parkRoots.length / 32 || index < 0 || index >= PARK) {
                 throw Err.err("proof", "bucket");
             }
             int o = (int) bucket * 32;
-            byte[][] siblings = new byte[8][];
-            for (int d = 0; d < 8; d++) {
-                siblings[d] = Recs.slice(path, d * 32, 32);
-            }
             byte[] row = Recs.rec(BAL, k);
             Recs.putLong(row, 32, u);
-            if (!Merkle.verify(Enc.hash(row), index, siblings, Recs.slice(parkRoots, o, 32))) {
-                throw Err.err("proof", "parked");
-            }
+            // up from the leaf as it was and as it will be (32 zero bytes), over the same siblings
+            byte[] was = Enc.hash(row);
             byte[] node = new byte[32];
             for (int d = 0; d < 8; d++) {
-                node = (index >> d & 1) == 0 ? Enc.hash(node, siblings[d]) : Enc.hash(siblings[d], node);
+                byte[] s = Recs.slice(path, d * 32, 32);
+                boolean left = (index >> d & 1) == 0;
+                was = left ? Enc.hash(was, s) : Enc.hash(s, was);
+                node = left ? Enc.hash(node, s) : Enc.hash(s, node);
+            }
+            if (Recs.cmp(parkRoots, o, was, 32) != 0) {
+                throw Err.err("proof", "parked");
             }
             System.arraycopy(node, 0, parkRoots, o, 32);
             if (bucket >= firstKept()) {

@@ -1,5 +1,5 @@
 //! module: Ledger
-//! requires: Amt Cert Decisions Enc Err Merkle Recs
+//! requires: Amt Cert Decisions Enc Err Recs
 //! consts: HOLDER_CAP
     /**
      * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
@@ -796,20 +796,26 @@
             }
             byte[] keep = new byte[bal.length - PARK * BAL];
             byte[] rows = new byte[PARK * BAL];
-            List<byte[]> leaves = new ArrayList<>();
+            byte[][] tree = new byte[PARK][];
+            int taken = 0;
             int kept = 0;
             for (int i = 0; i < n; i++) {
                 long x = Recs.getLong(bal, i * BAL + 32);
                 if (may[i] && (x < cut || x == cut && equal-- > 0)) {
-                    System.arraycopy(bal, i * BAL, rows, leaves.size() * BAL, BAL);
-                    leaves.add(Enc.hash(Recs.slice(bal, i * BAL, BAL)));
+                    System.arraycopy(bal, i * BAL, rows, taken * BAL, BAL);
+                    tree[taken++] = Enc.hash(Recs.slice(bal, i * BAL, BAL));
                     parked += x;
                 } else {
                     System.arraycopy(bal, i * BAL, keep, kept++ * BAL, BAL);
                 }
             }
             bal = keep;
-            parkRoots = Recs.insert(parkRoots, 32, bucket, Merkle.root(leaves));
+            for (int w = PARK / 2; w > 0; w /= 2) {
+                for (int i = 0; i < w; i++) {
+                    tree[i] = Enc.hash(tree[2 * i], tree[2 * i + 1]);
+                }
+            }
+            parkRoots = Recs.insert(parkRoots, 32, bucket, tree[0]);
             int old = Math.min(parkRows.length, (PARK_KEPT - 1) * PARK * BAL);
             byte[] r = new byte[old + rows.length];
             System.arraycopy(parkRows, parkRows.length - old, r, 0, old);
@@ -829,22 +835,23 @@
          */
         void unpark(byte[] k, byte[] t, long bucket, int index, long u, byte[] path) {
             arg(t);
-            if (bucket < 0 || bucket >= parkRoots.length / 32) {
+            if (bucket < 0 || bucket >= parkRoots.length / 32 || index < 0 || index >= PARK) {
                 throw Err.err("proof", "bucket");
             }
             int o = (int) bucket * 32;
-            byte[][] siblings = new byte[8][];
-            for (int d = 0; d < 8; d++) {
-                siblings[d] = Recs.slice(path, d * 32, 32);
-            }
             byte[] row = Recs.rec(BAL, k);
             Recs.putLong(row, 32, u);
-            if (!Merkle.verify(Enc.hash(row), index, siblings, Recs.slice(parkRoots, o, 32))) {
-                throw Err.err("proof", "parked");
-            }
+            // up from the leaf as it was and as it will be (32 zero bytes), over the same siblings
+            byte[] was = Enc.hash(row);
             byte[] node = new byte[32];
             for (int d = 0; d < 8; d++) {
-                node = (index >> d & 1) == 0 ? Enc.hash(node, siblings[d]) : Enc.hash(siblings[d], node);
+                byte[] s = Recs.slice(path, d * 32, 32);
+                boolean left = (index >> d & 1) == 0;
+                was = left ? Enc.hash(was, s) : Enc.hash(s, was);
+                node = left ? Enc.hash(node, s) : Enc.hash(s, node);
+            }
+            if (Recs.cmp(parkRoots, o, was, 32) != 0) {
+                throw Err.err("proof", "parked");
             }
             System.arraycopy(node, 0, parkRoots, o, 32);
             if (bucket >= firstKept()) {

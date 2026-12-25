@@ -5,9 +5,7 @@ import com.credits.scapi.v3.SmartContract;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 
 /**
  * CsUsdcToken (spec §5.5, §5.10, §5.14; plan Tasks 15-19): the csUSDC ledger with the EXCHANGE account, allowances,

@@ -68,15 +68,21 @@
          * over mintedBelow (`limit`), not minted (`done`), while blocked with a limit set below it (`blocked`).
          */
         void check(long id, long nextDeposit) {
+            String w = refusal(id, nextDeposit);
+            if (w != null) {
+                throw Err.err(w, "limit".equals(w) ? "window" : "done".equals(w) ? "mint" : "limit");
+            }
+        }
+
+        /** The word check throws for id (`limit`, `done`, `blocked`), null when a mint of id passes it. */
+        String refusal(long id, long nextDeposit) {
             if (id - nextDeposit >= Done.WINDOW || id - done.below >= Done.WINDOW) {
-                throw Err.err("limit", "window");
+                return "limit";
             }
             if (done.has(id)) {
-                throw Err.err("done", "mint");
+                return "done";
             }
-            if (blocked && blockLimit >= 0 && id >= blockLimit) {
-                throw Err.err("blocked", "limit");
-            }
+            return blocked && blockLimit >= 0 && id >= blockLimit ? "blocked" : null;
         }
 
         void add(long id, byte[] hash, long mask, long now, long nonce) {

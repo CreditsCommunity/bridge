@@ -29,6 +29,7 @@ import deploy_tx  # noqa: E402
 
 import blocks  # noqa: E402
 import meter  # noqa: E402
+import snapshot  # noqa: E402
 import server  # noqa: E402
 
 CS = 10 ** 18
@@ -722,3 +723,26 @@ def test_meter_measures_getters_on_the_state_of_then_and_of_now(chain):
     assert w["states"] == {meter.short(address): 1} and w["lists"]["blocks"] == chain.head() + 1
     json.dumps(w)
     assert m.window(chain, 60)["gets"] == 0
+
+
+# ---- the restart of the executor (branch test/epoch-executor-restart) ---------------------------------------------------
+def test_restart_loses_no_run(real, registry, tmp_path):
+    m = meter.Meter(real.chain.engine, os.environ.get("HARNESS_JDK", ""))
+    pid, stop, answers = m._engine.ex.proc.pid, threading.Event(), []
+
+    def ask():
+        while not stop.is_set():
+            answers.append(real.TransactionFlow(getter(MASTER, registry, "getState")).status.code)
+    asking = [threading.Thread(target=ask) for _ in range(4)]
+    [t.start() for t in asking]
+    time.sleep(2)
+    m._threads.read(pid)
+    s = snapshot.take(pid, m._jdk, tmp_path, "a")
+    before = len(answers)
+    waited = m._engine.restart()
+    time.sleep(2)
+    stop.set()
+    [t.join() for t in asking]
+    print(s, waited, before, len(answers), sorted((p.name, p.stat().st_size) for p in (tmp_path / "a").iterdir()))
+    assert m._engine.ex.proc.pid != pid and before > 0 and len(answers) > before and set(answers) == {0}
+    assert s["gc"]["YGC"] and s["code_kb"] and s["strings"] and s["loaders"]

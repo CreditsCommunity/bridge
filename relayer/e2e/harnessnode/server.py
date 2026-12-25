@@ -16,6 +16,7 @@ that decides the transaction is sealed. What it answers follows the node's api/s
   exactly the getters of plan Decision 31; sent as a signed call they answer and are charged.
 """
 import argparse
+import contextlib
 import itertools
 import os
 import pathlib
@@ -282,9 +283,41 @@ class ExecutorEngine:
                                                    timestamp=0)
 
         self.ex.stub = BlockTimeStub()
+        self._gate = threading.Condition()
+        self._running, self._closed = 0, False
 
     def start(self):
         self.ex.start()
+
+    @contextlib.contextmanager
+    def _open(self):
+        """A run of the executor: waits while it is being restarted."""
+        with self._gate:
+            self._gate.wait_for(lambda: not self._closed)
+            self._running += 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._running -= 1
+                self._gate.notify_all()
+
+    def restart(self):
+        """A new process of the same executor, between two runs: the runs asked meanwhile wait, none is lost.
+        Returns the seconds they waited at most."""
+        with self._gate:
+            self._closed = True
+            began = time.monotonic()
+            self._gate.wait_for(lambda: self._running == 0)
+        try:
+            self.ex.stop()
+            self.ex.node_port, self.ex.port = self.h.free_port(), self.h.free_port()
+            self.ex.start()
+        finally:
+            with self._gate:
+                self._closed = False
+                self._gate.notify_all()
+        return time.monotonic() - began
 
     def stop(self):
         self.ex.stop()
@@ -293,11 +326,12 @@ class ExecutorEngine:
         self.ex.stub.balances[address] = divmod(units, blocks.UNIT)
 
     def methods(self, bco):
-        c = self.ex.client()
-        try:
-            r = c.getContractMethods(bco, self.h.EXECUTOR_VERSION)
-        finally:
-            c.close()
+        with self._open():
+            c = self.ex.client()
+            try:
+                r = c.getContractMethods(bco, self.h.EXECUTOR_VERSION)
+            finally:
+                c.close()
         if r.status.code != 0:
             raise RuntimeError(f"getContractMethods: {self.h.first_line(r.status.message)}")
         out = {}
@@ -305,7 +339,11 @@ class ExecutorEngine:
             out.setdefault(m.name, set()).add(len(m.arguments))
         return {name: sorted(counts) for name, counts in out.items()}
 
-    def _run(self, caller, address, bco, state, headers, time_ms):
+    def _run(self, *args):
+        with self._open():
+            return self._execute(*args)
+
+    def _execute(self, caller, address, bco, state, headers, time_ms):
         h = self.h
         access = next(self._ids)
         if time_ms is not None:
@@ -417,6 +455,8 @@ def main(argv):
     ap.add_argument("--clock-offset", metavar="FILE",
                     help="seconds the node's clock runs ahead of the machine's, read at each use")
     ap.add_argument("--meter", type=int, metavar="SECONDS", help="print what the calls took, every so often (meter.py)")
+    ap.add_argument("--restart-at", type=int, default=0, metavar="WINDOW", help="restart the executor once after this window")
+    ap.add_argument("--snapshots", metavar="DIR", help="where the JVM's snapshots go")
     a = ap.parse_args(argv)
     if len(a.jar) != 1:
         ap.error("one --jar: a harness node runs one executor")
@@ -443,7 +483,7 @@ def main(argv):
                 chain.engine = engine
             node = Node(chain, a.port, a.block_ms, a.host)
             if a.meter:
-                engine.watch(chain, node.handler, a.meter)
+                engine.watch(chain, node.handler, a.meter, a.restart_at, a.snapshots)
             node.start()
             print(f"harness node: executor {name}, listening on {a.host}:{a.port}", flush=True)
             done.wait()

@@ -13,6 +13,8 @@ import time
 
 import base58
 
+import snapshot
+
 FREEZE_S = 900          # by then the suite `epoch` is past its genesis
 TICKS = os.sysconf("SC_CLK_TCK")
 API = ("TransactionsGet", "PoolInfoGet", "PoolListGetStable", "SyncStateGet", "WalletBalanceGet", "WalletDataGet",
@@ -44,6 +46,12 @@ class Meter:
         self._frozen = None
         self._began = time.monotonic()
         self._cpu = None
+        self._threads = snapshot.Threads()
+        self._counts = collections.Counter()
+
+    def _count(self, what):
+        with self._lock:
+            self._counts[what] += 1
 
     def __getattr__(self, name):
         return getattr(self._engine, name)
@@ -61,11 +69,23 @@ class Meter:
     def get(self, initiator, address, bco, state, method, params):
         with self._lock:
             self._last.setdefault(address, (initiator, address, bco, state, method, params))
-        return self._timed(f"get {short(address)} {method}", self._engine.get, initiator, address, bco, state, method, params)
+        r = self._timed(f"get {short(address)} {method}", self._engine.get, initiator, address, bco, state, method, params)
+        self._count("getter" if r[0] == 0 else "getter failed")
+        return r
 
     def call(self, initiator, address, bco, state, method, params, time_ms):
-        return self._timed(f"call {short(address)} {method}", self._engine.call, initiator, address, bco, state, method,
-                           params, time_ms)
+        r = self._timed(f"call {short(address)} {method}", self._engine.call, initiator, address, bco, state, method,
+                        params, time_ms)
+        self._count("signed" if r.ok else "signed failed")
+        return r
+
+    def deploy(self, *args):
+        self._count("deploy")
+        return self._engine.deploy(*args)
+
+    def methods(self, bco):
+        self._count("getContractMethods")
+        return self._engine.methods(bco)
 
     def _probe(self, chain):
         """The kept getter of each contract, on the state of then and of now: {contract: [ms then, ms now]}."""
@@ -99,6 +119,7 @@ class Meter:
         """What happened since the last window."""
         probes = self._probe(chain)
         with self._lock:
+            counts, self._counts = self._counts, collections.Counter()
             sums, self._sums = self._sums, collections.defaultdict(lambda: [0, 0.0, 0.0])
         gets = [s for k, s in sums.items() if k.startswith("get ")]
         runs = sum(s[0] for k, s in sums.items() if k.startswith(("get ", "call "))) + 2 * len(probes)
@@ -107,11 +128,11 @@ class Meter:
         own, own_mb = process(os.getpid())
         before, self._cpu = self._cpu or (java, own), (java, own)
         with chain.lock:
-            lists = {"blocks": len(chain.blocks), "rows": sum(map(len, chain.txs_of.values())),
-                     "longest": max(map(len, chain.txs_of.values()), default=0), "signatures": len(chain._signatures),
+            lists = {"blocks": len(chain.blocks), "signatures": len(chain._signatures),
                      "stub.calls": len(getattr(getattr(getattr(self._engine, "ex", None), "stub", None), "calls", []))}
             states = {short(a): len(c.state) for a, c in chain.contracts.items()}
         return {
+            "counts": counts, "jvm": self._threads.read(pid),
             "gets": sum(s[0] for s in gets), "get_ms": round(sum(s[1] for s in gets) * 1000 / max(1, sum(s[0] for s in gets)), 1),
             # how many getters ran at once, on average: with more, each takes longer
             "at_once": round(sum(s[1] for s in gets) / seconds, 2),
@@ -121,14 +142,17 @@ class Meter:
             "load": os.getloadavg()[0], "probe_then_now_ms": probes, "states": states, "lists": lists,
             "took": {k: [s[0], round(s[1] * 1000 / s[0], 1), round(s[2] * 1000)] for k, s in sorted(sums.items())}}
 
-    def watch(self, chain, handler, seconds):
+    def watch(self, chain, handler, seconds, restart_at=0, snapshots=None):
         """Measures handler's calls too, and prints a window every so many seconds."""
         for name in API:
             f = getattr(handler, name)
             setattr(handler, name, lambda *a, _f=f, _n=name: self._timed(f"api {_n}", _f, *a))
 
+        # before the restart: early, twice between, and just before; after it: warm, and as late as is sure to be reached
+        points = {restart_at * k // 4 for k in (1, 2, 3, 4)} | {restart_at + 6, restart_at + 14, restart_at + 20}
+
         def loop():
-            last = time.monotonic()
+            n, last = 0, time.monotonic()
             while True:
                 time.sleep(seconds)
                 now = time.monotonic()
@@ -139,4 +163,16 @@ class Meter:
                 last = now
                 line["time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 print("METER " + json.dumps(line) + "\n", end="", flush=True)
+                n += 1
+                try:
+                    if snapshots and n in points:
+                        s = snapshot.take(self._engine.ex.proc.pid, self._jdk, snapshots, f"window{n:03d}")
+                        print("SNAPSHOT " + json.dumps(s) + "\n", end="", flush=True)
+                    if n == restart_at:
+                        took = self._engine.restart()
+                        with self._lock:
+                            self._cpu = (0.0, self._cpu[1]) if self._cpu else None
+                        print(f"RESTART after window {n}: the runs waited {took:.1f} s\n", end="", flush=True)
+                except Exception as e:
+                    print(f"SNAPSHOT or RESTART failed: {type(e).__name__}: {e}\n", end="", flush=True)
         threading.Thread(target=loop, daemon=True).start()

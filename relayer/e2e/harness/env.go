@@ -320,7 +320,10 @@ func (e *Env) startNode(ctx context.Context) error {
 		"--block-ms", strconv.Itoa(e.opts.blockMs), "--fund", master.B58() + "=100000000",
 		"--work", filepath.Join(e.Work, "node"), "--clock-offset", filepath.Join(e.Work, nodeClock)}
 	if v := os.Getenv("E2E_METER"); v != "" {
-		argv = append(argv, "--meter", v)
+		argv = append(argv, "--meter", v, "--snapshots", filepath.Join(e.Work, "logs", "jvm"))
+		if at := os.Getenv("E2E_RESTART_AT"); at != "" {
+			argv = append(argv, "--restart-at", at)
+		}
 	}
 	for i := range e.Relayers {
 		f := e.newFounder(i)

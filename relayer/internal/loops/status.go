@@ -322,6 +322,7 @@ func (e *Env) budgetOver(ctx context.Context, start time.Time) bool {
 func (e *Env) endCut(ctx context.Context, b *factBook, errs ...error) error {
 	if ctx.Err() != nil {
 		for _, k := range b.fresh {
+			delete(b.Tried, b.Pending[k].Paid)
 			delete(b.Pending, k)
 		}
 		b.fresh = nil

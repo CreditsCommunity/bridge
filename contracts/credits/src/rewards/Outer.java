@@ -82,7 +82,13 @@ public class CsUsdcRewards extends SmartContract {
         }
         if (linked()) {
             params.prune(now);
+            long old = params.ownerPpm;
+            long at = now;
+            for (Decisions.Pending p : decisions.pending) {
+                at = p.kind == RewardsPolicy.K_PARAM && p.due <= now ? p.due : at;     // a raise is in force from its due time
+            }
             decisions.runDue(now, false, params, b);
+            share(old, at);
             acct.prune(Accounting.epoch(now, core.genesis.t0));
             acct.flagWork(flags, ends[FLAGS], bridge(), mirror, now, b);
         } else if (method != M_RELAY) {
@@ -167,6 +173,13 @@ public class CsUsdcRewards extends SmartContract {
         return r[0] == 0 ? "received" : "applied";
     }
 
+    /** ownerShare was `old` until `at`: Accounting keeps what the epochs ended before `at` are split with. */
+    private void share(long old, long at) {
+        if (params.ownerPpm != old) {
+            acct.shareChanged(old, at, core.genesis.t0);
+        }
+    }
+
     /**
      * A Decision (§5.9.2): admitVersion, retireVersion, param (`ownerShare`) and block, a majority of the copy, on the
      * `decisions.rewards` target end (each proposal id once; Decisions checks the seq per (kind, key), 256 subjects at most).
@@ -174,7 +187,9 @@ public class CsUsdcRewards extends SmartContract {
      * than an hour ahead is `time` (both in Decisions).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
+        long old = params.ownerPpm;
         String r = decisions.receive(c, payload, mask, n, now, false, params);
+        share(old, now);
         if (decisionWin.first(c.u64(0))) {
             ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
         } else {

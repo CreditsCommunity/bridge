@@ -2199,7 +2199,8 @@ end with what arrived (at least one source; the answer `time: not ready` before)
   epoch end + 2 days), so nobody loses its list to a caller's haste (griefing). A member with no `Payees` is paid its whole
   share at its `csReturn` (from the `RelayerStatus`, not its node wallet);
 - **split**: `floor(10⁹ / eligible)` parts per 10⁹ for each; the remainder belongs to nobody and joins Exchange's next pot;
-  the owner's share (`ownerShare` at the start of the close), the rounding of the payees' split and any payee part below
+  the owner's share (the `ownerShare` in force when the epoch ended: a raise counts from the moment its 7 days are over, a cut from its
+  arrival, and a change that comes into force after the epoch end does not reach back to it), the rounding of the payees' split and any payee part below
   10⁶ ppb (0.001 of the pot) to the `csReturn`, the rest pro rata to the payees (≤ 16), summed per wallet and sent as
   `Payout` parts of at most 64 wallets; no zero-amount line is emitted (Exchange would refuse the whole part);
 - **low participation**: `done` below 50 % of `expected` over this and the previous closed epoch → the participation flag

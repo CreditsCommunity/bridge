@@ -156,6 +156,44 @@ final class AccountingTest {
         }
     }
 
+    /** The part of `wallet` in part 0 of epoch 0's payout (0 when absent). */
+    static long partOf(CsUsdcRewards.Accounting a, String wallet) {
+        for (String e : payoutPayload(a, 0, 0).split(",")) {
+            if (e.startsWith(wallet + ":")) {
+                return Long.parseLong(e.substring(e.indexOf(':') + 1));
+            }
+        }
+        return 0L;
+    }
+
+    /** Epoch 0 of 3 members closed with ownerPpm now, member 0 with one payee: that payee's part. */
+    static long payeeAfter(java.util.function.Consumer<CsUsdcRewards.Accounting> changes, long ownerPpm) {
+        CsUsdcRewards.Accounting a = full(3);
+        a.payees(payees(0, 0, wallet(6, 1) + ":5"), 1, members(3));
+        changes.accept(a);
+        Check.isTrue(a.close(0, NOW, T0, mirror(3, T0), members(3), budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, ownerPpm));
+        return partOf(a, wallet(6, 1));
+    }
+
+    /** An epoch is split with the ownerShare in force at its end: a change made after it does not reach back (review F2 M-1). */
+    static void testEpochIsSplitWithTheShareAtItsEnd() {
+        long half = 333_333_333L - 166_666_666L;                                    // the payees' part at 0.5
+        long fifth = 333_333_333L - 266_666_666L;                                   // at 0.8
+        Check.eq(fifth, payeeAfter(a -> { }, 800_000L));                            // no change recorded: the value of now
+        // raised to 0.8 one day after the epoch ended: the epoch keeps 0.5
+        Check.eq(half, payeeAfter(a -> a.shareChanged(500_000L, T0 + EPOCH + DAY, T0), 800_000L));
+        Check.eq(half, payeeAfter(a -> a.shareChanged(500_000L, T0 + EPOCH, T0), 800_000L));         // at the end exactly: the next epoch's
+        // the change came into force inside the epoch: it counts
+        Check.eq(fifth, payeeAfter(a -> a.shareChanged(500_000L, T0 + EPOCH - 1, T0), 800_000L));
+        // two changes after the end: the value before the first one
+        Check.eq(half, payeeAfter(a -> {
+            a.shareChanged(500_000L, T0 + EPOCH + 1, T0);
+            a.shareChanged(600_000L, T0 + EPOCH + DAY, T0);
+        }, 800_000L));
+        // a cut after the end does not reach back either
+        Check.eq(fifth, payeeAfter(a -> a.shareChanged(800_000L, T0 + EPOCH + DAY, T0), 500_000L));
+    }
+
     // ---- Participation and Payees --------------------------------------------------------------
 
     static void testParticipationRules() {

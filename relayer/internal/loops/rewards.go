@@ -757,7 +757,7 @@ type RewardMember struct {
 type RewardInputs struct {
 	Epoch        uint64
 	EpochStartMs int64
-	OwnerPpm     uint64 // ownerShare in parts per million, as of the start of the close
+	OwnerPpm     uint64 // ownerShare in parts per million, as in force when the epoch ended
 	// Participation is the applied entries of each source that arrived.
 	Participation [][]cert.PartEntry
 	Members       []RewardMember
@@ -1011,7 +1011,7 @@ func (e *Env) derivePayout(ctx context.Context, acc contracts.Accounting, t0 int
 	if err != nil {
 		return nil, none, false, errors.Join(errRead, err)
 	}
-	h.runDue(h.LastMs)
+	h.runDue(h.LastMs, t0)
 	if shown, err := units.ParseCS(params["ownerShare"]); err != nil || uint64(shown) != h.Owner {
 		return nil, none, false, missing("the ownerShare in force")
 	}

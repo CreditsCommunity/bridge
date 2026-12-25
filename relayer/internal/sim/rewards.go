@@ -67,6 +67,8 @@ type rewardsModel struct {
 	versions     versionSet
 	blocked      bool
 	ownerPpm     int64
+	// shareBefore is ownerShare before the first change of epoch shareEpoch (-1: never changed).
+	shareBefore, shareEpoch int64
 }
 
 func newRewards() *rewardsModel {
@@ -75,7 +77,7 @@ func newRewards() *rewardsModel {
 			"participation.mint", "participation.tally", ">payouts", "decisions.rewards")},
 		flags: flagTable{source: cert.TargetRewards}, eps: map[uint64]*epochIn{}, closed: map[uint64]bool{},
 		joined: map[[32]byte]int64{}, closing: -1, prevEpoch: -1, planEpoch: -1, plan: map[[32]byte]uint64{},
-		versions: versionSet{}, ownerPpm: minOwnerShare,
+		versions: versionSet{}, ownerPpm: minOwnerShare, shareEpoch: -1,
 	}
 }
 
@@ -124,7 +126,14 @@ func (m *rewardsModel) beginBudget(c *callCtx) (budget int) {
 		return budget
 	}
 	m.versions.prune(c.now)
+	old, at := m.ownerPpm, c.now
+	for _, p := range m.dec.pending {
+		if p.kind == kindParam && p.due <= c.now {
+			at = p.due // a raise is in force from its due time
+		}
+	}
 	m.dec.runDue(c, false, m)
+	m.shareChanged(old, at)
 	cur := m.epochOf(c.now)
 	for _, e := range sortedIDs(m.eps) {
 		if int64(e) < cur-1 && int64(e) != m.closing {
@@ -312,6 +321,9 @@ func (m *rewardsModel) close(c *callCtx, epoch uint64, b int) bool {
 			m.members = append(m.members, x.NodeWallet)
 		}
 		m.owner, m.elig, m.eligibleN, m.emitted = m.ownerPpm, 0, 0, 0
+		if m.shareEpoch > int64(epoch) {
+			m.owner = m.shareBefore // the share in force when the epoch ended
+		}
 		m.plan, m.planEpoch = map[[32]byte]uint64{}, int64(epoch)
 		m.curD, m.curE = [mirrorSize]int64{}, [mirrorSize]int64{}
 	}
@@ -468,7 +480,10 @@ func (m *rewardsModel) free(s int) {
 func (m *rewardsModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 	switch f.Type {
 	case cert.Decision:
-		return m.receiveDecision(c, f, m.verify(c, f, sigs, 0), false, m)
+		old := m.ownerPpm
+		r := m.receiveDecision(c, f, m.verify(c, f, sigs, 0), false, m)
+		m.shareChanged(old, c.now)
+		return r
 	case cert.Payees:
 		need(m.verify(c, f, sigs, 0), m.copy.th().T)
 		m.payees(c, f)
@@ -483,6 +498,16 @@ func (m *rewardsModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 	}
 	throw("state", "type")
 	return ""
+}
+
+// shareChanged is Accounting.shareChanged: ownerShare was old until at.
+func (m *rewardsModel) shareChanged(old, at int64) {
+	if m.ownerPpm == old {
+		return
+	}
+	if e := m.epochOf(at); e != m.shareEpoch {
+		m.shareBefore, m.shareEpoch = old, e
+	}
 }
 
 // ---- decisions -----------------------------------------------------------------------------

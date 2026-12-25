@@ -83,7 +83,13 @@ public class CsUsdcRewards extends SmartContract {
         }
         if (linked()) {
             params.prune(now);
+            long old = params.ownerPpm;
+            long at = now;
+            for (Decisions.Pending p : decisions.pending) {
+                at = p.kind == RewardsPolicy.K_PARAM && p.due <= now ? p.due : at;     // a raise is in force from its due time
+            }
             decisions.runDue(now, false, params, b);
+            share(old, at);
             acct.prune(Accounting.epoch(now, core.genesis.t0));
             acct.flagWork(flags, ends[FLAGS], bridge(), mirror, now, b);
         } else if (method != M_RELAY) {
@@ -168,6 +174,13 @@ public class CsUsdcRewards extends SmartContract {
         return r[0] == 0 ? "received" : "applied";
     }
 
+    /** ownerShare was `old` until `at`: Accounting keeps what the epochs ended before `at` are split with. */
+    private void share(long old, long at) {
+        if (params.ownerPpm != old) {
+            acct.shareChanged(old, at, core.genesis.t0);
+        }
+    }
+
     /**
      * A Decision (§5.9.2): admitVersion, retireVersion, param (`ownerShare`) and block, a majority of the copy, on the
      * `decisions.rewards` target end (each proposal id once; Decisions checks the seq per (kind, key), 256 subjects at most).
@@ -175,7 +188,9 @@ public class CsUsdcRewards extends SmartContract {
      * than an hour ahead is `time` (both in Decisions).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
+        long old = params.ownerPpm;
         String r = decisions.receive(c, payload, mask, n, now, false, params);
+        share(old, now);
         if (decisionWin.first(c.u64(0))) {
             ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
         } else {
@@ -2321,8 +2336,8 @@ public class CsUsdcRewards extends SmartContract {
      * Task 31): `admitVersion` (2) and `retireVersion` (3) (key = the version, empty value; at once, a retired version stays
      * valid 14 days, at most 16: `limit`), `param` (1) with the one key `ownerShare` (the owner's share of each relayer's
      * share, a decimal of at most 6 decimals, from 0.5 to 0.8, both included: `cap` outside; a raise is held 7 days, a cut applies at once) and `block`
-     * (9, at once: closes `voteApplication`, spec §5.12). All at a majority of the copy. The value in force when
-     * `closeAccounting` starts an epoch is the one that epoch is split with (snapshot, Accounting).
+     * (9, at once: closes `voteApplication`, spec §5.12). All at a majority of the copy. An epoch is split with the
+     * value in force when it ended (Accounting.shareChanged; a raise is in force from its due time, a cut from its arrival).
      */
     static final class RewardsPolicy implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -2423,7 +2438,7 @@ public class CsUsdcRewards extends SmartContract {
      * one). It is a state machine under the call's lazy budget (`more` until done): A) per member of the copy of the start,
      * eligible = a member since before the epoch, Active, done >= 80 % of expected (nothing expected counts); B) per eligible
      * member, share = floor(10^9 / eligible) parts per 10^9 (the remainder belongs to nobody and joins Exchange's next pot, it
-     * is never redistributed): the owner's share (the ownerShare of the start) and the rounding of the payees' split go to the
+     * is never redistributed): the owner's share (the ownerShare in force when the epoch ended) and the rounding of the payees' split go to the
      * csReturn of the member's RelayerStatus, the rest pro rata to its payees (floor of the exact product), a payee part below
      * 10^6 merged into csReturn's; summed per wallet into a sorted plan; C) one Payout part of at most 64 wallets per update
      * (the `payouts` source end); D) the low-participation wish (done below 50 % over this and the previous closed epoch) and
@@ -2455,6 +2470,8 @@ public class CsUsdcRewards extends SmartContract {
         long closing = -1L;
         int phase, idx, eligibleCount;
         long elig, owner;
+        // ownerShare before the first change of epoch shareEpoch (-1: never changed)
+        long shareBefore, shareEpoch = -1L;
         byte[][] nodes;
         final long[] curD = new long[Mirror.MAX], curE = new long[Mirror.MAX];
         // the last closed epoch's per-slot totals and the participation wish
@@ -2599,6 +2616,18 @@ public class CsUsdcRewards extends SmartContract {
             return "applied";
         }
 
+        /**
+         * ownerShare changed from `before` at `at` (the time it came into force: a raise's due time, a cut's arrival): the
+         * value before the first change of an epoch is the one the epochs ended before it are split with.
+         */
+        void shareChanged(long before, long at, long t0) {
+            long e = epoch(at, t0);
+            if (e != shareEpoch) {
+                shareBefore = before;
+                shareEpoch = e;
+            }
+        }
+
         /** Slot s is freed (its record left the mirror): its last totals and wish go. */
         void free(int s) {
             curD[s] = 0L;
@@ -2691,7 +2720,7 @@ public class CsUsdcRewards extends SmartContract {
                 phase = 0;
                 idx = 0;
                 nodes = m.nodes.clone();
-                owner = ownerPpm;
+                owner = shareEpoch > epoch ? shareBefore : ownerPpm;       // the share in force when the epoch ended
                 elig = 0L;
                 eligibleCount = 0;
                 emitted = 0;

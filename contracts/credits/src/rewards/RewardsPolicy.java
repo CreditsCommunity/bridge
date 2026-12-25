@@ -5,8 +5,8 @@
      * Task 31): `admitVersion` (2) and `retireVersion` (3) (key = the version, empty value; at once, a retired version stays
      * valid 14 days, at most 16: `limit`), `param` (1) with the one key `ownerShare` (the owner's share of each relayer's
      * share, a decimal of at most 6 decimals, from 0.5 to 0.8, both included: `cap` outside; a raise is held 7 days, a cut applies at once) and `block`
-     * (9, at once: closes `voteApplication`, spec §5.12). All at a majority of the copy. The value in force when
-     * `closeAccounting` starts an epoch is the one that epoch is split with (snapshot, Accounting).
+     * (9, at once: closes `voteApplication`, spec §5.12). All at a majority of the copy. An epoch is split with the
+     * value in force when it ended (Accounting.shareChanged; a raise is in force from its due time, a cut from its arrival).
      */
     static final class RewardsPolicy implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;

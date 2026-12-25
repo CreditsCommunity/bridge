@@ -16,7 +16,7 @@
      * one). It is a state machine under the call's lazy budget (`more` until done): A) per member of the copy of the start,
      * eligible = a member since before the epoch, Active, done >= 80 % of expected (nothing expected counts); B) per eligible
      * member, share = floor(10^9 / eligible) parts per 10^9 (the remainder belongs to nobody and joins Exchange's next pot, it
-     * is never redistributed): the owner's share (the ownerShare of the start) and the rounding of the payees' split go to the
+     * is never redistributed): the owner's share (the ownerShare in force when the epoch ended) and the rounding of the payees' split go to the
      * csReturn of the member's RelayerStatus, the rest pro rata to its payees (floor of the exact product), a payee part below
      * 10^6 merged into csReturn's; summed per wallet into a sorted plan; C) one Payout part of at most 64 wallets per update
      * (the `payouts` source end); D) the low-participation wish (done below 50 % over this and the previous closed epoch) and
@@ -48,6 +48,8 @@
         long closing = -1L;
         int phase, idx, eligibleCount;
         long elig, owner;
+        // ownerShare before the first change of epoch shareEpoch (-1: never changed)
+        long shareBefore, shareEpoch = -1L;
         byte[][] nodes;
         final long[] curD = new long[Mirror.MAX], curE = new long[Mirror.MAX];
         // the last closed epoch's per-slot totals and the participation wish
@@ -192,6 +194,18 @@
             return "applied";
         }
 
+        /**
+         * ownerShare changed from `before` at `at` (the time it came into force: a raise's due time, a cut's arrival): the
+         * value before the first change of an epoch is the one the epochs ended before it are split with.
+         */
+        void shareChanged(long before, long at, long t0) {
+            long e = epoch(at, t0);
+            if (e != shareEpoch) {
+                shareBefore = before;
+                shareEpoch = e;
+            }
+        }
+
         /** Slot s is freed (its record left the mirror): its last totals and wish go. */
         void free(int s) {
             curD[s] = 0L;
@@ -284,7 +298,7 @@
                 phase = 0;
                 idx = 0;
                 nodes = m.nodes.clone();
-                owner = ownerPpm;
+                owner = shareEpoch > epoch ? shareBefore : ownerPpm;       // the share in force when the epoch ended
                 elig = 0L;
                 eligibleCount = 0;
                 emitted = 0;

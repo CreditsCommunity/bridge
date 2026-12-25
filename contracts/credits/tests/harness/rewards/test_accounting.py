@@ -154,6 +154,22 @@ def test_owner_share_snapshot_50_percent_to_csreturn_from_status(deploy, clock):
     assert y.payout_map(0)[cs(0)] == got[cs(0)]
 
 
+def test_owner_share_of_the_epoch_end(deploy, clock):
+    """An epoch is split with the ownerShare in force when it ended: a raise that comes due after the end does not reach
+    back, even when it is in force at the close (review F2 M-1)."""
+    y = setup(deploy, clock)
+    clock.advance(days=1)
+    assert y.decide(1, K_PARAM, "ownerShare", "0.8").startswith("pending ")         # due one day after epoch 0 ends
+    y.epoch_end(0, plus=2 * DAY)
+    y.full()
+    assert y.params()["ownerShare"] == "0.800000"
+    a = wallet(1)
+    assert y.payees(0, 0, [(a, 100)]) == "applied"
+    assert y.close(0) == "done"
+    share = PPB // 14
+    assert y.payout_map(0)[cm.b58(a)] == share - share * 500_000 // 1_000_000       # the payees' part at 50 %
+
+
 def test_payees_pro_rata(deploy, clock):
     """The rest of a share goes pro rata to the payees of the relayer's Payees certificate, floor of the exact product."""
     y = setup(deploy, clock)

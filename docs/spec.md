@@ -3290,6 +3290,9 @@ by the submitter, not refunded (Q8).
 - **Parked lists** (revision 9.19). At each parking every relayer reads `getParked`, checks the list against the root at depth, stores it and
   serves it; it follows the later `unpark` calls so that the list, with its taken leaves, always gives the root Token shows. A list it missed comes
   from a peer, accepted only if it gives that root, or from the replay.
+  A bucket Token shows no more (a replaced block, a node that is behind) is no longer served, but its list and take-backs stay stored.
+  A wallet finds its leaves in `parked/index/<xyz>.json`, one of 4,096 parts named by the first three hex digits of its 32-byte key, so that a
+  take-back rewrites one small file; `parked/index.json` names the buckets served, so that "nothing parked" is told from "not known here".
 - **Several at once** (revision 9.12). A node wallet has up to 8 transactions in flight (a setting, at most 32) and two places kept free: one for the reads
   Token's emergency pause needs and one for the pause itself. Signer sets go alone to a target, and the strict channels
   one call at a time (a batch since revision 9.19).

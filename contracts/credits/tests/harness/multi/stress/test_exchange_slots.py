@@ -1,5 +1,6 @@
 """Exchange's claim table (1,024 slots; buys and conversions stop at 768, the last 256 are for rewards and returned asks).
-Faults: an undeliverable claim is only ever evicted when the table is FULL, but the table stops growing at 768."""
+S1-1 (fixed): from 768 claims up a new claim evicts one untouched for 180 days, so undeliverable claims stop new buyers
+for at most 180 days."""
 from decimal import Decimal
 
 import certs
@@ -37,8 +38,6 @@ def test_768_undeliverable_claims_stop_every_new_buyer(deploy, clock, report):
     x.i4()
 
 
-@pytest.mark.xfail(strict=True, reason="S1-1: Exchange evicts an undeliverable claim only from a full table of 1,024, but buys and "
-                                       "conversions stop at 768: 768 of them stop new buyers for ever, not for 180 days")
 def test_undeliverable_claims_are_evicted_after_180_days(deploy, clock, report):
     """§3.3 item 29 and §5.7.3: "at most 768 of them, and each is evicted after 180 days untouched"."""
     x, _ = filled(deploy, clock)

@@ -1,6 +1,6 @@
 package sim
 
-// The eviction of a CS claim nobody could deliver (spec 5.7.3, N8, P4, R4): in a full table only, after 180 days
+// The eviction of a CS claim nobody could deliver (spec 5.7.3, N8, P4, R4): from 768 claims up only, after 180 days
 // untouched; its CS go to the dust and with it to a later pot, and nothing gives them back to the wallet. The
 // contract's own rule is CsClaims (contracts/credits/src/exchange), tested in ClaimsTest.
 
@@ -52,7 +52,7 @@ func TestClaimStaysUntil180DaysUntouched(t *testing.T) {
 }
 
 func TestClaimIsNotEvictedWhileTheTableHasRoom(t *testing.T) {
-	w, m, stale, t0 := fullClaims(t, maxClaims-1)
+	w, m, stale, t0 := fullClaims(t, maxClaims-reservedSlots-1)
 	if !m.creditClaim(word32("newcomer", 0), 3*oneCS, t0+2*claimEvictMs, true) {
 		t.Fatal("no room")
 	}
@@ -86,5 +86,20 @@ func TestClaimEvictedAt180DaysIsGoneForItsWallet(t *testing.T) {
 	p := m.pots[epoch]
 	if m.dust != 0 || p == nil || p.pot != 4*oneCS {
 		t.Fatal(m.dust, p)
+	}
+}
+
+// S1-1: at 768 claims a buyer without a claim waits at most 180 days for a claim nobody can deliver.
+func TestStaleClaimGivesWayFrom768(t *testing.T) {
+	w, m, stale, t0 := fullClaims(t, maxClaims-reservedSlots)
+	newcomer := word32("newcomer", 0)
+	if m.room(newcomer, t0+claimEvictMs-1) {
+		t.Fatal("room 1 ms before the 180 days")
+	}
+	if !m.room(newcomer, t0+claimEvictMs) || !m.creditClaim(newcomer, 3*oneCS, t0+claimEvictMs, false) {
+		t.Fatal("no room after 180 days")
+	}
+	if claimable(t, w, stale) != 0 || m.dust != 2*oneCS || len(m.claims) != maxClaims-reservedSlots {
+		t.Fatal(claimable(t, w, stale), m.dust, len(m.claims))
 	}
 }

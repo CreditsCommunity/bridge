@@ -660,7 +660,7 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    credited to it and no delivery succeeded since its last change. `deliverCs` succeeds for any wallet key, so a
    claim still untouched at 180 days (1,024 claims at 16 per hourly cycle take under 3 days, so the margin over
    the 30-day duty is wide even when cycles slow down) is one whose deliveries fail: its wallet is a contract (a conversion to a contract `creditsTo`, an owner
-   share to a contract `csReturn`). When the table is full, Exchange evicts such a claim to its CS dust, and the
+   share to a contract `csReturn`). When the table holds 768 claims or more and a new wallet needs a claim, Exchange evicts such a claim to its CS dust, and the
    CS dust joins the next epoch's reward pot. Mint skips the conversion when `to` is one of the ten genesis
    addresses.
 30. **Unbound keys** (N5). A relayer whose key in Bonds' copy is not bound to it in Bonds 7 days after
@@ -1903,9 +1903,11 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
 - **Small CS returns** (Task 15): an eviction that would open a claim below 1 CS for a wallet
   without one emits the CS directly when at least 0.001 CS can be emitted, else to the CS dust; a cancel always does (above).
 - **Claim slots for payouts** (revision 9.10, review I-2): a buy or a conversion opens a claim for a new wallet only while the table holds
-  fewer than 768 claims (or, in a full table, when a claim gives way); the last 256 slots are taken only by reward payouts and by asks
-  returned by an eviction. Claims no one can deliver (a contract address as `creditsTo`) therefore never shut rewards out: at most 768
-  of them, and each is evicted after 180 days untouched.
+  fewer than 768 claims, or when a claim gives way; the last 256 slots are taken only by reward payouts and by asks
+  returned by an eviction. From 768 claims up, every new claim (of a buy, a conversion or a payout) first sends to the CS dust the smallest
+  claim below 0.001 CS, else the claim untouched longest if that is 180 days or more, and takes its place. Claims no one can deliver
+  (a contract address as `creditsTo`) therefore never shut rewards out, and shut new buyers out for at most 180 days: at most 768
+  of them, and each is evicted after 180 days untouched, when the next new wallet comes.
 - **Band** (D11, D17; SPEC-AMEND Task 13; by certificate since revision 9.6): every ask price within the held
   `[floor, ceil]`. Matching starts at the first ask ≥ the floor and stops at the ceiling; asks outside a new band
   stay parked. The band opens at `conservativePrice` from the genesis (`ref` = that price, `floor` and `ceil` by the
@@ -1952,8 +1954,8 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
 - CS leave through `deliverCs(wallet)` and `claimCs()` as revision 8 §5.6, always to the claim's own wallet,
   with the built full-claim-table rules, plus (N8, P4, R4): a claim is **untouched** while nothing was credited to
   it and no delivery succeeded since its last change; relayers deliver **every** claim untouched for 30 days, up
-  to 16 per cycle, oldest first ([§7.6](#76-state-digests)); when the table is full, a claim untouched for
-  **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room; **Exchange's CS dust joins the next
+  to 16 per cycle, oldest first ([§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
+  **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room for a new one; **Exchange's CS dust joins the next
   epoch's reward pot** at each roll (I4 holds throughout: dust and pots are CS liabilities of Exchange); (Task 8b: at most 1,024 claims; a claim of at least 0.001 CS is never
   dropped or displaced; the smallest claim below 0.001 CS may go to the dust to make room; else `limit`
   before any change).
@@ -3758,7 +3760,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | only after a bug: the debit range is refused and counted, the channel stops until `EXCHANGE` covers it or `voidShortfall` (two thirds, 7 days; ≤ 64 debit ids) voids the named debits (C1, N3, P3; revision 9.6) | code | — |
-| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first; a claim untouched for 180 days may be evicted to the CS dust when the table is full; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
+| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
 | Channel checksums | one counter and order-independent accumulator per channel end; alarm when the accumulators differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate ([§7.11](#711-channel-checksums)) | code / relayer software | — |
 | `slashUnbound` grace | 7 days after Bonds applied the set (N5) | code | — |
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |

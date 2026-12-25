@@ -105,13 +105,50 @@ final class ClaimsTest {
         Check.isTrue(c.credit(w(7), cs("1"), at - 5 * DAY, true), "existing");
     }
 
+    /**
+     * S1-1: from 768 claims up a new claim takes the place of one untouched for 180 days, so claims nobody can
+     * deliver do not keep new wallets out for ever; below 768 nothing gives way.
+     */
+    static void testStaleClaimGivesWayFrom768() {
+        CsUsdcExchange.CsClaims c = new CsUsdcExchange.CsClaims();
+        int open = CsUsdcExchange.CsClaims.MAX - CsUsdcExchange.CsClaims.RESERVED;
+        for (int i = 0; i < open; i++) {
+            Check.isTrue(c.credit(w(i), cs("2"), T0 + i, true), "slot " + i);
+        }
+        long at = T0 + CsUsdcExchange.CsClaims.CLAIM_EVICT_MS;
+        Check.isTrue(!c.room(w(5000), at - 1), "179.99 days: no room for a buy");
+        Check.isTrue(c.room(w(5000), at), "180 days: the stale claim gives way to a buy");
+        Check.isTrue(c.credit(w(5000), cs("3"), at, false), "credited");
+        Check.eq(0L, c.of(w(0)));
+        Check.eq(2_000_000L, c.dust);
+        Check.eq(2_000_000L, c.of(w(1)));
+        Check.eq(open, c.count());
+        // a payout into the reserved slots also sends a stale claim to the dust, and the table does not grow
+        Check.isTrue(c.credit(w(5001), cs("1"), at + 1, true), "payout");
+        Check.eq(0L, c.of(w(1)));
+        Check.eq(open, c.count());
+        // with nothing stale a payout still takes a reserved slot
+        Check.isTrue(c.credit(w(5002), cs("1"), at + 1, true), "payout");
+        Check.eq(open + 1, c.count());
+        Check.eq(4_000_000L, c.dust);
+        // below 768 nothing gives way, however old
+        CsUsdcExchange.CsClaims d = new CsUsdcExchange.CsClaims();
+        for (int i = 0; i < open - 1; i++) {
+            d.credit(w(i), cs("2"), T0, true);
+        }
+        Check.isTrue(d.credit(w(5000), cs("3"), T0 + 2 * CsUsdcExchange.CsClaims.CLAIM_EVICT_MS, false), "room");
+        Check.eq(2_000_000L, d.of(w(0)));
+        Check.eq(0L, d.dust);
+        Check.eq(open, d.count());
+    }
+
     /** The smallest claim below 0.001 CS gives way first; a claim of at least 0.001 CS is never dropped early. */
     static void testClaimAtLeast0001NeverDropped() {
         CsUsdcExchange.CsClaims c = full("0.001");
         Check.isTrue(!c.credit(w(5000), cs("100"), T0 + DAY, true), "no room");
         c.credit(w(9), cs("0"), T0, true);
         CsUsdcExchange.CsClaims d = new CsUsdcExchange.CsClaims();
-        for (int i = 0; i < CsUsdcExchange.CsClaims.MAX; i++) {
+        for (int i = 0; i < CsUsdcExchange.CsClaims.MAX - CsUsdcExchange.CsClaims.RESERVED; i++) {
             d.credit(w(i), cs(i == 3 ? "0.000500" : i == 4 ? "0.000400" : "1"), T0, true);
         }
         Check.isTrue(d.credit(w(5000), cs("1"), T0, true), "room from the smallest");

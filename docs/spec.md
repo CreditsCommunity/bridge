@@ -3050,6 +3050,12 @@ head below `H` or an uncertain block, and when the relayer stops being a member.
 it or not at all. After it nothing is signed until the guard publishes a new verdict. A failed watchdog publishes one
 too, as failed, under which only `Burn`, `SignerSet` and what lowers risk are signed, as before.
 
+A step signs under the verdict it began with, with that verdict's values. When a newer one is published meanwhile it may go on,
+while its own is at most 60 seconds old, nothing was revoked in between, and every verdict since allows at least as much; the
+type must be allowed under both. After a restart, or when a stored certificate is queued again, nobody has judged the risk of a
+decision anew: it is then signed only under a verdict that passed. USDC leaves the vault (claims, payments of its queue) only under a verdict
+that passed, with no open suspicion, on every path.
+
 So a new run of the watchdog does not stop the lane while it runs, and nothing is signed that the last finished run did not cover. Sending
 a certificate that already has its signatures, collecting and publishing need no verdict, as before.
 

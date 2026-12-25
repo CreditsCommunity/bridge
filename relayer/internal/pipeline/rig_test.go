@@ -189,6 +189,24 @@ func (p *filePeers) Cert(_ context.Context, base string, t cert.Type, key string
 	return publish.CertFile{}, publish.ErrPeer
 }
 
+// Open serves the open.json of the other relayer, as Cert serves its files.
+func (p *filePeers) Open(_ context.Context, base string, t cert.Type) ([]publish.OpenSig, error) {
+	for j, n := range p.r.nodes {
+		if url(j) != base {
+			continue
+		}
+		if p.r.cut[[2]int{p.self, j}] || n.faults.Has(faults.NoHTTPS) {
+			return nil, publish.ErrPeer
+		}
+		l, ok, err := n.pub.GetOpen(t)
+		if err != nil || !ok {
+			return nil, publish.ErrPeerNotFound
+		}
+		return l, nil
+	}
+	return nil, publish.ErrPeer
+}
+
 // post is identity from's post on Registry.
 func (r *rig) post(from int, t cert.Type, key string, sig [65]byte) {
 	r.t.Helper()

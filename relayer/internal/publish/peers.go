@@ -42,6 +42,8 @@ var (
 // right format and is what was asked for; its signature is not verified.
 type PeerFetcher interface {
 	Cert(ctx context.Context, base string, t cert.Type, key string) (CertFile, error)
+	// Open reads the file of many signatures of one type; its entries that have the format are returned.
+	Open(ctx context.Context, base string, t cert.Type) ([]OpenSig, error)
 	Claim(ctx context.Context, base string, id uint64) (ClaimFile, error)
 	ClaimIndex(ctx context.Context, base string) ([]uint64, error)
 	Archive(ctx context.Context, base, source string, id uint64) (ArchiveFile, error)

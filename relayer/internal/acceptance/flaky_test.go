@@ -1904,6 +1904,13 @@ func (f flakyPeers) ClaimIndex(a0 context.Context, a1 string) (r0 []uint64, err 
 	return f.in.ClaimIndex(a0, a1)
 }
 
+func (f flakyPeers) Open(a0 context.Context, a1 string, a2 cert.Type) (r0 []publish.OpenSig, err error) {
+	if err = f.p.call(f.class, "Peers.Open", a1); err != nil {
+		return r0, err
+	}
+	return f.in.Open(a0, a1, a2)
+}
+
 func (f flakyPeers) Update(a0 context.Context, a1 string, a2 string, a3 uint64) (r0 publish.UpdateFile, err error) {
 	if err = f.p.call(f.class, "Peers.Update", a1); err != nil {
 		return r0, err

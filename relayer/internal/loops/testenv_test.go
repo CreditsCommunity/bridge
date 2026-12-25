@@ -147,6 +147,20 @@ type clusterPeers struct {
 	c *cluster
 }
 
+// Open serves the open.json of the relayer of a URL.
+func (p clusterPeers) Open(_ context.Context, base string, t cert.Type) ([]publish.OpenSig, error) {
+	for _, e := range p.c.Envs {
+		if strconv.Itoa(e.I) == base {
+			l, ok, err := e.Pub.GetOpen(t)
+			if err != nil || !ok {
+				return nil, publish.ErrPeerNotFound
+			}
+			return l, nil
+		}
+	}
+	return nil, publish.ErrPeer
+}
+
 func (p clusterPeers) Cert(_ context.Context, base string, t cert.Type, key string) (publish.CertFile, error) {
 	i, err := strconv.Atoi(base)
 	if err != nil {

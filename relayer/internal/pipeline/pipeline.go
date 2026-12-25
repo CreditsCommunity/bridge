@@ -625,7 +625,7 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 		wasOpen[seq] = true
 	}
 	next := restoredMark{Through: mark.Through}
-	advancing, complete := true, false
+	advancing, complete, allDecided := true, false, true
 	var errs []error
 	var seq uint64
 	for !complete {
@@ -643,6 +643,8 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 			ok, err := p.restore(ctx, sc.CertRecord, seq <= mark.Through && !wasOpen[seq])
 			if err != nil {
 				errs = append(errs, err)
+				_, noted := p.decided[sc.Key]
+				allDecided = allDecided && (sc.Type != cert.Decision || noted)
 			}
 			switch {
 			case seq <= mark.Through:
@@ -664,7 +666,7 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 			next.Open = append(next.Open, old)
 		}
 	}
-	if complete {
+	if complete && allDecided {
 		p.decidedRead = true
 	}
 	if data, err := json.Marshal(next); err != nil {
@@ -810,7 +812,6 @@ func (p *Pipeline) delivered(k id) bool {
 	return err == nil && !slices.ContainsFunc(open, func(t cert.Target) bool { return ten.Target(t) != nil })
 }
 
-// Pending are the queued certificates not yet delivered, in first-seen order.
 // hotFor is how long a certificate counts as fresh work after it was signed.
 const hotFor = 2 * time.Minute
 
@@ -829,6 +830,7 @@ func (p *Pipeline) Hot() bool {
 	return false
 }
 
+// Pending are the queued certificates not yet delivered, in first-seen order.
 func (p *Pipeline) Pending() []PendingCert {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -241,10 +241,10 @@ const NoProposal = ^uint64(0)
 var vaultUpdateKind = map[string]string{"cap": "cap", "block": "block", "migration": "migration",
 	"gasParams": "gasparams", "minDeposit": "mindeposit"}
 
-// proposalMessage is the vault message of a proposal of kind.
 // mintMinDeposit is the lowest minDeposit Mint takes, in USDC units (MintParams: 2 to 1,000 USDC).
 var mintMinDeposit = big.NewInt(2_000_000)
 
+// proposalMessage is the vault message of a proposal of kind.
 func proposalMessage(kind, value string) (eip712.Message, bool) {
 	switch kind {
 	case "block":

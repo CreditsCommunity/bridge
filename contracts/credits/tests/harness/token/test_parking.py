@@ -93,16 +93,38 @@ def listed(t, bucket):
     return lines[0], leaves
 
 
+def path_of(leaves, index):
+    """The 8 siblings of leaf `index`, bottom first, as unpark's path."""
+    level, path = leaves, b""
+    for d in range(8):
+        path += level[(index >> d) ^ 1]
+        level = [certs.keccak(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+    return "0x" + path.hex()
+
+
 def proof(t, k, bucket=0):
     """(index, units, path) of k's parked row."""
     lines = t.c.get("getParked", cm.L(bucket)).split("\n")[1:]
     index = next(i for i, line in enumerate(lines) if line.startswith(cm.b58(k) + "|"))
     units = int(lines[index].split("|")[1].replace(".", ""))
-    level, path = listed(t, bucket)[1], b""
-    for d in range(8):
-        path += level[(index >> d) ^ 1]
-        level = [certs.keccak(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
-    return index, units, "0x" + path.hex()
+    return index, units, path_of(listed(t, bucket)[1], index)
+
+
+class Kept:
+    """A bucket as a relayer keeps it from the list Token showed: it gives proofs after the list is gone."""
+
+    def __init__(self, t, bucket):
+        self.t, self.bucket = t, bucket
+        self.lines = t.c.get("getParked", cm.L(bucket)).split("\n")[1:]
+        self.leaves = listed(t, bucket)[1]
+        self.keys = [t.wallets[line.split("|")[0]] for line in self.lines]
+
+    def take(self, who, index):
+        """unpark of leaf `index` for its owner, sent by `who`."""
+        units = int(self.lines[index].split("|")[1].replace(".", ""))
+        self.t.c.ok(who, "unpark", *args(self.keys[index], self.bucket, index, units, path_of(self.leaves, index)))
+        self.leaves[index] = ZERO
+        return self.keys[index], units
 
 
 def args(owner, bucket, index, units, path, to=""):
@@ -126,9 +148,10 @@ def parked_token(deploy, clock, **kw):
 
 # ---- which calls park ---------------------------------------------------------------------------------------------
 
-def test_only_relay_and_register_park(deploy, clock):
+def test_only_relay_register_and_unpark_park(deploy, clock):
     t = new(deploy, clock)
     ks = small_rows(t, PARK)
+    n2 = maker(t, "p-n2")                                # parked below: its key is needed for the proofs
     assert info(t) == (0, 8192, 0, 0)
     t.transfer(WHALE, cm.key("p-other"), "1")
     t.transfer(ks[0], ks[1], "0.000001")                 # a rest below 0.01 goes to the dust: 255 candidates
@@ -138,8 +161,8 @@ def test_only_relay_and_register_park(deploy, clock):
     t.c.ok(cm.key("p-sp"), "transferFrom", cm.S(cm.b58(WHALE)), cm.S(cm.b58(ks[2])), cm.D("0.5"))
     t.c.ok(WHALE, "burnForEvm", cm.D("5"), cm.S("0x" + "11" * 20))
     t.transfer(WHALE, cm.key("p-n1"), "1")
-    t.c.ok(cm.key("p-n1"), "transfer", cm.S(cm.b58(cm.key("p-n2"))), cm.D("1"))
-    t.transfer(cm.key("p-n2"), WHALE, "0.99")            # a candidate again
+    t.c.ok(cm.key("p-n1"), "transfer", cm.S(cm.b58(n2)), cm.D("1"))
+    t.transfer(n2, WHALE, "0.99")            # a candidate again
     assert info(t) == (0, 8192, 0, 0)                    # no user call parked
     before = t.accounts()
     t.c.ok(STRANGER, "register")
@@ -148,6 +171,10 @@ def test_only_relay_and_register_park(deploy, clock):
     assert after["supply"] == before["supply"] and str(after["parked"]) != "0.000000"
     t.c.ok(STRANGER, "register")
     assert info(t)[0] == 1                               # fewer than 256 candidates are left
+    small_rows(t, PARK, label="again")                   # its ranges park nothing: 256 candidates only at the end
+    assert info(t)[0] == 1
+    unpark(t, STRANGER, ks[5])
+    assert info(t)[0] == 2                               # unpark opens a row, so it parks first
 
 
 def many(t, cs):
@@ -263,7 +290,15 @@ def test_the_scenarios_ledger_sum_counts_what_is_parked(deploy, clock):
     """I5 as tests/relay/invariants.py checks it after every pump of a scenario: with a bucket made, the balances of the
     wallets alone no longer make up the supply."""
     t, _ = parked_token(deploy, clock)
+    bridge = scenario(t)
+    a = invariants.accounts(bridge)
+    total = sum(invariants.dec(t.c.get("balanceOf", cm.S(w))) for w in sorted(invariants.holders(bridge, None)))
+    assert a["parked"] == PARK * CENT and total + a["exchange"] + a["fund"] + a["dust"] == a["supply"] - a["parked"]
+    invariants.check_i5(bridge, None)
 
+
+def scenario(t):
+    """t as tests/relay/invariants.py reads a bridge, over the wallets this file made."""
     class NoDebits:
         def get(self, method, *a):
             return 0
@@ -271,11 +306,70 @@ def test_the_scenarios_ledger_sum_counts_what_is_parked(deploy, clock):
     class Bridge(dict):
         wallets = list(t.wallets) + [cm.b58(WHALE)]
 
-    bridge = Bridge(Token=t.c, Exchange=NoDebits())
-    a = invariants.accounts(bridge)
-    total = sum(invariants.dec(t.c.get("balanceOf", cm.S(w))) for w in sorted(invariants.holders(bridge, None)))
-    assert a["parked"] == PARK * CENT and total + a["exchange"] + a["fund"] + a["dust"] == a["supply"] - a["parked"]
-    invariants.check_i5(bridge, None)
+    return Bridge(Token=t.c, Exchange=NoDebits())
+
+
+# ---- unpark parks too (§5.5.2 "When") -------------------------------------------------------------------------------
+
+def test_many_unparks_in_a_row_keep_the_rows_at_the_cap(deploy, clock):
+    """Every parked balance of two buckets taken back with no relay between: unpark opens rows, so it parks too, and the
+    ledger stays at or below HOLDER_CAP - 256 rows and the one it pays into."""
+    cap = 600
+    t = new(deploy, clock, cap=cap)
+    small_rows(t, 3 * PARK, label="a")                   # the ranges park twice
+    small_rows(t, 64, label="b")
+    assert info(t)[0] == 2 and holders(t) == 321
+    buckets = [Kept(t, 0), Kept(t, 1)]
+    most = 0
+    for b in buckets:
+        for index in range(PARK):
+            owner, units = b.take(STRANGER, index)
+            most = max(most, holders(t))
+            assert most <= cap - PARK + 1, f"{most} rows after leaf {index} of bucket {b.bucket}"
+    assert info(t)[0] > 2 and most == cap - PARK                  # at the threshold a call parks before it pays
+    invariants.check_i5(scenario(t), None)
+
+
+def test_an_unpark_whose_own_call_parks(deploy, clock):
+    """The parking of the call runs first: the proof stays good, though the bucket it takes from stops being one of the
+    last 4 kept ones, and the receiver's own row, parked in this call, is opened again by the balance it gets."""
+    t = new(deploy, clock)
+    for i in range(4):
+        small_rows(t, PARK, label=f"k{i}")
+        t.c.ok(STRANGER, "register")
+    assert info(t) == (4, 8192, 0, 4 * PARK * CENT)
+    first = Kept(t, 0)
+    owner = first.keys[7]
+    t.fund(owner, "0.02")
+    small_rows(t, PARK - 1, label="last")                # with the owner's row 256 candidates, and no call has parked yet
+    assert info(t)[0] == 4 and str(t.balance(owner)) == "0.020000"
+    supply = t.accounts()["supply"]
+    first.take(STRANGER, 7)
+    assert info(t) == (5, 8192, 1, (4 * PARK - 1 + PARK - 1) * CENT + 2 * CENT)
+    assert str(t.balance(owner)) == "0.010000"           # the 0.02 it had is in bucket 4
+    assert "\n" not in t.c.get("getParked", cm.L(0))     # only the root: the list is no longer kept
+    assert f"{cm.b58(owner)}|0.020000" in t.c.get("getParked", cm.L(4)).split("\n")
+    assert t.accounts()["supply"] == supply
+    invariants.check_i5(scenario(t), None)
+    unpark(t, STRANGER, owner, bucket=4)
+    assert str(t.balance(owner)) == "0.030000"
+    invariants.check_i5(scenario(t), None)
+
+
+@pytest.mark.parametrize("why", ["255 candidates", "no bucket left"])
+def test_unpark_pays_when_nothing_can_be_parked(deploy, clock, why):
+    t, ks = parked_token(deploy, clock)
+    b = Kept(t, 0)
+    if why == "no bucket left":
+        root = bytes.fromhex(listed(t, 0)[0][2:])
+        t.c.contract.state = splice(t.c.contract.state, root,
+                                    root + b"".join(cm.key(f"p-full-{i}") for i in range(8191)))
+    n = PARK if why == "no bucket left" else PARK - 1
+    small_rows(t, n, label="z")
+    made, rows = info(t)[0], holders(t)
+    assert made == (8192 if why == "no bucket left" else 1) and rows > 300 - PARK
+    owner, units = b.take(STRANGER, 3)
+    assert info(t)[0] == made and holders(t) == rows + 1 and str(t.balance(owner)) == "0.010000"
 
 
 def test_a_small_transfer_to_a_parked_wallet_is_refused_a_mint_order_and_a_debit_are_not(deploy, clock):

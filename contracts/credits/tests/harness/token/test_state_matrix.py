@@ -73,6 +73,7 @@ def test_unlinked(deploy, clock):
     signer = certs.TestSigner(keys, chain_id=137, bridge=tenv.REG, vault=tenv.VAULT)
     cert = signer.cert("MintOrder", [0, BOB, 1_000_000, 0, 0, 0])
     c.fails(ALICE, "relay", cm.S(cert.type), cm.S(cert.fields), cm.S(cert.payload), cm.S(cert.sigs), prefix="state")
+    c.ok(ALICE, "register")                                                       # open in every state
     assert c.get("getPause") == "0|0|-1|-1|-1|-1"
     c.get("getFlag", cm.S(cm.b58(BOB)), cm.I(16))
     assert c.relay(cm.key("t-relayer"), tenv.genesis_cert(signer, ms, h)) == "applied"
@@ -89,6 +90,7 @@ def test_paused(deploy, clock):
     t.c.ok(node(t, 0), "pause", cm.S("x"))
     got = cells(t, clock, 5)
     assert got == column(mintOrder="paused", burnForEvm5="paused", migrate6="paused", toExchange7="paused"), got
+    t.c.ok(CAROL, "register")
     assert t.c.ok(node(t, 1), "approveUnpause", cm.L(1), cm.B(False)) == "pending 1"
 
 
@@ -99,6 +101,7 @@ def test_full_pause(deploy, clock):
     got = cells(t, clock, 5)
     assert got == column(mintOrder="paused", burnForEvm4="paused", burnForEvm5="paused", migrate6="paused", toExchange7="paused",
                          debits="paused"), got
+    t.c.ok(CAROL, "register")
     assert t.c.ok(node(t, 2), "approveUnpause", cm.L(1), cm.B(False)) == "pending 1"
 
 
@@ -108,6 +111,7 @@ def test_blocked(deploy, clock):
     assert t.decide(1, tenv.K_MIGRATION, cm.b58(NEW_TOKEN), NEW_VAULT, executed_at=clock.now) == "applied"
     got = cells(t, clock, 5)                                                         # migrate waits 7 days
     assert got == column(migrate6="time", toExchange7="blocked"), got
+    t.c.ok(CAROL, "register")
     assert t.balance(BOB) == Decimal("3")                                            # credited in full, no fee, no conversion
     clock.advance(ms=tenv.WEEK)
     t.c.ok(ALICE, "migrate", cm.D("10"), cm.S(ME), cm.S(EVM))

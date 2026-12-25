@@ -210,6 +210,28 @@ def test_slice_once_per_hour_same_and_regressing_time(deploy, clock):
     i5(t, ALICE)
 
 
+def test_register_runs_the_lazy_work(deploy, clock):
+    """`register()` by anyone runs the lazy work and nothing else: the hourly snapshot and the slice of the hour slot
+    (the call a relayer makes in an hour nobody called Token in), once per hour however often it is called, also by a
+    wallet that holds nothing; `getNextCreditId` counts the credit."""
+    t = tenv.setup(deploy, clock)
+    roll_with_fund(t, clock, 1_680_000)
+    stranger = cm.key("t-stranger")
+    assert t.c.get("getNextCreditId") == 0
+    hour = str(clock.now // 3_600_000)
+    assert t.c.get("getSnapshot").split("\n")[-1].split("|")[0] != hour
+    t.c.ok(stranger, "register")
+    assert t.c.get("getSnapshot").split("\n")[-1].split("|")[0] == hour
+    assert credit(t, 0)[0] == [0, 2, bytes(32), 10_000, 0] and t.c.get("getNextCreditId") == 1
+    a, state = t.accounts(), t.c.contract.state
+    for _ in range(3):                                                   # as often as he likes: nothing more
+        t.c.ok(stranger, "register")
+    assert t.accounts() == a and t.c.contract.state == state and t.c.get("getNextCreditId") == 1
+    clock.advance(hours=1)
+    t.c.ok(stranger, "register")
+    assert credit(t, 1)[0][3] == 10_000 and t.c.get("getNextCreditId") == 2
+
+
 def test_slice_budget_fund_div_168_at_roll(deploy, clock):
     """sliceBudget = floor6(buybackFund / 168) at the roll, by whole epochs from t0."""
     t = tenv.setup(deploy, clock)

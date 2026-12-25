@@ -1236,7 +1236,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `approve(String spender, BigDecimal amount)` | `void` | Standard approval. |
 | `burn(BigDecimal amount)` | `boolean` | Always refused: csUSDC is burnt only by burnForEvm, which records the withdrawal. |
 | `setFrozen(boolean frozen)` | `boolean` | Always refused: there is no admin. |
-| `register()` | `void` | Registers the caller as a token holder in the node's token cache (no ledger change). |
+| `register()` | `void` | Registers the caller as a token holder in the node's token cache and runs the lazy work (the hourly snapshot, the buyback slot, the due decisions); no ledger change otherwise; open in every state, also paused and blocked. |
 | `burnForEvm(BigDecimal amount, String evmAddress)` | `long` | the caller first (its key); amount ≥ minWithdrawal and above the fee (`amount`); net = amount − max(bridgeFee, floor(amount × bridgeFeeRate)) (no fee while blocked) ≤ vaultView.dailyCap (`cap`: a larger withdrawal is split); |
 | `migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)` | `long` | only while blocked with a migration target (`state`), from 7 days after the migration decision arrived (`time`); the caller first (its key); |
 | `toExchange(BigDecimal amount, BigDecimal maxPrice)` | `long` | 1 ≤ amount ≤ vaultView.dailyCap and maxPrice 0-10^6 (0 = any), at most 6 decimals (`amount`); the R1 room (`limit`, Decision 11); a balance of amount (`amount`). Every check before any change. |
@@ -1255,6 +1255,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getBurn(long id)` | `String` | Burn request id (spec §5.5.2): its Burn relay fields withdrawalId\|kind\|from\|to\|amount\|creditsTo\|fallback (0x hex, amount in 10^-6 units), then \|time; "" when not among the last 512 (no roots: the archives and replay, C1). |
 | `getBurnsFrom(long id, int n)` | `String` | The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. |
 | `getNextWithdrawalId()` | `long` | The id the next burn request takes. |
+| `getNextCreditId()` | `long` | The id the next credit takes; `getCreditsFrom` shows only the kept ones below it. |
 | `getCredit(long id)` | `String` | Credit id (spec §5.5.2): its ExchangeCredit relay fields creditId\|kind\|wallet\|amount\|price (wallet 0x hex, amount and price in 10^-6 units, as a relayer signs them), then \|time\|residual; "" when not kept (open, or among the last 512; older ones: the archives and replay, C1). |
 | `getCreditsFrom(long id, int n)` | `String` | The kept credits from id, at most n (≤ 100), one getCredit line each, joined by \n. |
 | `getOpenCredits()` | `String` | open\|reservedFree\|perWallet: the open credits, the free slots of the last 256, the per-wallet bound (R1). |

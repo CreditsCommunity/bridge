@@ -129,26 +129,27 @@ contract DeployTest is Test {
 
     /// @dev At the current Amoy price the pool is funded so that neither refund is capped by it: each refund is
     ///      exactly (gas measured by the vault) x price, a multiple of the price and near the outer gas measurement.
-    function test_Smoke_refundsUncappedAt80Gwei() public {
+    function test_Smoke_refundsUncappedAt400Gwei() public {
         vm.chainId(80002);
         (UsdcVault v, IERC20 u) = d.deploy(pk, foundersJson, address(0), 10_000e6, 2_000e6, 0);
         vm.deal(deployer, 1 ether);
-        vm.txGasPrice(80 gwei);
-        Smoke.Result memory r = s.smoke(pk, founderPks, v, MockUsdc(address(u)), 80 gwei);
-        assertGt(r.depositCount, 1, "extra deposits fund the pool");
+        // 520,000 gas of refunds at 400 gwei are 0.208 POL: three deposits at the 0.1 POL fee
+        vm.txGasPrice(400 gwei);
+        Smoke.Result memory r = s.smoke(pk, founderPks, v, MockUsdc(address(u)), 400 gwei);
+        assertEq(r.depositCount, 3, "extra deposits fund the pool");
         assertGe(r.poolBeforePause, r.expectedRefunds);
         assertGt(r.pauseRefund, 0);
         assertGt(r.unpauseRefund, 0);
-        assertEq(r.pauseRefund % 80 gwei, 0, "pause refund is gas x price, not a cap");
-        assertEq(r.unpauseRefund % 80 gwei, 0, "unpause refund is gas x price, not a cap");
+        assertEq(r.pauseRefund % 400 gwei, 0, "pause refund is gas x price, not a cap");
+        assertEq(r.unpauseRefund % 400 gwei, 0, "unpause refund is gas x price, not a cap");
         assertLt(r.pauseRefund, v.maxRefundPerTx());
         assertLt(r.unpauseRefund, v.maxRefundPerTx());
         // refunded gas = vault-measured gas + 21,000 + calldata: below the outer measurement + 21,000 + calldata
         // (the outer one also pays the refund transfer), and at least 3/4 of the outer measurement
-        assertLe(r.pauseRefund / 80 gwei, r.pauseGas + 21_000 + 16 * 260);
-        assertGe(r.pauseRefund / 80 gwei, r.pauseGas * 3 / 4);
-        assertLe(r.unpauseRefund / 80 gwei, r.unpauseGas + 21_000 + 16 * 520);
-        assertGe(r.unpauseRefund / 80 gwei, r.unpauseGas * 3 / 4);
+        assertLe(r.pauseRefund / 400 gwei, r.pauseGas + 21_000 + 16 * 260);
+        assertGe(r.pauseRefund / 400 gwei, r.pauseGas * 3 / 4);
+        assertLe(r.unpauseRefund / 400 gwei, r.unpauseGas + 21_000 + 16 * 520);
+        assertGe(r.unpauseRefund / 400 gwei, r.unpauseGas * 3 / 4);
         assertGt(v.gasPool(), 0, "pool not drained");
         assertEq(u.balanceOf(deployer), 50e6);
         assertEq(u.balanceOf(address(v)), 50e6);
@@ -169,6 +170,8 @@ contract DeployTest is Test {
         vm.chainId(80002);
         (UsdcVault v, IERC20 u) = d.deploy(pk, foundersJson, address(0), 10_000e6, 2_000e6, 0);
         vm.deal(deployer, 10 ether);
+        // at the 0.1 POL fee ten deposits cover any price the vault refunds; after a vote lowered the fee they may not
+        vm.mockCall(address(v), abi.encodeCall(v.currentGasFee, ()), abi.encode(0.001 ether));
         vm.expectRevert("gas price above the smoke budget");
         s.smoke(pk, founderPks, v, MockUsdc(address(u)), 400 gwei);
     }

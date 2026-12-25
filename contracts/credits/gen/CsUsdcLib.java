@@ -112,6 +112,15 @@ final class CsUsdcLib {
             return BigDecimal.valueOf(units, 6).toPlainString();
         }
 
+        /**
+         * The bridge fee of a units (spec §11): max(minimum, floor(a × ratePpm / 10^6)), never above a. Exact for every
+         * a ≥ 0 and a rate below 10^6: the quotient and the rest of a by 10^6 are multiplied apart, nothing overflows.
+         */
+        static long bridgeFee(long a, long minimum, long ratePpm) {
+            long f = a / 1_000_000L * ratePpm + a % 1_000_000L * ratePpm / 1_000_000L;
+            return Math.min(a, Math.max(minimum, f));
+        }
+
         /** csUSDC (or a price) in 10^-6 units: the EVM amount, no rescaling (D23). */
         static BigInteger units(BigDecimal v) {
             return checked(v, MAX_USDC, false, "amount").unscaledValue();

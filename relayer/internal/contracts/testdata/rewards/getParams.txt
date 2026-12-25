@@ -1,4 +1,4 @@
-{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.200000\",\"blocked\":false,\"versions\":[],\"pending\":0}"}
-{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.200000\",\"blocked\":false,\"versions\":[\"1.0.0\"],\"pending\":0}"}
-{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.200000\",\"blocked\":false,\"versions\":[\"1.0.0\",\"2.0.0\"],\"pending\":0}"}
-{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.200000\",\"blocked\":true,\"versions\":[\"1.0.0\",\"2.0.0\"],\"pending\":0}"}
+{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.500000\",\"blocked\":false,\"versions\":[],\"pending\":0}"}
+{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.500000\",\"blocked\":false,\"versions\":[\"1.0.0\"],\"pending\":0}"}
+{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.500000\",\"blocked\":false,\"versions\":[\"1.0.0\",\"2.0.0\"],\"pending\":0}"}
+{"args":[],"type":"string","ret":"{\"ownerShare\":\"0.500000\",\"blocked\":true,\"versions\":[\"1.0.0\",\"2.0.0\"],\"pending\":0}"}

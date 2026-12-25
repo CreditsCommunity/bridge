@@ -66,7 +66,7 @@ def test_raising_param_waits_7_days(deploy, clock):
     assert m.decide(5, menv.K_PARAM, "conversionRate", "0.01") == "applied"
     assert m.decide(6, menv.K_PARAM, "conversionMin", "0.5") == "applied"
     assert m.decide(7, menv.K_PARAM, "conversionMax", "10") == "applied"
-    assert params(m) == "0.040000|5.000000|0.010000|0.500000|10.000000|0.001000"
+    assert params(m) == "0.040000|5.000000|0.010000|0.500000|10.000000|0.001000|0.005000"
     assert m.c.get("getCertDone", cm.S("Decision"), cm.S("3")) == "applied"
 
 

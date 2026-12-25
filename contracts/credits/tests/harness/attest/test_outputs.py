@@ -195,7 +195,7 @@ def test_block_target_answers_risk_class(deploy, clock):
     assert a.decide(3, K_BLOCK) == "applied"
     assert a.getj("getParams")["pending"] == 1 and a.state()["blocked"] is True
     a.refused_cert(a.decision(4, 7, "minDeposit", "6"), "state")                 # Mint's kind: not Attest's
-    a.refused_cert(a.decision(5, K_PARAM, "ownerShare", "0.2"), "state")
+    a.refused_cert(a.decision(5, K_PARAM, "ownerShare", "0.6"), "state")
     a.refused_cert(a.decision(6, 4, "x", ""), "state")
 
 

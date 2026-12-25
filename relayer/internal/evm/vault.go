@@ -69,6 +69,10 @@ type ClaimEvent struct {
 	Block     uint64
 }
 
+// SetAside is the UnlockTime of a queued claim the vault set aside after its payout was refused (spec 6.3): unpaid,
+// passed by the queue's head, paid only by a call of executeQueuedFrom that names its index.
+const SetAside = ^uint64(0)
+
 // QueuedClaim is an entry of the vault's queue.
 type QueuedClaim struct {
 	Index                 uint64
@@ -97,10 +101,11 @@ type VaultReader interface {
 	// ClaimEvents are those of blocks from to to (inclusive) in chain order;
 	// the caller bounds the range by its log window.
 	ClaimEvents(ctx context.Context, from, to uint64) ([]ClaimEvent, error)
-	// Queue is the unpaid entries, oldest first.
+	// Queue is the unpaid entries from the queue's head, oldest first. An entry the vault set aside (a refused payout:
+	// UnlockTime is SetAside) is unpaid and may be behind the head: QueueRange reads it.
 	Queue(ctx context.Context, block uint64) ([]QueuedClaim, error)
-	// QueueRange is at most n entries from index from, or from the queue's head when that is higher, paid ones
-	// included; tail is the index after the last entry.
+	// QueueRange is at most n entries from index from, paid ones included, also behind the queue's head, where an
+	// entry set aside is still unpaid; tail is the index after the last entry.
 	QueueRange(ctx context.Context, from uint64, n int, block uint64) (entries []QueuedClaim, tail uint64, err error)
 	Nonce(ctx context.Context, kind uint8, block uint64) (uint64, error)
 	PauseNonce(ctx context.Context, signer common.Address, block uint64) (uint64, error)
@@ -370,7 +375,7 @@ func (r *vaultReader) QueueRange(ctx context.Context, from uint64, n int, block 
 		return nil, 0, fmt.Errorf("%w: vault queue from %v to %v", ErrBadData, head, tail)
 	}
 	var out []QueuedClaim
-	for i := max(from, head.Uint64()); i < tail.Uint64() && len(out) < n; i++ {
+	for i := from; i < tail.Uint64() && len(out) < n; i++ {
 		q, err := r.entry(ctx, new(big.Int).SetUint64(i), block)
 		if err != nil {
 			return nil, 0, err

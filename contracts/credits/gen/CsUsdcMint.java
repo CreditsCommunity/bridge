@@ -246,7 +246,7 @@ public class CsUsdcMint extends SmartContract {
                 + mints.blockLimit + "|" + (mints.mismatch >= 0 ? 1 : 0) + "|" + (l ? core.genesis.t0 : -1);
     }
 
-    /** bridgeFee|minDeposit|conversionRate|conversionMin|conversionMax|swapFee (6-decimal fractions and amounts). */
+    /** bridgeFee|minDeposit|conversionRate|conversionMin|conversionMax|swapFee|bridgeFeeRate (6-decimal fractions and amounts). */
     @Getter
     public String getParams() {
         return params.text();
@@ -449,6 +449,15 @@ public class CsUsdcMint extends SmartContract {
         /** 10^-6 units as 6-decimal text (the `|` getters of Token, Mint, Custody, Bonds and Exchange). */
         static String dec(long units) {
             return BigDecimal.valueOf(units, 6).toPlainString();
+        }
+
+        /**
+         * The bridge fee of a units (spec §11): max(minimum, floor(a × ratePpm / 10^6)), never above a. Exact for every
+         * a ≥ 0 and a rate below 10^6: the quotient and the rest of a by 10^6 are multiplied apart, nothing overflows.
+         */
+        static long bridgeFee(long a, long minimum, long ratePpm) {
+            long f = a / 1_000_000L * ratePpm + a % 1_000_000L * ratePpm / 1_000_000L;
+            return Math.min(a, Math.max(minimum, f));
         }
     }
 
@@ -2397,14 +2406,14 @@ public class CsUsdcMint extends SmartContract {
      * Amounts are 10^-6 csUSDC units; rate and swapFee are parts per million. The decision kinds that change them come
      * with the witness (Task 21).
      *
-     * split(a): bridge = min(bridgeFee, a) (none while blocked); n = a - bridge; budget = min(floor(rate x n),
+     * split(a): bridge = max(bridgeFee, floor(bridgeFeeRate x a)), at most a (none while blocked); n = a - bridge; budget = min(floor(rate x n),
      * conversionMax), raised to conversionMin when n >= 10 x conversionMin (none while blocked, nor for a recipient that
      * can never be delivered a claim, N8); swap = ceil(swapFee x budget) is charged on the budget whether or not it fills
      * (R2). The order is fee = bridge + swap, conversion = budget - swap, net = a - bridge - budget, so net + fee +
      * conversion = a.
      *
      * It is also Mint's decision target (spec §5.5b, §5.9.3): `param` keys bridgeFee, minDeposit, conversionRate,
-     * conversionMin, conversionMax, swapFee (a decimal of at most 6 decimals, within the hard caps of §11: `cap`; a
+     * conversionMin, conversionMax, swapFee, bridgeFeeRate (a decimal of at most 6 decimals, within the hard caps of §11: `cap`; a
      * raise waits 7 days, a lowering applies at once; minDeposit, also as its own kind, at two thirds, at once),
      * `conflict` (majority, at once: ends `mismatch`) and `block` (majority, at once).
      */
@@ -2419,17 +2428,19 @@ public class CsUsdcMint extends SmartContract {
         long convMin = 1_000_000L;
         long convMax = 20_000_000L;
         long swapFee = 1_000L;
+        long bridgeFeeRate = 5_000L;
         /** The record state the block and conflict decisions change (wired by the outer class). */
         Mints mints;
         static final int K_PARAM = 1;
         static final int K_MIN_DEPOSIT = 7;
         static final int K_BLOCK = 9;
         static final int K_CONFLICT = 11;
-        static final String[] KEYS = {"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee"};
+        static final String[] KEYS = {"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee",
+            "bridgeFeeRate"};
 
         /** {net, fee, conversion} of a deposit of a units. */
         long[] split(long a, boolean blocked, boolean noConversion) {
-            long bridge = blocked ? 0 : Math.min(bridgeFee, a);
+            long bridge = blocked ? 0 : Amt.bridgeFee(a, bridgeFee, bridgeFeeRate);
             long n = a - bridge;
             long budget = 0;
             long swap = 0;
@@ -2443,10 +2454,10 @@ public class CsUsdcMint extends SmartContract {
             return new long[] {n - budget, bridge + swap, budget - swap};
         }
 
-        /** getParams: bridgeFee|minDeposit|conversionRate|conversionMin|conversionMax|swapFee, as decimals. */
+        /** getParams: bridgeFee|minDeposit|conversionRate|conversionMin|conversionMax|swapFee|bridgeFeeRate, as decimals. */
         String text() {
             return Amt.dec(bridgeFee) + "|" + Amt.dec(minDeposit) + "|" + Amt.dec(rate) + "|" + Amt.dec(convMin) + "|"
-                    + Amt.dec(convMax) + "|" + Amt.dec(swapFee);
+                    + Amt.dec(convMax) + "|" + Amt.dec(swapFee) + "|" + Amt.dec(bridgeFeeRate);
         }
     
         private int index(String key) {
@@ -2459,7 +2470,7 @@ public class CsUsdcMint extends SmartContract {
         }
 
         private long get(int i) {
-            return new long[] {bridgeFee, minDeposit, rate, convMin, convMax, swapFee}[i];
+            return new long[] {bridgeFee, minDeposit, rate, convMin, convMax, swapFee, bridgeFeeRate}[i];
         }
 
         /** The hard caps of §11 for v as KEYS[i]'s new value, against the other current values. */
@@ -2540,8 +2551,10 @@ public class CsUsdcMint extends SmartContract {
                         convMin = v;
                     } else if (i == 4) {
                         convMax = v;
-                    } else {
+                    } else if (i == 5) {
                         swapFee = v;
+                    } else {
+                        bridgeFeeRate = v;
                     }
                 }
             }

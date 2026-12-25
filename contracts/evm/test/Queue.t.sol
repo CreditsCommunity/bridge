@@ -279,13 +279,13 @@ contract QueueTest is VaultTestBase {
         assertEq(vault.userUsdc(), 2_400 * USDC);
     }
 
-    // --------------------------------------------- a refused transfer blocks nothing
+    // --------------------------------------------- a refused transfer blocks nothing (see also QueueAside.t.sol)
 
     function _refuse(address to, uint256 amount) internal {
         vm.mockCallRevert(address(usdc), abi.encodeCall(IERC20.transfer, (to, amount)), "blacklisted");
     }
 
-    function test_ExecuteQueued_failedTransferSkippedAndRetried() public {
+    function test_ExecuteQueued_failedTransferSetAsideAndRetriedByIndex() public {
         _setupSeven();
         _deposit(alice, 5_000 * USDC);
         uint256 t = _start();
@@ -310,15 +310,17 @@ contract QueueTest is VaultTestBase {
         assertEq(usdc.balanceOf(bob), 200 * USDC);
         assertEq(vault.userUsdc(), 2_800 * USDC); // only the two paid entries left
         assertEq(vault.windowTotal(), 200 * USDC); // the failed attempt left no trace in the window
-        assertEq(vault.queueHead(), 0);
-        // the token accepts it again: retried and paid once it fits
+        assertEq(q.unlockTime, type(uint64).max); // set aside
+        assertEq(vault.queueHead(), 3);
+        // the token accepts it again: tried by its index, and paid once it fits
         vm.clearMockedCalls();
-        assertEq(vault.executeQueued(10), 0); // 200 + 1,900 > 2,000
+        assertEq(vault.executeQueuedFrom(0, 1), 0); // 200 + 1,900 > 2,000
         assertEq(vault.userUsdc(), 2_800 * USDC);
         vm.warp(t + 48 hours);
+        assertEq(vault.executeQueued(10), 0); // a walk from the head does not try it
         vm.expectEmit(true, true, false, true);
         emit IUsdcVault.QueuedClaimPaid(0, 1);
-        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.executeQueuedFrom(0, 1), 1);
         assertEq(usdc.balanceOf(carol), 1_900 * USDC);
         assertEq(vault.userUsdc(), 900 * USDC);
         assertEq(vault.windowTotal(), 1_900 * USDC);
@@ -336,6 +338,7 @@ contract QueueTest is VaultTestBase {
         emit IUsdcVault.QueuedClaimFailed(0, 0);
         assertEq(vault.executeQueued(10), 0);
         assertFalse(vault.queued(0).paid);
+        assertEq(vault.queued(0).unlockTime, type(uint64).max);
         assertEq(vault.userUsdc(), 1_500 * USDC);
         assertEq(vault.windowTotal(), 0);
     }

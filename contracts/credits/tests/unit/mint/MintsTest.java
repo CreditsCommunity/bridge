@@ -63,12 +63,12 @@ final class MintsTest {
 
     static void testSplitDefaults() {
         CsUsdcMint.MintParams p = new CsUsdcMint.MintParams();
-        Check.eq("[97951000, 51999, 1997001]", java.util.Arrays.toString(p.split(100_000_000L, false, false)));
+        Check.eq("[97510000, 501990, 1988010]", java.util.Arrays.toString(p.split(100_000_000L, false, false)));
         Check.eq("[2891000, 50059, 58941]", java.util.Arrays.toString(p.split(3_000_000L, false, false)));
-        Check.eq("[979951000, 69999, 19979001]", java.util.Arrays.toString(p.split(1_000_000_000L, false, false)));
-        Check.eq("[19000000, 51000, 999000]", java.util.Arrays.toString(p.split(20_050_000L, false, false)));
+        Check.eq("[975100000, 5019900, 19880100]", java.util.Arrays.toString(p.split(1_000_000_000L, false, false)));
+        Check.eq("[18949750, 101250, 999000]", java.util.Arrays.toString(p.split(20_050_000L, false, false)));
         Check.eq("[100000000, 0, 0]", java.util.Arrays.toString(p.split(100_000_000L, true, false)));
-        Check.eq("[99950000, 50000, 0]", java.util.Arrays.toString(p.split(100_000_000L, false, true)));
+        Check.eq("[99500000, 500000, 0]", java.util.Arrays.toString(p.split(100_000_000L, false, true)));
         Check.eq("[0, 40000, 0]", java.util.Arrays.toString(p.split(40_000L, false, false)));
     }
 
@@ -77,6 +77,7 @@ final class MintsTest {
         CsUsdcMint.MintParams p = new CsUsdcMint.MintParams();
         p.rate = 100_000L;                             // 10 %
         p.convMax = 100_000_000L;
+        p.bridgeFeeRate = 0;                           // the minimum fee alone: the conversion's figures
         long[] o = p.split(MAX, false, false);
         Check.eq(100_000_000L, o[2] + (o[1] - p.bridgeFee) );         // budget = conversion + swap = the maximum
         Check.eq(MAX, o[0] + o[1] + o[2]);
@@ -105,13 +106,13 @@ final class MintsTest {
                 long[] o = p.split(a, (k & 1) != 0, (k & 2) != 0);
                 Check.eq(a, o[0] + o[1] + o[2]);
                 Check.isTrue(o[0] >= 0 && o[1] >= 0 && o[2] >= 0, "no negative part for " + a);
-                Check.isTrue(o[1] <= 2_000_000L && o[2] <= 100_000_000L, "within the order's hard caps for " + a);
+                Check.isTrue(o[1] <= 2_000_000L + a / 100 && o[2] <= 100_000_000L, "within the order's hard caps for " + a);
             }
         }
     }
 
     static void testText() {
-        Check.eq("0.050000|5.000000|0.020000|1.000000|20.000000|0.001000", new CsUsdcMint.MintParams().text());
+        Check.eq("0.050000|5.000000|0.020000|1.000000|20.000000|0.001000|0.005000", new CsUsdcMint.MintParams().text());
     }
 
     private static String mintedText(CsUsdcMint.Mints m) {

@@ -63,6 +63,7 @@ func Need(f Fact, th Thresholds) int {
 // none, since no contract receives them.
 var paramTargets = map[string][]Target{
 	"bridgeFee":            {TargetToken, TargetMint},
+	"bridgeFeeRate":        {TargetToken, TargetMint},
 	"swapFee":              {TargetToken, TargetMint},
 	"minWithdrawal":        {TargetToken},
 	"conversionRate":       {TargetMint},

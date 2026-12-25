@@ -141,7 +141,18 @@ abstract contract VaultInvariantsBase is Test {
         assertFalse(h.violationPaused(), h.violationNote());
     }
 
+    /// @dev The head passes only entries that are paid or set aside, and never the tail (spec 6.3).
+    function invariant_queueHeadPassesOnlyPaidOrSetAside() public view {
+        uint256 head = vault.queueHead();
+        assertLe(head, vault.queueTail(), "head beyond the tail");
+        for (uint256 i = 0; i < head; i++) {
+            IUsdcVault.QueuedClaim memory q = vault.queued(i);
+            assertTrue(q.paid || q.unlockTime == type(uint64).max, "an entry behind the head is neither");
+        }
+    }
+
     function _checkAll() internal view {
+        invariant_queueHeadPassesOnlyPaidOrSetAside();
         invariant_I1_supplyPlusUnpaidWithinUserUsdc();
         invariant_I3_payoutsMatchCreditsRecords();
         invariant_I6_balanceCoversUserUsdc();
@@ -187,7 +198,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "setWhitelist"
     ];
 
-    bytes32[15] internal EVENTS = [
+    bytes32[17] internal EVENTS = [
         bytes32("claimOutcomePaid"),
         "claimOutcomeQueued",
         "Claimed",
@@ -202,7 +213,9 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "PauseApplied",
         "queuedFallbackAfter30d",
         "founderRemovalFinalized",
-        "whitelistFallbackSet"
+        "whitelistFallbackSet",
+        "executeQueuedFrom",
+        "setAsidePaid"
     ];
 
     mapping(bytes32 => uint256) internal _calls;
@@ -232,7 +245,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
                 _calls[ACTIONS[k]] += h.calls(ACTIONS[k]);
                 _oks[ACTIONS[k]] += h.oks(ACTIONS[k]);
             }
-            for (uint256 k = 0; k < 15; k++) {
+            for (uint256 k = 0; k < 17; k++) {
                 _events[EVENTS[k]] += h.events_(EVENTS[k]);
             }
             _events["claimNothingBurned"] += h.events_("claimNothingBurned");
@@ -263,7 +276,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
             _errs(IUsdcVault.InsufficientUserFunds.selector)
         );
         console.log("events / outcomes");
-        for (uint256 k = 0; k < 15; k++) {
+        for (uint256 k = 0; k < 17; k++) {
             console.log(string.concat(_name(EVENTS[k]), " ", vm.toString(_events[EVENTS[k]])));
             assertGt(_events[EVENTS[k]], 0, _name(EVENTS[k]));
         }

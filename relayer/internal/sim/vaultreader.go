@@ -106,7 +106,7 @@ func (r vaultReader) QueueRange(_ context.Context, from uint64, n int, block uin
 	tail uint64, err error) {
 	err = r.read(block, func(s *vaultState) {
 		tail = uint64(len(s.queue))
-		for i := max(from, uint64(s.queueHead)); i < tail && len(out) < n; i++ {
+		for i := from; i < tail && len(out) < n; i++ {
 			out = append(out, *clone(&s.queue[i]))
 		}
 	})

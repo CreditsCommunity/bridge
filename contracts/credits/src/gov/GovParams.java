@@ -18,9 +18,9 @@
         /** The governable `param` keys (minDeposit has its own kind) and the targets that hold each. */
         static final String[] PARAMS = {"bridgeFee", "swapFee", "minWithdrawal", "conversionRate", "conversionMin",
             "conversionMax", "bandDown", "bandUp", "bandMinTrade", "bandIdleDays", "ownerShare", "delegationMin", "minDonors",
-            "maxDonorShare", "creditsConfirmations"};
+            "maxDonorShare", "creditsConfirmations", "bridgeFeeRate"};
         private static final int[] HELD = {TOKEN | MINT, TOKEN | MINT, TOKEN, MINT, MINT, MINT, 0, 0, 0, 0, REWARDS, ATTEST,
-            ATTEST, ATTEST, CUSTODY};
+            ATTEST, ATTEST, CUSTODY, TOKEN | MINT};
         /** The band parameters Gov executes for the relayers' BandDay: PARAMS[BAND0 .. BAND0 + 3]. */
         static final int BAND0 = 6;
         static final int MAX_KEY = 80;

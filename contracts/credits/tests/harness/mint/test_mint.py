@@ -80,7 +80,7 @@ def test_order_arithmetic_matches_certs(deploy, clock):
         net, fee, conv = certs.mint_order(a)
         assert net + fee + conv == a
         assert m.order(did) == (ALICE, net, fee, conv, 70_000), a
-    assert m.order(2)[1:4] == (19_000_000, 51_000, 999_000)                      # the minimum of 1 at n = 20
+    assert m.order(2)[1:4] == (18_949_750, 101_250, 999_000)                     # the minimum of 1 at n ≥ 10
 
 
 def test_conversion_skipped_to_each_genesis_address(deploy, clock):
@@ -90,8 +90,8 @@ def test_conversion_skipped_to_each_genesis_address(deploy, clock):
     assert m.view(next_deposit=20, clock=clock) == "applied"
     for did, to in enumerate(menv.GENESIS_ADDRESSES):
         assert m.mint(did, to, 100_000_000) == "applied"
-        assert m.order(did) == (to, 99_950_000, 50_000, 0, 0)
-        assert certs.mint_order(100_000_000, to_is_genesis=True) == (99_950_000, 50_000, 0)
+        assert m.order(did) == (to, 99_500_000, 500_000, 0, 0)
+        assert certs.mint_order(100_000_000, to_is_genesis=True) == (99_500_000, 500_000, 0)
     last = len(menv.GENESIS_ADDRESSES)
     assert m.mint(last, ALICE, 100_000_000) == "applied"
     assert m.order(last)[1:4] == certs.mint_order(100_000_000)
@@ -216,7 +216,7 @@ def test_snapshot_and_getters(deploy, clock):
     snap = m.c.get("getSnapshot").split("\n")
     assert len(snap) == 2 and snap[0].split("|")[1:5] == ["0", "0", "0", "-1"]
     assert len(snap[1].split("|")) == 1 + 4 + 12 and snap[1].split("|")[1:5] == ["1", "1", "0", "0"]
-    assert m.c.get("getParams") == "0.050000|5.000000|0.020000|1.000000|20.000000|0.001000"
+    assert m.c.get("getParams") == "0.050000|5.000000|0.020000|1.000000|20.000000|0.001000|0.005000"
     assert [k.split("|")[0] for k in m.c.get("getChannels").split("\n")] == [
         "mints", "mintOrders", "sets", "flags.mint", "participation.mint", "decisions.mint"]
     m.c.fails(m.relayer, "payable", cm.D("1"), cm.v_bytes(b""), prefix="state")

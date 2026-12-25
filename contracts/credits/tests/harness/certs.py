@@ -367,10 +367,16 @@ def debit_leaf(debit_id: int, credit_id: int, kind: int, wallet: bytes, units: i
 
 
 # ---- Mint's order (spec §5.5b step 3, revision 8 §5.7.1 step 2, R2) --------------------------------------
-# Mint's parameters at the genesis, in 10^-6 units (the rates as Fractions of 1): bridgeFee 0.05, minDeposit 5,
+# Mint's parameters at the genesis, in 10^-6 units (the rates as Fractions of 1): bridgeFee 0.05 (the minimum), bridgeFeeRate 0.5 %, minDeposit 5,
 # conversionRate 2 %, conversionMin 1, conversionMax 20, swapFee 0.1 %.
 MINT_PARAMS = {"bridgeFee": 50_000, "minDeposit": 5_000_000, "conversionRate": Fraction(2, 100),
-               "conversionMin": 1_000_000, "conversionMax": 20_000_000, "swapFee": Fraction(1, 1000)}
+               "conversionMin": 1_000_000, "conversionMax": 20_000_000, "swapFee": Fraction(1, 1000),
+               "bridgeFeeRate": Fraction(5, 1000)}
+
+
+def bridge_fee(amount, minimum=MINT_PARAMS["bridgeFee"], rate=Fraction(5, 1000)):
+    """max(bridgeFee, floor(amount × bridgeFeeRate)) in 10^-6 units, at most the amount (spec §11)."""
+    return min(amount, max(minimum, int(rate * amount)))
 
 
 MAX_CS_PRICE = 10 ** 12          # Amt.MAX_PRICE (1,000,000 csUSDC per CS) in 10^-6 units; the vault refuses a deposit above it (C-1)
@@ -384,13 +390,12 @@ def clamp_max_price(deposit_max_cs_price: int) -> int:
 
 
 def mint_order(amount, params=None, to_is_genesis=False, blocked=False):
-    """The reference (net, fee, conversion) of a Mint of `amount` units: bridge = bridgeFee (none while blocked, at
-    most the amount); budget = floor6(min(conversionRate × (A − bridge), conversionMax)), raised to conversionMin
+    """The reference (net, fee, conversion) of a Mint of `amount` units: bridge = bridge_fee(A) (none while blocked); budget = floor6(min(conversionRate × (A − bridge), conversionMax)), raised to conversionMin
     when A − bridge ≥ 10 × conversionMin; none while blocked or when `to` is one of the nine genesis addresses
     (N8); swap = ceil6(swapFee × budget) on the budget, whether or not it fills (R2). fee = bridge + swap,
     conversion = budget − swap, net = A − bridge − budget, so net + fee + conversion = A."""
     p = {**MINT_PARAMS, **(params or {})}
-    bridge = 0 if blocked else min(p["bridgeFee"], amount)
+    bridge = 0 if blocked else bridge_fee(amount, p["bridgeFee"], p["bridgeFeeRate"])
     n = amount - bridge
     budget = swap = 0
     if not blocked and not to_is_genesis:

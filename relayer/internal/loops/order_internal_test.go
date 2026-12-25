@@ -1,9 +1,11 @@
 package loops
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 func TestOrderDiffers(t *testing.T) {
@@ -16,7 +18,7 @@ func TestOrderDiffers(t *testing.T) {
 	}
 	for name, change := range map[string]func(o *contracts.OrderRecord){
 		"sum":        func(o *contracts.OrderRecord) { o.Net++ },
-		"fee cap":    func(o *contracts.OrderRecord) { o.Net, o.Fee = o.Net-maxOrderFee, o.Fee+maxOrderFee },
+		"fee cap":    func(o *contracts.OrderRecord) { o.Net, o.Fee = o.Net-3_000_000, o.Fee+3_000_000 },
 		"negative":   func(o *contracts.OrderRecord) { o.Net, o.Fee = o.Net+o.Fee+1, -1 },
 		"recipient":  func(o *contracts.OrderRecord) { o.To = [32]byte{2} },
 		"price":      func(o *contracts.OrderRecord) { o.MaxCsPrice-- },
@@ -26,6 +28,19 @@ func TestOrderDiffers(t *testing.T) {
 		change(&o)
 		if orderDiffers(o, d) == "" {
 			t.Error(name)
+		}
+	}
+	// the fee: at most 2 csUSDC + 1 % of the deposit
+	for _, amount := range []int64{100_000_000, maxDeposit} {
+		most := maxOrderFee + amount/100
+		at := contracts.OrderRecord{To: to, Net: units.CsUSDC(amount - most), Fee: units.CsUSDC(most), MaxCsPrice: 1}
+		of := deposit{CreditsTo: to, Amount: strconv.FormatInt(amount, 10), MaxCsPrice: "1"}
+		if why := orderDiffers(at, of); why != "" {
+			t.Error(amount, why)
+		}
+		at.Net, at.Fee = at.Net-1, at.Fee+1
+		if orderDiffers(at, of) == "" {
+			t.Error(amount, "one unit above the bound")
 		}
 	}
 	// the conversion's cap, with parts that add up

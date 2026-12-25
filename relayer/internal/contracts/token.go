@@ -35,7 +35,7 @@ const (
 	mRegister       = "register"
 )
 
-var tokenParams = []string{"bridgeFee", "minWithdrawal", "swapFee", "delayThreshold"}
+var tokenParams = []string{"bridgeFee", "minWithdrawal", "swapFee", "delayThreshold", "bridgeFeeRate"}
 
 // Window is getOrdersApplied.
 type Window struct{ MintedBelow, MintedAbove uint64 }

@@ -460,7 +460,7 @@ func TestDecisionTargets(t *testing.T) {
 		key  string
 		want []Target
 	}{
-		{1, "bridgeFee", []Target{TargetToken, TargetMint}}, {1, "swapFee", []Target{TargetToken, TargetMint}}, {1, "minWithdrawal", []Target{TargetToken}},
+		{1, "bridgeFee", []Target{TargetToken, TargetMint}}, {1, "swapFee", []Target{TargetToken, TargetMint}}, {1, "bridgeFeeRate", []Target{TargetToken, TargetMint}}, {1, "minWithdrawal", []Target{TargetToken}},
 		{1, "conversionRate", []Target{TargetMint}}, {1, "conversionMin", []Target{TargetMint}}, {1, "conversionMax", []Target{TargetMint}},
 		{1, "bandDown", nil}, {1, "bandUp", nil}, {1, "bandMinTrade", nil}, {1, "bandIdleDays", nil},
 		{1, "ownerShare", []Target{TargetRewards}}, {1, "delegationMin", []Target{TargetAttest}}, {1, "minDonors", []Target{TargetAttest}},

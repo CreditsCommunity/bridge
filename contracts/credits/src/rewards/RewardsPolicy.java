@@ -4,7 +4,7 @@
      * Tally's decision target (named so its class sorts after `Decisions$Target`, see Attest's Policy; spec §5.9.2, §11; plan
      * Task 31): `admitVersion` (2) and `retireVersion` (3) (key = the version, empty value; at once, a retired version stays
      * valid 14 days, at most 16: `limit`), `param` (1) with the one key `ownerShare` (the owner's share of each relayer's
-     * share, a decimal of at most 6 decimals, at most 0.5: `cap`; a raise is held 7 days, a cut applies at once) and `block`
+     * share, a decimal of at most 6 decimals, from 0.5 to 0.8, both included: `cap` outside; a raise is held 7 days, a cut applies at once) and `block`
      * (9, at once: closes `voteApplication`, spec §5.12). All at a majority of the copy. The value in force when
      * `closeAccounting` starts an epoch is the one that epoch is split with (snapshot, Accounting).
      */
@@ -15,12 +15,12 @@
         static final long RETIRE_MS = 14L * 86_400_000L;
         /** Block-time skew between Gov's chain and ours (see Attest's Policy). */
         static final long SKEW_MS = 3_600_000L;
-        static final long MAX_OWNER = 500_000L;
+        static final long MIN_OWNER = 500_000L, MAX_OWNER = 800_000L;
         /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
         final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
         boolean blocked;
         /** The owner's share in parts per million. */
-        long ownerPpm = 200_000L;
+        long ownerPpm = MIN_OWNER;
 
         boolean admitted(String v, long now) {
             Long r = v == null ? null : versions.get(v);
@@ -70,7 +70,7 @@
                 return -1;
             }
             long v = share(value);
-            if (v > MAX_OWNER) {
+            if (v < MIN_OWNER || v > MAX_OWNER) {
                 throw Err.err("cap", key);
             }
             return v > ownerPpm ? Decisions.RISK_RAISE : Decisions.RISK_LOWER;
@@ -87,7 +87,7 @@
                 blocked = true;
             } else if (kind == K_PARAM) {
                 long v = share(value);
-                ownerPpm = v <= MAX_OWNER ? v : ownerPpm;
+                ownerPpm = v >= MIN_OWNER && v <= MAX_OWNER ? v : ownerPpm;
             } else {
                 versions.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
             }

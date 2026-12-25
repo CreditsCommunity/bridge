@@ -7,7 +7,7 @@ final class TokenParamsTest {
         Check.eq(5_000_000L, p.minWithdrawal);       // 5 csUSDC
         Check.eq(1_000L, p.swapFeePpm);              // 0.1 %
         Check.eq(1_000_000_000L, CsUsdcToken.Ledger.DELAY_THRESHOLD);
-        Check.eq("0.050000|5.000000|0.001000|1000.000000", p.paramsText());
+        Check.eq("0.050000|5.000000|0.001000|1000.000000|0.005000", p.paramsText());
     }
 
     /** minWithdrawal ≥ bridgeFee + 1 and bridgeFee ≤ 1 (§11) hold for the initial values. */

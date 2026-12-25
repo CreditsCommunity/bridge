@@ -1058,12 +1058,14 @@ func (r *wdRun) checkOrders(ctx context.Context) ([]Failure, error) {
 	}
 	// held says whether Mint has the order of id or a mint record of it
 	records := e.mintPages()
+	// the record first: it is read by pages, and only an id with none needs its order read
 	held := func(id uint64) (bool, error) {
-		if _, ok, err := e.Ten.Mint.Order(ctx, id); err != nil || ok {
-			return ok, err
-		}
 		rec, err := records.record(ctx, id)
-		return rec.Status != 0, err
+		if err != nil || rec.Status != 0 {
+			return err == nil, err
+		}
+		_, ok, err := e.Ten.Mint.Order(ctx, id)
+		return ok, err
 	}
 	for id, n := r.l.NextOrder, 0; id < done.MintedBelow; id, n = id+1, n+1 {
 		if n == wdPerRun {

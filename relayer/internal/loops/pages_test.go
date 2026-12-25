@@ -292,3 +292,108 @@ func TestSignedRecordMissingInTheMiddleOfAPage(t *testing.T) {
 		t.Fatalf("%d pages, %d singles, %+v", pages, singles, state)
 	}
 }
+
+// countedOrders counts the orders read one by one.
+type countedOrders struct {
+	mintTen
+	n *int
+}
+
+func (c countedOrders) Order(ctx context.Context, id uint64) (contracts.OrderRecord, bool, error) {
+	if calledBy(".checkOrders") {
+		*c.n++
+	}
+	return c.mintTen.Order(ctx, id)
+}
+
+// A mint Mint shows in a page holds its order: the order of each is not read.
+func TestOrdersOfMintsInAPageNotReadOneByOne(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	for range 4 {
+		c.W.Deposit(user(1), 10*usd, 0)
+	}
+	c.finalize()
+	c.run(t, 6)
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
+	var n int
+	e.L.Ten.Mint = countedOrders{e.L.Ten.Mint, &n}
+	c.judged(t, e)
+	if n != 0 || !e.L.WatchdogOK {
+		t.Fatalf("%d orders read, %v", n, e.L.Alarms)
+	}
+}
+
+// burnBetween is a Token on which a burn is made after the first page has been read.
+type burnBetween struct {
+	contracts.Token
+	made func()
+	done *bool
+}
+
+func (b burnBetween) BurnsFrom(ctx context.Context, id uint64, n int) ([]contracts.BurnRecord, error) {
+	page, err := b.Token.BurnsFrom(ctx, id, n)
+	if !*b.done {
+		*b.done = true
+		b.made()
+	}
+	return page, err
+}
+
+// A burn made between two pages of a step is certified, and every burn once, across the end of a block.
+func TestBurnMadeBetweenTwoPagesIsCertified(t *testing.T) {
+	t.Parallel()
+	c := newWithdrawals(t, 3, 6000*usd)
+	c.credits(t)
+	for range 105 {
+		c.burn(t, 10*usd)
+	}
+	e := c.Envs[0]
+	done := false
+	e.L.Ten.Token = burnBetween{e.L.Ten.Token, func() { c.burn(t, 10*usd) }, &done}
+	for range 8 {
+		c.deep(t)
+		e.refresh(t)
+		must(t, loops.BurnStep(ctx, e.L))
+	}
+	if !done || e.cursor(t, "nextBurnToCertify") != 106 {
+		t.Fatal(done, e.cursor(t, "nextBurnToCertify"), e.L.Alarms)
+	}
+	for id := range uint64(106) {
+		if _, ok := e.signed(t, cert.Burn, id); !ok {
+			t.Fatal("not certified", id)
+		}
+	}
+}
+
+// appliedKey is a Token with no watermark that says it applied one mint order, in the middle of the keys asked.
+type appliedKey struct {
+	contracts.Token
+	key string
+}
+
+func (a appliedKey) OrdersApplied(context.Context) (contracts.Window, error) {
+	return contracts.Window{MintedAbove: 8}, nil
+}
+
+func (a appliedKey) CertsDone(ctx context.Context, t cert.Type, keys []string) ([]contracts.CertDone, error) {
+	list, err := a.Token.CertsDone(ctx, t, keys)
+	for i := range list {
+		if err == nil && t == cert.MintOrder {
+			list[i] = contracts.CertDone{State: "none"}
+			if keys[i] == a.key {
+				list[i].State = "applied"
+			}
+		}
+	}
+	return list, err
+}
+
+func TestAppliedOrderInTheMiddleOfAPageIsFound(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	e.L.Ten.Token = appliedKey{e.L.Ten.Token, "5"}
+	c.pausedFor(t, e, "order-differs")
+}

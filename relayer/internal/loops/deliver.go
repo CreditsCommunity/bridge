@@ -238,8 +238,23 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 				return fmt.Errorf("loops: balance: %w", err)
 			}
 		}
-		if !ok || c.CS < minDelivery || own > 0 || d.Refusals >= 3 {
+		if own > 0 || d.Refusals >= 3 {
 			run.drop(false, k)
+			continue
+		}
+		if !ok || c.CS < minDelivery {
+			// the claims were read before the credit's state: it may have been applied in between (review night N-1)
+			wallet, err := base58.Decode(k)
+			if err != nil || len(wallet) != 32 {
+				return fmt.Errorf("loops: depositor %q", k)
+			}
+			held, err := e.Ten.Exchange.CsClaimable(ctx, [32]byte(wallet))
+			if err != nil {
+				return fmt.Errorf("loops: claim of %s: %w", k, err)
+			}
+			if held < minDelivery {
+				run.drop(false, k)
+			}
 			continue
 		}
 		if d.NotBeforeMs == 0 {

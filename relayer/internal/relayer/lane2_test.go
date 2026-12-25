@@ -220,7 +220,11 @@ func TestAClosedRelayerHasNoVerdict(t *testing.T) {
 	<-entered
 	closed := make(chan struct{})
 	go func() { defer close(closed); l.x.r.Close() }()
-	for l.x.r.Verdict() {
+	for n := 0; l.x.r.Verdict(); n++ {
+		if n == 5000 {
+			close(release)
+			t.Fatal("the verdict stands at Close")
+		}
 		time.Sleep(time.Millisecond)
 	}
 	close(release)

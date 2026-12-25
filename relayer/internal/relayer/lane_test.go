@@ -258,6 +258,9 @@ func TestHeadThatGoesBackStopsTheLane(t *testing.T) {
 				}
 			}
 			nothing("in the run that saw it")
+			if l.x.r.Verdict() {
+				t.Fatal("the verdict stands after the lane saw blocks gone")
+			}
 			l.lane(t)
 			nothing("before a new verdict")
 			l.guard(t)

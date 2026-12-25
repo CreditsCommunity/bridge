@@ -136,6 +136,7 @@ func sample(t *testing.T, typ reflect.Type) reflect.Value {
 		reflect.TypeFor[int64]():           int64(-1),
 		reflect.TypeFor[bool]():            true,
 		reflect.TypeFor[string]():          "conditions",
+		reflect.TypeFor[[]string]():        []string{"1"},
 		reflect.TypeFor[[32]byte]():        [32]byte{1},
 		reflect.TypeFor[[65]byte]():        sigN(1),
 		reflect.TypeFor[[][65]byte]():      [][65]byte{sigN(1)},
@@ -162,7 +163,14 @@ func sample(t *testing.T, typ reflect.Type) reflect.Value {
 
 // methodsWithoutCall are those that send nothing: the block time is the node's; the others have no getter.
 var methodsWithoutCall = map[string]bool{"Time": true, "Registry.Params": true, "Gov.Params": true,
-	"Tally.VotersAttestation": true}
+	"Tally.VotersAttestation": true,
+	// only Token, Mint, Custody and Exchange have getCertsDone (spec 5.2)
+	"Bonds.CertsDone": true, "Registry.CertsDone": true, "Attest.CertsDone": true, "Tally.CertsDone": true,
+	"Rewards.CertsDone": true, "Gov.CertsDone": true}
+
+// specMethods are the getters of spec revision 9.19 that the reference of contracts/credits/README.md does not list
+// yet: held to the spec's parameters until it does.
+var specMethods = map[string][]string{"getCertsDone": {"String", "String"}, "getMintsFrom": {"long", "int"}}
 
 // everyCall runs every method of the ten interfaces (every certificate type where one is taken) against a stub that
 // answers the getters with the contract's own fixtures, and returns what was asked of the node.
@@ -295,6 +303,9 @@ func TestAdapterMatchesInterfaceReference(t *testing.T) {
 		want, ok := ref.methods[c.target.String()][c.method]
 		if !ok {
 			want, ok = ref.methods[""][c.method]
+		}
+		if !ok {
+			want, ok = specMethods[c.method]
 		}
 		got := []string{}
 		for _, p := range c.params {

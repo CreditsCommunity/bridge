@@ -82,6 +82,9 @@ type Common interface {
 	// writes them): the adapter has no digest to sort them by.
 	Relay(ctx context.Context, s cert.Signed) (RelayResult, error)
 	CertDone(ctx context.Context, t cert.Type, key string) (CertDone, error)
+	// CertsDone is CertDone of 1 to 100 keys, in their order, in one read. Only Token, Mint, Custody and Exchange
+	// have it, Exchange not for BandDay; an answer that is not one known word a key is an error for all of them.
+	CertsDone(ctx context.Context, t cert.Type, keys []string) ([]CertDone, error)
 	// CopySet is the set of nonce, -1 the current one.
 	CopySet(ctx context.Context, nonce int64) (CopySet, error)
 	Genesis(ctx context.Context) ([32]byte, bool, error)
@@ -100,6 +103,9 @@ var snapshotWords = map[cert.Target]int{
 	cert.TargetAttest: 13, cert.TargetTally: 13, cert.TargetGov: 21, cert.TargetBonds: 15, cert.TargetMint: 16,
 	cert.TargetRewards: 17,
 }
+
+// MaxKeys is the most keys of one CertsDone, and the most records of a list getter.
+const MaxKeys = maxList
 
 const (
 	minMaxFee  = 0.03 // CS
@@ -347,6 +353,41 @@ func (c *conn) CertDone(ctx context.Context, t cert.Type, key string) (CertDone,
 		return CertDone{}, err
 	}
 	return certDone(s)
+}
+
+// CertsDone implements Common.
+func (c *conn) CertsDone(ctx context.Context, t cert.Type, keys []string) ([]CertDone, error) {
+	switch c.target {
+	case cert.TargetToken, cert.TargetMint, cert.TargetCustody, cert.TargetExchange:
+	default:
+		return nil, fmt.Errorf("contracts: %s has no getCertsDone", c.target)
+	}
+	if c.target == cert.TargetExchange && t == cert.BandDay {
+		return nil, fmt.Errorf("contracts: getCertsDone of BandDay reads the time")
+	}
+	if len(keys) < 1 || len(keys) > MaxKeys {
+		return nil, fmt.Errorf("contracts: %d keys asked, 1 to %d", len(keys), MaxKeys)
+	}
+	for _, k := range keys {
+		if k == "" || strings.ContainsAny(k, ",\n") {
+			return nil, fmt.Errorf("contracts: certificate key %q", k)
+		}
+	}
+	s, err := c.text(ctx, "getCertsDone", credits.VString(t.Name()), credits.VString(strings.Join(keys, ",")))
+	if err != nil {
+		return nil, err
+	}
+	words := strings.Split(s, "\n")
+	if len(words) != len(keys) {
+		return nil, badAnswer("getCertsDone of %d keys answered %d", len(keys), len(words))
+	}
+	out := make([]CertDone, len(words))
+	for i, w := range words {
+		if out[i], err = certDone(w); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func certDone(s string) (CertDone, error) {

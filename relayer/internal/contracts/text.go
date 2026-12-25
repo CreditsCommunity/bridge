@@ -12,6 +12,8 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
 // The `|` text of Token, Mint, Custody, Bonds, Exchange, Attest and Tally: the fields of a record are joined by `|`,
@@ -20,6 +22,13 @@ import (
 
 // ErrAnswer is an answer of a contract that is not of its format.
 var ErrAnswer = errors.New("contracts: malformed answer of the contract")
+
+// Unusable reports an answer that the node gave and that cannot be used for what is in it: a list getter that answers
+// so is asked again one record at a time, the others of its block being readable all the same. A node that did not
+// answer (transport, timeout, a context that ended) is not it: asking a hundred times would not help.
+func Unusable(err error) bool {
+	return errors.Is(err, ErrAnswer) || errors.Is(err, credits.ErrGetterFailed) || errors.Is(err, credits.ErrBadResponse)
+}
 
 const (
 	maxAnswer  = 1 << 18

@@ -53,8 +53,9 @@ func CreditStep(ctx context.Context, e *Env) error {
 	// the lowest credit Exchange has not applied is what its window counts from. The stored cursor passes only what was
 	// read applied at depth.
 	shown := cursor
+	reads := creditReads{donePagesOf(e.Ten.Exchange, cert.ExchangeCredit), e.creditPages()}
 	for ; shown-cursor < creditsPassed; shown++ {
-		applied, err := e.creditApplied(ctx, shown)
+		applied, err := reads.applied(ctx, shown)
 		if err != nil {
 			return err
 		}
@@ -68,7 +69,7 @@ func CreditStep(ctx context.Context, e *Env) error {
 	var errs []error
 	start := e.Clock.Now()
 	for id := shown; id-shown < creditWindow && e.Clock.Now().Sub(start) <= stepBudget; id++ {
-		stop, err := e.credit(ctx, id)
+		stop, err := e.credit(ctx, id, reads)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -79,8 +80,14 @@ func CreditStep(ctx context.Context, e *Env) error {
 	return errors.Join(errs...)
 }
 
-func (e *Env) creditApplied(ctx context.Context, id uint64) (bool, error) {
-	cd, err := e.Ten.Exchange.CertDone(ctx, cert.ExchangeCredit, strconv.FormatUint(id, 10))
+// creditReads are what one CreditStep read: Exchange's answers and Token's records.
+type creditReads struct {
+	done    *donePages
+	records *paged[contracts.CreditRecord]
+}
+
+func (r creditReads) applied(ctx context.Context, id uint64) (bool, error) {
+	cd, err := r.done.done(ctx, id)
 	if err != nil {
 		return false, fmt.Errorf("loops: credit %d: %w", id, err)
 	}
@@ -88,11 +95,11 @@ func (e *Env) creditApplied(ctx context.Context, id uint64) (bool, error) {
 }
 
 // credit signs credit id; stop ends the step, for this one and every later one wait.
-func (e *Env) credit(ctx context.Context, id uint64) (stop bool, err error) {
+func (e *Env) credit(ctx context.Context, id uint64, reads creditReads) (stop bool, err error) {
 	if _, signed, err := e.signed(cert.ExchangeCredit, strconv.FormatUint(id, 10)); err != nil || signed {
 		return err != nil, err
 	}
-	if applied, err := e.creditApplied(ctx, id); err != nil || applied {
+	if applied, err := reads.applied(ctx, id); err != nil || applied {
 		return err != nil, err
 	}
 	rec, err := e.Records.Get(ctx, archive.Credits, id)
@@ -108,7 +115,7 @@ func (e *Env) credit(ctx context.Context, id uint64) (stop bool, err error) {
 		return true, nil
 	}
 	c := *rec.Credit
-	live, found, err := e.Ten.Token.Credit(ctx, id)
+	live, found, err := reads.records.get(ctx, id)
 	if err != nil {
 		return true, fmt.Errorf("loops: %w", err)
 	}

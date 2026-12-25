@@ -236,7 +236,9 @@ type Pipeline struct {
 	// resume is where the SubmitStep that was last cut by its time stopped reading; behindSince is the wall time (ms)
 	// since which no step has read the queue to its end, 0 when the last one did.
 	// reads are the values the running SubmitStep read for ready; nil outside a step.
-	reads       map[string]keptRead
+	reads map[string]keptRead
+	// ahead is what a pass of the running SubmitStep has still to look at, the one in hand first.
+	ahead       []pair
 	resume      pair
 	resumeFront pair // the same among the superseding ones, read before the rest
 	behindSince int64

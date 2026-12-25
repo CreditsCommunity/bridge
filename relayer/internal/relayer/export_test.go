@@ -29,3 +29,9 @@ func (r *Relayer) InForce() bool {
 	_, ok := r.current()
 	return ok
 }
+
+// InForceSafe is whether the health of the verdict in force still stands (releaseNow asks it).
+func (r *Relayer) InForceSafe() bool {
+	e, ok := r.current()
+	return ok && e.Health.SafeToSign(e.Health.Head-r.d.Cfg.Credits.Confirmations)
+}

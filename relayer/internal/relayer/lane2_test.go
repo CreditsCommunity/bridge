@@ -337,6 +337,34 @@ func TestCrashBetweenRecordAndSignature(t *testing.T) {
 	}
 }
 
+// The same without a restart: a signature the gate refused leaves the record, and a later run signs that hash.
+func TestARefusedSignatureIsMadeByALaterRun(t *testing.T) {
+	t.Parallel()
+	l := newLane(t, nil)
+	deposit := l.g.W.Deposit(user(1), 100_000_000, 0)
+	l.g.jump(t, 30*time.Second)
+	l.guard(t)
+	var once atomic.Bool
+	l.x.r.OnSign(func() {
+		if once.CompareAndSwap(false, true) {
+			l.g.W.Advance(61 * time.Second) // the verdict runs out between the record and its signature
+		}
+	})
+	l.lane(t)
+	rec, ok, err := l.x.st.Cert(cert.Mint, strconv.FormatUint(deposit, 10))
+	must(t, err)
+	if !ok || rec.Sig != ([65]byte{}) {
+		t.Fatal("no record without its signature", ok)
+	}
+	l.guard(t)
+	l.lane(t)
+	after, _, err := l.x.st.Cert(cert.Mint, strconv.FormatUint(deposit, 10))
+	must(t, err)
+	if after.Hash != rec.Hash || after.Sig == ([65]byte{}) {
+		t.Fatal("another hash, or none signed", after.Hash != rec.Hash)
+	}
+}
+
 // hungPause does not send the pause until the test ends.
 type hungPause struct {
 	contracts.Token

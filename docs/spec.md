@@ -1442,6 +1442,7 @@ into a Merkle root. The amount stays its owner's.
   - `amount` as in every Token method (`amount`); `owner` a canonical key (`address`);
   - `to` empty means the owner. The owner itself may name another recipient, under the rules of `transfer` (`address`); any other
     caller may only leave it empty or name the owner (`address`);
+  - `path` has its form (`proof`), and `to` is not `EXCHANGE` (`address`);
   - `bucket` exists, `index` is 0 to 255, and the leaf of (`owner`, `amount`) at `index` gives the bucket's root (`proof`);
   - the leaf becomes 32 zero bytes and the root is computed anew with the same path, so each balance is taken once;
   - `parked` falls by the amount and `to` gets it as from a debit: neither the holder cap nor the 1 csUSDC of a new holder

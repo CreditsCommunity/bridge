@@ -59,7 +59,10 @@ type wdLedger struct {
 	Open       map[uint64]openRec  `json:"open,omitempty"`
 	BadRecords map[uint64]falseRec `json:"badRecords,omitempty"` // of each of BadBurns
 	BadBurns   map[uint64]string   `json:"badBurns,omitempty"`
-	Evicted    map[uint64]int64    `json:"evicted,omitempty"` // amounts of unrecorded requests that have left Token
+	// SignAgain are the ids found good, or gone, whose claim the signing has to come back to. They are saved with that
+	// correction and dropped once the cursor has moved back (signBack).
+	SignAgain map[uint64]bool  `json:"signAgain,omitempty"`
+	Evicted   map[uint64]int64 `json:"evicted,omitempty"` // amounts of unrecorded requests that have left Token
 	// ClaimBlock is the next Polygon block of the claim events; BadClaims are claims without their record.
 	ClaimBlock uint64              `json:"claimBlock,omitempty"`
 	BadClaims  map[uint64]claimBad `json:"badClaims,omitempty"`
@@ -164,6 +167,9 @@ func (l *wdLedger) init() {
 	}
 	if l.BadBurns == nil {
 		l.BadBurns = map[uint64]string{}
+	}
+	if l.SignAgain == nil {
+		l.SignAgain = map[uint64]bool{}
 	}
 	if l.BadClaims == nil {
 		l.BadClaims = map[uint64]claimBad{}
@@ -367,9 +373,7 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 	for _, id := range inTurn(r.l.BadBurns, &e.burnsReread) {
 		e.burnsReread = id + 1 // one that cannot be read holds back none
 		if id >= next {        // the record's block was replaced: it is taken up again if it comes back
-			if err := e.signAgain(id); err != nil {
-				return err
-			}
+			r.l.SignAgain[id] = true
 			delete(r.l.BadBurns, id)
 			delete(r.l.BadRecords, id)
 			delete(r.l.Open, id)
@@ -396,9 +400,7 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 			return err
 		}
 		if asRequested(w, b) {
-			if err := e.signAgain(id); err != nil {
-				return err
-			}
+			r.l.SignAgain[id] = true
 			delete(r.l.BadBurns, id)
 			delete(r.l.BadRecords, id)
 			if _, open := r.l.Open[id]; open {

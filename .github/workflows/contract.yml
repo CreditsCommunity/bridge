@@ -136,6 +136,12 @@ jobs:
           python3 tools/vectors/gen_certs.py > testvectors/certs.json
           git diff --exit-code testvectors/certs.json
 
+      # testvectors/parking.json comes from gen_parking.py, written from the text of the spec, never with the contract
+      - name: parking.json regenerated and unchanged
+        run: |
+          python3 tools/vectors/gen_parking.py > testvectors/parking.json
+          git diff --exit-code testvectors/parking.json
+
       - name: Vectors checked by verify_eip712.py (certs.json; eip712.json and bind.json as before)
         run: |
           python3 -P tools/vectors/verify_eip712.py testvectors/certs.json

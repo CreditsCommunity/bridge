@@ -123,8 +123,8 @@ class T:
         return Decimal(str(self.c.get("allowance", cm.S(cm.b58(owner)), cm.S(cm.b58(spender)))))
 
     def accounts(self):
-        """getAccounts as {supply, exchange, dust, fund, residuals} Decimals."""
-        return dict(zip(("supply", "exchange", "dust", "fund", "residuals"),
+        """getAccounts as {supply, exchange, dust, fund, residuals, parked} Decimals."""
+        return dict(zip(("supply", "exchange", "dust", "fund", "residuals", "parked"),
                         (Decimal(v) for v in self.c.get("getAccounts").split("|"))))
 
     def withdraw_only(self, clock):

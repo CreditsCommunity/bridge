@@ -6,7 +6,9 @@ import com.credits.scapi.v3.SmartContract;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * CsUsdcToken (spec §5.5, §5.10, §5.14; plan Tasks 15-19): the csUSDC ledger with the EXCHANGE account, allowances,
@@ -94,8 +96,24 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * skip the slice.
      */
     private long begin(int row) {
-        long now = core.now(getBlockchainTimeMills());
+        return begin(row, core.budget());
+    }
+
+    /**
+     * begin, then one parking (§5.5.2 "Parking"), once linked, charged as one lazy update. For relay, relayMany and
+     * register only: a user's own call never parks, so it never fails because its own balance was just parked.
+     */
+    private long beginParking(int row) {
         Budget b = core.budget();
+        long now = begin(row, b);
+        if (linked() && b.take()) {
+            ledger.park();
+        }
+        return now;
+    }
+
+    private long begin(int row, Budget b) {
+        long now = core.now(getBlockchainTimeMills());
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {ledger.supply, ledger.nextBurn, ledger.done.below, ledger.nextCredit,
                 ledger.nextDebit, Math.max(0, ledger.of(Ledger.EXCHANGE)), linked() ? core.copy.nonce : -1}, ends);
@@ -230,10 +248,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         throw Err.err("state", "admin");
     }
 
-    /** Runs the lazy work and nothing else (the hourly snapshot, the buyback slot, the due decisions): open in every state. */
+    /** Runs the lazy work (the hourly snapshot, the buyback slot, the due decisions, a parking) and nothing else: open in every state. */
     @Override
     public void register() {
-        begin(OPEN);
+        beginParking(OPEN);
     }
 
     /** Token holds no CS: every payment throws, so the node returns it (§5.2). */
@@ -397,6 +415,25 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return unf ? "unfounded" : "unpaused";
     }
 
+    /**
+     * unpark(owner, bucket, index, amount, path, to) (A; spec §5.5.2: every state once linked): gives back the balance
+     * parked as leaf `index` of `bucket`, proved by path (0x + 512 hex, the 8 siblings, bottom first; `proof`). to
+     * empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`).
+     */
+    public void unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to) {
+        begin(0);
+        long u = Ledger.units(amount);
+        byte[] k = Enc.key(owner);
+        byte[] t = k;
+        if (!to.isEmpty()) {
+            t = to(to);
+            if (!Arrays.equals(t, k) && !Arrays.equals(Enc.key(initiator), k)) {
+                throw Err.err("address", "to");
+            }
+        }
+        ledger.unpark(k, t, bucket, index, u, Enc.bytes(path, 256, "proof"));
+    }
+
     // ---- relay ---------------------------------------------------------------------------------
 
     /**
@@ -414,7 +451,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * amount to `to` (review C-2). Never refused by a table (N1). `mintOrders` target end.
      */
     public String relay(String type, String fields, String payload, String sigs) {
-        long now = begin(OPEN);
+        long now = beginParking(OPEN);
         Cert c = Cert.parse(type, fields, payload, bridge());
         if (c.type == Cert.C_GENESIS) {
             if (core.genesis != null) {
@@ -457,26 +494,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 if (pause.on) {
                     throw Err.err("paused", "mint order");
                 }
-                byte[] to = c.b32(1);
-                long net = c.units(2);
-                long fee = c.units(3);
-                long conv = c.units(4);
-                ledger.order(c.u64(0), to, net, fee, conv);
-                if (ledger.blocked) {
-                    net += fee + conv;
-                    fee = 0;
-                    conv = 0;
-                } else if (ledger.full()) {
-                    net += conv;
-                    conv = 0;
-                }
-                ledger.credit(to, net);
-                ledger.toFund(fee);
-                if (conv > 0) {
-                    ledger.credit(Ledger.EXCHANGE, conv);
-                    record(1, to, conv, c.u64(5), now);
-                }
-                ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
+                mintOrder(c, now);
                 return "applied";
             case Cert.C_EXCHANGE_DEBITS:
                 Cert.need(mask, core.copy.t());
@@ -506,6 +524,68 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /**
+     * Applies MintOrder c, certified at T, at now (relay and relayMany; see relay). Ledger.order refuses it before any
+     * change.
+     */
+    private void mintOrder(Cert c, long now) {
+        byte[] to = c.b32(1);
+        long net = c.units(2);
+        long fee = c.units(3);
+        long conv = c.units(4);
+        ledger.order(c.u64(0), to, net, fee, conv);
+        if (ledger.blocked) {
+            net += fee + conv;
+            fee = 0;
+            conv = 0;
+        } else if (ledger.full()) {
+            net += conv;
+            conv = 0;
+        }
+        ledger.credit(to, net);
+        ledger.toFund(fee);
+        if (conv > 0) {
+            ledger.credit(Ledger.EXCHANGE, conv);
+            record(1, to, conv, c.u64(5), now);
+        }
+        ends[MINT_ORDERS].add(Cert.key(c), Cert.hashStruct(c));
+    }
+
+    /**
+     * relayMany(type, entries) (§5.4 "Several certificates in one call"): 1 to 16 MintOrder certificates, any other type
+     * `state`. First every entry is parsed (Cert.many: `limit`, `signature`, `mismatch`; `paused` as in relay); then each
+     * is taken in order, answering `done`, `limit` (beyond the window) or `signature` before any change, else applied as
+     * by relay: `applied`. Whatever else is refused (`cap`, `address`, unsorted signatures) throws and nothing is applied.
+     */
+    public String relayMany(String type, String entries) {
+        long now = beginParking(0);
+        if (!type.equals("MintOrder")) {
+            throw Err.err("state", "type");
+        }
+        String[] sigs = new String[16];
+        Cert[] c = Cert.many(type, entries, bridge(), sigs);
+        if (pause.on) {
+            throw Err.err("paused", "mint order");
+        }
+        Members m = core.copy.members();
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < c.length; i++) {
+            long id = c[i].u64(0);
+            String a = "applied";
+            if (ledger.done.has(id)) {
+                a = "done";
+            } else if (id - ledger.done.below >= Done.WINDOW) {
+                a = "limit";
+            } else if (Long.bitCount(Cert.signers(Cert.digest(EVM_CHAIN_ID, c[i]), sigs[i], m, 0L)) < core.copy.t()) {
+                a = "signature";
+            } else {
+                mintOrder(c[i], now);
+            }
+            b.append(i == 0 ? "" : "\n").append(a);
+        }
+        return b.toString();
     }
 
     /**
@@ -591,10 +671,22 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 + decisions.seqs.last.size() + "/" + Decisions.MAX_SUBJECTS;
     }
 
-    /** Token's ledgers: supply|exchange|dust|fund|residuals (I5: supply = Σ balances + dust + fund). */
+    /** Token's ledgers: supply|exchange|dust|fund|residuals|parked (I5: supply = Σ balances + dust + fund + parked). */
     @Getter
     public String getAccounts() {
-        return bar(ledger.text(), Amt.dec(ledger.residuals));
+        return bar(ledger.text(), Amt.dec(ledger.residuals), Amt.dec(ledger.parked));
+    }
+
+    /** buckets|8192|firstKept|parked (§5.5.2): firstKept the lowest bucket whose rows are still shown. */
+    @Getter
+    public String getParkedInfo() {
+        return ledger.parkedInfo();
+    }
+
+    /** The root of bucket; for the last 4 buckets then 256 lines wallet|amount, "-" for a leaf taken; "" for none. */
+    @Getter
+    public String getParked(long bucket) {
+        return ledger.parkedText(bucket);
     }
 
     /** bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate. */
@@ -666,6 +758,20 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /** getCertDone of each of 1 to 100 keys joined by `,` (`limit`), in order, joined by \n (§5.2). */
+    @Getter
+    public String getCertsDone(String type, String keys) {
+        String[] k = keys.split(",", 101);
+        if (k.length > 100) {
+            throw Err.err("limit", "keys");
+        }
+        StringBuilder b = new StringBuilder(getCertDone(type, k[0]));
+        for (int i = 1; i < k.length; i++) {
+            b.append('\n').append(getCertDone(type, k[i]));
+        }
+        return b.toString();
     }
 
     /** getPause: kind|nonce|by|second|since|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). */
@@ -1273,6 +1379,54 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         }
     }
 
+//! module: Merkle
+//! requires: Enc Err
+    /** Merkle trees of keccak(left ‖ right) over 32-byte leaves (Decision 13). */
+    static final class Merkle {
+        private Merkle() {
+        }
+
+        /** The root; an odd last node is promoted to the next level unchanged. */
+        static byte[] root(List<byte[]> leaves) {
+            if (leaves == null || leaves.isEmpty()) {
+                throw Err.err("proof", "no leaves");
+            }
+            byte[][] level = new byte[leaves.size()][];
+            for (int i = 0; i < level.length; i++) {
+                level[i] = Enc.b32(leaves.get(i));
+            }
+            while (level.length > 1) {
+                byte[][] up = new byte[(level.length + 1) / 2][];
+                for (int i = 0; i < up.length; i++) {
+                    up[i] = 2 * i + 1 < level.length ? Enc.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
+                }
+                level = up;
+            }
+            return level[0];
+        }
+
+        /**
+         * True when leaf at index, hashed up with the siblings (bottom first), gives root. Full trees
+         * only: every level must have a sibling, so a leaf that root promoted unchanged (an odd last
+         * node) has no path here and never verifies.
+         */
+        static boolean verify(byte[] leaf, int index, byte[][] siblings, byte[] root) {
+            if (leaf == null || leaf.length != 32 || root == null || root.length != 32 || siblings == null
+                    || siblings.length > 30 || index < 0 || index >= (1 << siblings.length)) {
+                return false;
+            }
+            byte[] node = leaf;
+            for (int d = 0; d < siblings.length; d++) {
+                byte[] s = siblings[d];
+                if (s == null || s.length != 32) {
+                    return false;
+                }
+                node = ((index >> d) & 1) == 0 ? Enc.hash(node, s) : Enc.hash(s, node);
+            }
+            return Arrays.equals(node, root);
+        }
+    }
+
 //! module: Secp
 //! requires: Enc
     /**
@@ -1628,6 +1782,39 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 throw bad();
             }
             return p;
+        }
+
+        /**
+         * The entries of a batch (§5.4): every line `fields#sigs` parsed as type, the sigs of line i put in sigs[i]
+         * (16 slots). `limit` above 16 entries, 20,480 characters or 64 signatures in all, counted from the lengths of
+         * the sigs before anything is recovered; an empty text is one malformed entry (`mismatch`).
+         */
+        static Cert[] many(String type, String entries, byte[] bridge32, String[] sigs) {
+            if (entries == null) {
+                throw bad();
+            }
+            String[] e = entries.length() > 20_480 ? null : entries.split("\n", -1);
+            if (e == null || e.length > 16) {
+                throw Err.err("limit", "batch too large");
+            }
+            Cert[] out = new Cert[e.length];
+            int n = 0;
+            for (int i = 0; i < e.length; i++) {
+                int h = e[i].indexOf('#');
+                if (h < 0 || e[i].indexOf('#', h + 1) >= 0) {
+                    throw bad();
+                }
+                sigs[i] = e[i].substring(h + 1);
+                if (sigs[i].length() % SIG_TEXT != 0) {
+                    throw Err.err("signature", "malformed signatures");
+                }
+                n += sigs[i].length() / SIG_TEXT;
+                if (n > MAX_SIGS) {
+                    throw Err.err("limit", "more than 64 signatures");
+                }
+                out[i] = parse(type, e[i].substring(0, h), "", bridge32);
+            }
+            return out;
         }
 
         /** hashStruct of a parsed certificate; SignerSet: the vault's (Members.hashStruct). */
@@ -2911,12 +3098,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     }
 
 //! module: Ledger
-//! requires: Amt Cert Decisions Enc Err Recs
+//! requires: Amt Cert Decisions Enc Err Merkle Recs
 //! consts: HOLDER_CAP
     /**
      * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
      * by key; allowances owner32 ‖ spender32 ‖ units (9 bytes, up to Amt.MAX_USDC); the supply, the dust swept from
-     * balances left below 0.01 and the buybackFund, all in 10^-6 units. I5: supply = Σ balances + dust + fund.
+     * balances left below 0.01 and the buybackFund, all in 10^-6 units. I5: supply = Σ balances + dust + fund + parked
+     * (parked: the balances moved into a Merkle root and not yet taken back, spec §5.5.2 "Parking").
      *
      * Holder policy (D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than MAX_HOLDERS
      * entries exist (`limit`); a balance left below 0.01 goes to the dust and its entry (with its allowances) is
@@ -3351,7 +3539,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             return decs(bridgeFee, minWithdrawal, swapFeePpm, DELAY_THRESHOLD, bridgeFeeRate);
         }
 
-        /** getAccounts: supply|exchange|dust|fund. */
+        /** getAccounts: supply|exchange|dust|fund (then residuals and parked, the Outer's). */
         String text() {
             return decs(supply, Math.max(0, of(EXCHANGE)), dust, fund);
         }
@@ -3649,6 +3837,146 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 b.append(b.length() == 0 ? "" : ",").append(x);
             }
             return bar(shortfalls, sfFrom, sfDebit, b, Amt.dec(writtenOff));
+        }
+
+        // ---- parked balances (spec §5.5.2 "Parking") ----------------------------------------------
+
+        /** The rows of one parking (bucket), the last buckets whose rows are kept, and the most buckets ever made. */
+        static final int PARK = 256;
+        static final int PARK_KEPT = 4;
+        static final int MAX_BUCKETS = 8192;
+        /** The root of bucket b at 32 × b. */
+        byte[] parkRoots = Recs.EMPTY;
+        /** The rows (key32 ‖ units8, the leaves) of the last PARK_KEPT buckets; units 0: taken back. */
+        byte[] parkRows = Recs.EMPTY;
+        /** The sum still parked, in 10^-6 units. */
+        long parked;
+
+        /** Parks only when the ledger holds at least MAX_HOLDERS − PARK users (the other conditions: parkNow). */
+        void park() {
+            if (holders() >= MAX_HOLDERS - PARK) {
+                parkNow();
+            }
+        }
+
+        /**
+         * Moves the PARK smallest rows that may be parked (below 1 csUSDC, not EXCHANGE, no open allowance), by amount
+         * and then by key, into bucket number parkRoots.length / 32, whose leaves are in the order of the keys. Nothing
+         * with fewer than PARK such rows or with MAX_BUCKETS buckets. It refuses nothing and throws nothing.
+         */
+        void parkNow() {
+            int bucket = parkRoots.length / 32;
+            if (bucket >= MAX_BUCKETS) {
+                return;
+            }
+            int n = bal.length / BAL;
+            boolean[] may = new boolean[n];
+            long[] u = new long[n];
+            int m = 0;
+            for (int i = 0; i < n; i++) {
+                long x = Recs.getLong(bal, i * BAL + 32);
+                if (x < ONE) {
+                    byte[] k = Recs.slice(bal, i * BAL, 32);
+                    if (!Arrays.equals(k, EXCHANGE) && spenders(k) == 0) {
+                        may[i] = true;
+                        u[m++] = x;
+                    }
+                }
+            }
+            if (m < PARK) {
+                return;
+            }
+            Arrays.sort(u, 0, m);
+            // all below the PARK-th amount, and of those equal to it the first `equal` in key order
+            long cut = u[PARK - 1];
+            int equal = PARK;
+            for (int i = 0; u[i] < cut; i++) {
+                equal--;
+            }
+            byte[] keep = new byte[bal.length - PARK * BAL];
+            byte[] rows = new byte[PARK * BAL];
+            List<byte[]> leaves = new ArrayList<>();
+            int kept = 0;
+            for (int i = 0; i < n; i++) {
+                long x = Recs.getLong(bal, i * BAL + 32);
+                if (may[i] && (x < cut || x == cut && equal-- > 0)) {
+                    System.arraycopy(bal, i * BAL, rows, leaves.size() * BAL, BAL);
+                    leaves.add(Enc.hash(Recs.slice(bal, i * BAL, BAL)));
+                    parked += x;
+                } else {
+                    System.arraycopy(bal, i * BAL, keep, kept++ * BAL, BAL);
+                }
+            }
+            bal = keep;
+            parkRoots = Recs.insert(parkRoots, 32, bucket, Merkle.root(leaves));
+            int old = Math.min(parkRows.length, (PARK_KEPT - 1) * PARK * BAL);
+            byte[] r = new byte[old + rows.length];
+            System.arraycopy(parkRows, parkRows.length - old, r, 0, old);
+            System.arraycopy(rows, 0, r, old, rows.length);
+            parkRows = r;
+        }
+
+        /** The lowest bucket whose rows are kept. */
+        private long firstKept() {
+            return parkRoots.length / 32 - parkRows.length / (PARK * BAL);
+        }
+
+        /**
+         * Gives t the u units parked for owner k as leaf `index` of `bucket` (path: the 8 siblings, bottom first;
+         * `proof`), t not EXCHANGE (`address`). The leaf becomes 32 zero bytes, so it pays once; a kept row gets units 0.
+         * The supply does not change and no holder rule applies.
+         */
+        void unpark(byte[] k, byte[] t, long bucket, int index, long u, byte[] path) {
+            arg(t);
+            if (bucket < 0 || bucket >= parkRoots.length / 32) {
+                throw Err.err("proof", "bucket");
+            }
+            int o = (int) bucket * 32;
+            byte[][] siblings = new byte[8][];
+            for (int d = 0; d < 8; d++) {
+                siblings[d] = Recs.slice(path, d * 32, 32);
+            }
+            byte[] row = Recs.rec(BAL, k);
+            Recs.putLong(row, 32, u);
+            if (!Merkle.verify(Enc.hash(row), index, siblings, Recs.slice(parkRoots, o, 32))) {
+                throw Err.err("proof", "parked");
+            }
+            byte[] node = new byte[32];
+            for (int d = 0; d < 8; d++) {
+                node = (index >> d & 1) == 0 ? Enc.hash(node, siblings[d]) : Enc.hash(siblings[d], node);
+            }
+            System.arraycopy(node, 0, parkRoots, o, 32);
+            if (bucket >= firstKept()) {
+                Recs.putLong(parkRows, ((int) (bucket - firstKept()) * PARK + index) * BAL + 32, 0L);
+            }
+            parked -= u;
+            pay(t, u);
+        }
+
+        /** getParkedInfo: buckets|MAX_BUCKETS|firstKept|parked (csUSDC). */
+        String parkedInfo() {
+            return bar(parkRoots.length / 32, MAX_BUCKETS, firstKept(), Amt.dec(parked));
+        }
+
+        /** getParked: the root as it is now; for a kept bucket 256 lines wallet|amount, "-" taken; "" for no bucket. */
+        String parkedText(long bucket) {
+            if (bucket < 0 || bucket >= parkRoots.length / 32) {
+                return "";
+            }
+            StringBuilder b = new StringBuilder(Enc.of(Recs.slice(parkRoots, (int) bucket * 32, 32)));
+            if (bucket >= firstKept()) {
+                int from = (int) (bucket - firstKept()) * PARK;
+                for (int i = from; i < from + PARK; i++) {
+                    long u = Recs.getLong(parkRows, i * BAL + 32);
+                    b.append('\n');
+                    if (u == 0) {
+                        b.append('-');
+                    } else {
+                        b.append(Enc.encode(Recs.slice(parkRows, i * BAL, 32))).append('|').append(Amt.dec(u));
+                    }
+                }
+            }
+            return b.toString();
         }
     }
 }

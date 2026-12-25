@@ -86,19 +86,35 @@ func (v *mintView) ReportMintSigs(_ context.Context, f cert.Fact, sigs [][65]byt
 	return out, nil
 }
 
-func (v *mintView) MintRecord(_ context.Context, id uint64) (out contracts.MintRecord, err error) {
-	v.read(func(m *mintModel) {
-		out.ID = id
-		r := m.recs[id]
-		if r == nil {
-			if m.done.has(id) {
-				out.Status = 2
-			}
-			return
+func (m *mintModel) record(id uint64) (out contracts.MintRecord) {
+	out.ID = id
+	r := m.recs[id]
+	if r == nil {
+		if m.done.has(id) {
+			out.Status = 2
 		}
-		out = contracts.MintRecord{ID: id, Status: 1, Hash: r.hash, Mask: r.mask, TimeMs: r.time, OtherMask: r.otherAll}
-		if b := r.best(); b >= 0 {
-			out.Other = r.others[b].hash
+		return out
+	}
+	out = contracts.MintRecord{ID: id, Status: 1, Hash: r.hash, Mask: r.mask, TimeMs: r.time, OtherMask: r.otherAll}
+	if b := r.best(); b >= 0 {
+		out.Other = r.others[b].hash
+	}
+	return out
+}
+
+func (v *mintView) MintRecord(_ context.Context, id uint64) (out contracts.MintRecord, err error) {
+	v.read(func(m *mintModel) { out = m.record(id) })
+	return out, nil
+}
+
+// MintsFrom is getMintsFrom: every id from id on, at most n of them and none above the highest id minted.
+func (v *mintView) MintsFrom(_ context.Context, id uint64, n int) (out []contracts.MintRecord, err error) {
+	if err := listRange(n); err != nil {
+		return nil, err
+	}
+	v.read(func(m *mintModel) {
+		for k := id; k < m.above && len(out) < n; k++ {
+			out = append(out, m.record(k))
 		}
 	})
 	return out, nil

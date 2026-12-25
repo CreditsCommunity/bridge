@@ -354,6 +354,11 @@ func (v *contractView) CertDone(ctx context.Context, t cert.Type, key string) (o
 			err = fmt.Errorf("%w: getCertDone", credits.ErrGetterFailed)
 		}
 	}()
+	return v.certDoneLocked(t, key)
+}
+
+// certDoneLocked is CertDone; the caller holds the world's lock, and a refusal of the contract panics.
+func (v *contractView) certDoneLocked(t cert.Type, key string) (contracts.CertDone, error) {
 	m := v.w.models[v.t]
 	if own, has := m.(interface {
 		ownCertDone(cert.Type, string) string
@@ -365,6 +370,43 @@ func (v *contractView) CertDone(ctx context.Context, t cert.Type, key string) (o
 		s = m.certDone(&callCtx{w: v.w, now: max(v.w.headTimeMs(), m.core().lastTime)}, t, key)
 	}
 	return certDoneAnswer(s)
+}
+
+// CertsDone implements contracts.Common: getCertsDone, one reading of one contract for all the keys. Token, Mint,
+// Custody and Exchange have it, Exchange not for BandDay.
+func (v *contractView) CertsDone(ctx context.Context, t cert.Type, keys []string) (out []contracts.CertDone,
+	err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	switch {
+	case v.t != cert.TargetToken && v.t != cert.TargetMint && v.t != cert.TargetCustody && v.t != cert.TargetExchange:
+		return nil, fmt.Errorf("sim: %s has no getCertsDone", v.t)
+	case v.t == cert.TargetExchange && t == cert.BandDay:
+		return nil, fmt.Errorf("%w: getCertsDone of BandDay", credits.ErrGetterFailed)
+	case len(keys) < 1 || len(keys) > contracts.MaxKeys:
+		return nil, fmt.Errorf("sim: %d keys asked", len(keys))
+	}
+	defer v.lock()()
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(revert); !ok {
+				panic(p)
+			}
+			out, err = nil, fmt.Errorf("%w: getCertsDone", credits.ErrGetterFailed)
+		}
+	}()
+	for _, k := range keys {
+		if k == "" || strings.ContainsAny(k, ",\n") {
+			return nil, fmt.Errorf("sim: certificate key %q", k)
+		}
+		d, err := v.certDoneLocked(t, k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
 }
 
 // CopySet implements contracts.Common.

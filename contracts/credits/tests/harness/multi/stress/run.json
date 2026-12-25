@@ -9,6 +9,22 @@
    "steps": "0"
   },
   {
+   "name": "owner-share",
+   "executor": "community",
+   "path": "test_owner_share.py",
+   "args": "",
+   "seeds": "0-7",
+   "steps": "0"
+  },
+  {
+   "name": "owner-share",
+   "executor": "official",
+   "path": "test_owner_share.py",
+   "args": "",
+   "seeds": "0-7",
+   "steps": "0"
+  },
+  {
    "name": "random-e",
    "executor": "official",
    "path": "test_random.py",

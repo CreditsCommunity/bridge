@@ -34,6 +34,8 @@ type stressParams struct {
 	Spammers int
 	// Break has as many relayers sign no Burn as leave too few: a wave with withdrawals must then fail
 	Break bool
+	// Wake has a user burn once in each hour the outage waits: Token's lazy work, its hourly snapshot too, then runs
+	Wake bool
 }
 
 func parseStress(s string) (p stressParams, err error) {
@@ -69,6 +71,8 @@ func parseStress(s string) (p stressParams, err error) {
 			p.Burns = v
 		case "break":
 			p.Break = v > 0
+		case "wake":
+			p.Wake = v > 0
 		case "spammers":
 			p.Spammers = v
 		default:

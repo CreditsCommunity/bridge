@@ -699,7 +699,7 @@ in the other suites or `15s` as operators have it; the same `seed` makes the sam
 | `stress-load` | for each n: n deposits seen together by relayers that start; then n deposits while all earlier users buy CS with a part and burn the rest, at once | `n=20+100+300` |
 | `stress-attack` | the same mixed wave under spam, a lying Polygon source, false signers and a silent one, a wrong mint with its pause, a slash; wants 7 relayers | `n`, `spammers` |
 | `stress-soak` | wave after wave with relayers killed and stopped, the node frozen and the Polygon sources away; the clock moves `jump` hours every third wave | `n`, `minutes`, `jump` |
-| `stress-outage` | `burns` withdrawals asked of one user while no relayer runs (Token keeps the last 512 requests) | `n`, `burns` |
+| `stress-outage` | `burns` withdrawals asked of one user while no relayer runs (Token keeps the last 512 requests); with `wake=1` the user asks one more in each hour it waits | `n`, `burns`, `wake` |
 | `network-stress` | `stress-load` on five real nodes, seven relayers | `n` |
 
 After each wave every deposit has to be minted, credited and delivered, every withdrawal recorded and paid, every credit

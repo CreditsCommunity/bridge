@@ -364,6 +364,12 @@ func (s *stress) outage(ctx context.Context) (string, error) {
 		if err := e.Live(ctx, time.Hour, time.Hour, 0); err != nil {
 			return "", err
 		}
+		if s.p.Wake {
+			if _, err := e.BurnForEvm(credits.WithSubject(ctx, "wake"), rich.wallet, least.String(), rich.polygon.Address); err != nil {
+				return "", err
+			}
+			after++
+		}
 		err = until(ctx, time.Now().Add(6*time.Minute), "the first burn", recorded(before+1))
 		look()
 	}

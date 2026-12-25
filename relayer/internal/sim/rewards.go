@@ -67,6 +67,8 @@ type rewardsModel struct {
 	versions     versionSet
 	blocked      bool
 	ownerPpm     int64
+	// shareBefore is ownerShare before the first change of epoch shareEpoch (-1: never changed).
+	shareBefore, shareEpoch int64
 }
 
 func newRewards() *rewardsModel {
@@ -75,7 +77,7 @@ func newRewards() *rewardsModel {
 			"participation.mint", "participation.tally", ">payouts", "decisions.rewards")},
 		flags: flagTable{source: cert.TargetRewards}, eps: map[uint64]*epochIn{}, closed: map[uint64]bool{},
 		joined: map[[32]byte]int64{}, closing: -1, prevEpoch: -1, planEpoch: -1, plan: map[[32]byte]uint64{},
-		versions: versionSet{}, ownerPpm: minOwnerShare,
+		versions: versionSet{}, ownerPpm: minOwnerShare, shareEpoch: -1,
 	}
 }
 
@@ -124,7 +126,14 @@ func (m *rewardsModel) beginBudget(c *callCtx) (budget int) {
 		return budget
 	}
 	m.versions.prune(c.now)
+	old, at := m.ownerPpm, c.now
+	for _, p := range m.dec.pending {
+		if p.kind == kindParam && p.due <= c.now {
+			at = p.due // a raise is in force from its due time
+		}
+	}
 	m.dec.runDue(c, false, m)
+	m.shareChanged(old, at)
 	cur := m.epochOf(c.now)
 	for _, e := range sortedIDs(m.eps) {
 		if int64(e) < cur-1 && int64(e) != m.closing {
@@ -253,25 +262,29 @@ func (m *rewardsModel) awaitsPayees(ep *epochIn, epoch uint64) bool {
 	return false
 }
 
-// splitShare is Accounting.split: what csReturn gets, then each payee's part.
-func splitShare(share uint64, ownerPpm int64, amounts []payee) (own uint64, parts []uint64) {
+// splitShare is Accounting.split: what csReturn gets (the owner's share and the rounding), then each payee's part; a
+// part below the floor is nobody's, and so is the whole rest of a member without a list.
+func splitShare(share uint64, ownerPpm int64, amounts []payee, listed bool) (own uint64, parts []uint64) {
 	rest := share - share*uint64(ownerPpm)/1_000_000
 	own = share - rest
 	sum := big.NewInt(0)
 	for _, a := range amounts {
 		sum.Add(sum, big.NewInt(a.amount))
 	}
-	given := uint64(0)
+	exact := uint64(0)
+	if !listed {
+		exact = rest
+	}
 	for _, a := range amounts {
 		p := new(big.Int).Mul(new(big.Int).SetUint64(rest), big.NewInt(a.amount))
 		v := p.Div(p, sum).Uint64()
+		exact += v
 		if v < minPayeePpb {
 			v = 0
 		}
 		parts = append(parts, v)
-		given += v
 	}
-	return own + rest - given, parts
+	return own + rest - exact, parts
 }
 
 // close is closeAccounting under budget b: false ("more") when it ran out.
@@ -312,6 +325,9 @@ func (m *rewardsModel) close(c *callCtx, epoch uint64, b int) bool {
 			m.members = append(m.members, x.NodeWallet)
 		}
 		m.owner, m.elig, m.eligibleN, m.emitted = m.ownerPpm, 0, 0, 0
+		if m.shareEpoch > int64(epoch) {
+			m.owner = m.shareBefore // the share in force when the epoch ended
+		}
 		m.plan, m.planEpoch = map[[32]byte]uint64{}, int64(epoch)
 		m.curD, m.curE = [mirrorSize]int64{}, [mirrorSize]int64{}
 	}
@@ -352,8 +368,8 @@ func (m *rewardsModel) close(c *callCtx, epoch uint64, b int) bool {
 			if s < 0 {
 				continue
 			}
-			list := ep.payees[m.members[m.idx]]
-			own, parts := splitShare(share, m.owner, list)
+			list, listed := ep.payees[m.members[m.idx]]
+			own, parts := splitShare(share, m.owner, list, listed)
 			if own > 0 {
 				m.plan[m.mirror.recs[s].csReturn] += own
 			}
@@ -468,7 +484,10 @@ func (m *rewardsModel) free(s int) {
 func (m *rewardsModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 	switch f.Type {
 	case cert.Decision:
-		return m.receiveDecision(c, f, m.verify(c, f, sigs, 0), false, m)
+		old := m.ownerPpm
+		r := m.receiveDecision(c, f, m.verify(c, f, sigs, 0), false, m)
+		m.shareChanged(old, c.now)
+		return r
 	case cert.Payees:
 		need(m.verify(c, f, sigs, 0), m.copy.th().T)
 		m.payees(c, f)
@@ -479,10 +498,20 @@ func (m *rewardsModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 		m.end("participation."+strings.ToLower(cert.Target(num(f, 1)).String())).add(f.Key(), f.StructHash(c.w.bridge))
 		return "applied"
 	case cert.RelayerStatus:
-		return m.mirror.relayStatus(c, &m.base, &m.statusWin, f, sigs, m.free, nil)
+		return m.mirror.relayStatus(c, &m.base, &m.statusWin, f, sigs, m.free, m.free)
 	}
 	throw("state", "type")
 	return ""
+}
+
+// shareChanged is Accounting.shareChanged: ownerShare was old until at.
+func (m *rewardsModel) shareChanged(old, at int64) {
+	if m.ownerPpm == old {
+		return
+	}
+	if e := m.epochOf(at); e != m.shareEpoch {
+		m.shareBefore, m.shareEpoch = old, e
+	}
 }
 
 // ---- decisions -----------------------------------------------------------------------------

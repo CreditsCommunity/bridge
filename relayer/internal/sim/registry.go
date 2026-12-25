@@ -1124,8 +1124,8 @@ func (m *registryModel) slashedCert(c *callCtx, f cert.Fact, sigs [][65]byte) st
 	}
 	hit := false
 	if r := m.byNode(node); r != nil {
-		if r.holds(addr(f, 2)) && (r.status == contracts.RelayerActive || r.status == contracts.RelayerInactive ||
-			r.status == contracts.RelayerExiting) {
+		// no key is compared: Bonds slashes for any key of the bond's life, which can span two records here
+		if r.status != contracts.RelayerSlashed {
 			r.slashID, hit = int64(id), true
 			m.setStatus(r, contracts.RelayerSlashed, c.now)
 		}

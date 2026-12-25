@@ -61,6 +61,15 @@ func (m *bondsModel) payBond(c *callCtx, u int64) {
 				pick = &k
 			}
 		}
+		if pick == nil && u == m.bondAmount {
+			// a whole bond paid at once displaces the smallest deposit below it, the lowest key among equals
+			for _, k := range sortedWords(m.deposits) {
+				d := m.deposits[k]
+				if d.units < u && m.bonds[k] == nil && (pick == nil || d.units < m.deposits[*pick].units) {
+					pick = &k
+				}
+			}
+		}
 		if pick == nil {
 			throw("limit", "deposits")
 		}

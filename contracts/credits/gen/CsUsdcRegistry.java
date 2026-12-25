@@ -458,8 +458,9 @@ public class CsUsdcRegistry extends SmartContract {
     }
 
     /**
-     * Slashed (majority, from Bonds, once per slashId): the record of the node wallet that holds the signer key becomes
-     * Slashed, terminal, with its slashId, out of the next set. A slash of a record that is gone or never signed is counted,
+     * Slashed (majority, from Bonds, once per slashId): the record of the node wallet becomes Slashed, terminal, with its
+     * slashId, out of the next set, in every status but Slashed and whatever keys it holds (Registry.slash); a wallet with
+     * no record keeps the mark in its floors row. A slash of a wallet unknown, or of a record already Slashed, is counted,
      * not applied (`received`).
      */
     private String slashed(Cert c, String sigs, long now) {
@@ -470,7 +471,7 @@ public class CsUsdcRegistry extends SmartContract {
             throw Err.err("done", "slash");
         }
         Relayer r = registry.byNode(c.b32(1));
-        boolean hit = r != null ? registry.slash(r, Enc.bytes(c.addr(2), 20, "mismatch"), id, now)
+        boolean hit = r != null ? registry.slash(r, id, now)
                 : registry.rowSlash(c.b32(1));      // a compacted record: its floors row keeps SLASHED
         ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
         return hit ? "applied" : "received";
@@ -2861,13 +2862,15 @@ public class CsUsdcRegistry extends SmartContract {
             return n;
         }
 
-        /** A Slashed certificate applies to the record of its node wallet that holds the key (never Applied): terminal. */
-        boolean slash(Relayer r, byte[] signer, long id, long now) {
-            boolean held = false;
-            for (int i = 0; i < r.keys(); i++) {
-                held |= Recs.cmp(r.binds, i * Relayer.BL, signer, 20) == 0;
-            }
-            if (!held || r.status != ACTIVE && r.status != INACTIVE && r.status != EXITING) {
+        /**
+         * A Slashed certificate makes the record of its node wallet Slashed, terminal, in every status but Slashed and
+         * whatever keys the record holds. No key is compared: Bonds slashes a bond for any key of the bond's life
+         * (bonds/Outer.java FalseClaim: `bonds.current(signer) == b`), and that life can span two records here (a wallet
+         * that left and applied again keeps its bond and binds a new key), so the key may be one that only a compacted
+         * record held; the certificate is a majority's statement about the node wallet, as rowSlash takes it.
+         */
+        boolean slash(Relayer r, long id, long now) {
+            if (r.status == SLASHED) {
                 return false;
             }
             r.slashId = id;

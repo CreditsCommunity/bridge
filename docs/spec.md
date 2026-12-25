@@ -1544,8 +1544,9 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
 
 1. **Deposit.** The node wallet pays the bond with `payable` `bond` (refused above `bondAmount` or while
    blocked). At most 64 unbound deposits; on a full table a new depositor evicts the
-   stalest deposit of a wallet with no bound bond whose last payment is at least 7 days old, else
-   `limit` (SPEC-AMEND, Task 3, Decision 7); the evicted amount is **emitted to that wallet** in the same
+   stalest deposit of a wallet with no bound bond whose last payment is at least 7 days old; with none, a depositor that
+   pays the whole `bondAmount` in one payment evicts the smallest deposit below it, whatever its age (so 64 young part
+   deposits cannot keep a bond out); else `limit` (SPEC-AMEND, Task 3, Decision 7); the evicted amount is **emitted to that wallet** in the same
    call. `withdrawBondDeposit()` emits an unbound deposit back to its wallet.
 2. **Bind in Bonds.** `bindBond(nodeWallet, evmWallet, evmSigner, csReturn, nonce, walletSig, signerSig)` (A: the
    signatures authenticate it, so anyone may relay it; H1): the
@@ -1636,8 +1637,9 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
      an applied `bondRelease`.
 5. **Amount (D20, D21).** `bondAmount` comes only from a `Decision` of kind `bond` (two thirds, at once; ≥
    `MIN_BOND` = 50,000 CS in code; a `param` of key `bondAmount` is refused `state`, since it would bypass the
-   two thirds) and applies to later `bindBond` calls; existing bonds keep what they paid. A decrease sets
-   `excessReleaseAt = arrival + 30 days` for every unslashed bond above the new amount;
+   two thirds) and applies to later `bindBond` calls; existing bonds keep what they paid. Every decrease sets
+   `excessReleaseAt = arrival + 30 days` for every unslashed bond above the new amount, also for one whose earlier wait
+   is over (a second decrease never releases at once);
    `releaseExcessBond(nodeWallet)` (A) then emits the excess to `csReturn` from `excessReleaseAt`, void if
    slashed before; while blocked it follows the end-of-life rule.
 6. **Unbonded members.** A member of Bonds' copy without a bound and locked bond (possible only if `T` relayers
@@ -1991,7 +1993,11 @@ while it has a reason and `Active` again, with no vote, once none is left. Every
 the set for 7 days, M7), **orphans** (Mint), **conditions** (Attest: 30 decided-false days),
 **participation** (Rewards, since revision 9.9: the `(source, reason)` pair `(10, 1)` and the channel `flags.rewards`; not applied when it would leave fewer than `max(3, T)` `Active` relayers,
 SPEC-AMEND Task 15), **unfounded** (Token, 30 days); a `Slashed` certificate makes the record
-`Slashed` (terminal) and keeps its `slashId`. Every status change of a record, its `csReturn` (at
+`Slashed` (terminal) and keeps its `slashId`. It does so whenever it arrives and in every status but `Slashed`
+(`Exited` and a new application included), and no key is compared: Bonds slashes a bond for any key of the bond's life,
+and that life can span two records of Registry (a wallet that left and applied again with a new key keeps its bond), so
+the key may be one that only a compacted record held. The certificate is a majority's statement about the node wallet;
+a wallet with no record keeps the mark in its floors row. A slashed node wallet is never admitted again. Every status change of a record, its `csReturn` (at
 `applyRelayer` and `setRelayerReturn`) and the vote window of an application are published as a
 `RelayerStatus` with the next value of the global counter (M6).
 
@@ -2051,6 +2057,11 @@ copy (members = who attests in `Normal`); `RelayerStatus` (its mirror: id, node 
 Outputs certified by relayers: `ConditionsDay` (the relayers with four conditions true on a day), the
 conditions flag (`RelayerFlag` reason 2), `Participation` (source Attest: conditions and reports
 submitted per member and epoch, less one per condition divergence).
+A submission counts for `done` whatever it says: a `conditions` payload with the member's own entry alone, or a report
+with no wallet, earns the same as a full one, and only a definite value that differs from the decided one costs
+anything. Known limit (review F2 M-6): the rule that would close it (credit a report only when its hash is accepted and
+`conditions` only with definite values, as Tally does for digests) does not fit in Attest's 95,000 B, which has 34 B
+left; a member that attests nothing real is seen in `getAttestation` and can be voted out, not unpaid.
 
 #### 5.9.2 Tally
 
@@ -2196,11 +2207,15 @@ end with what arrived (at least one source; the answer `time: not ready` before)
   accepted digest** of its period (§5.9.2). An hour in which nobody called Tally adds no expected digest, and the first
   hour after the genesis counts none;
 - **early close**: with all three sources in, the close waits for the `Payees` of **every eligible member** (else for the
-  epoch end + 2 days), so nobody loses its list to a caller's haste (griefing). A member with no `Payees` is paid its whole
-  share at its `csReturn` (from the `RelayerStatus`, not its node wallet);
+  epoch end + 2 days), so nobody loses its list to a caller's haste (griefing). A member with no `Payees` at the close is paid only its
+  `ownerShare` at its `csReturn` (from the `RelayerStatus`, not its node wallet); the rest of its share belongs to
+  nobody and stays in the pot, so a list that the relayers failed to certify never turns the delegators' part into the
+  operator's. A `Payees` with no entry is a list: that member has no delegators and is paid its whole share;
 - **split**: `floor(10⁹ / eligible)` parts per 10⁹ for each; the remainder belongs to nobody and joins Exchange's next pot;
-  the owner's share (`ownerShare` at the start of the close), the rounding of the payees' split and any payee part below
-  10⁶ ppb (0.001 of the pot) to the `csReturn`, the rest pro rata to the payees (≤ 16), summed per wallet and sent as
+  the owner's share (the `ownerShare` in force when the epoch ended: a raise counts from the moment its 7 days are over, a cut from its
+  arrival, and a change that comes into force after the epoch end does not reach back to it), and the rounding of the payees' split (at most 15 ppb) to the `csReturn`, the rest pro rata to the payees (≤ 16;
+  the floor of the exact product); a payee part below 10⁶ ppb (0.001 of the pot) is paid to nobody and stays in the
+  pot like the remainder, it is not the operator's; summed per wallet and sent as
   `Payout` parts of at most 64 wallets; no zero-amount line is emitted (Exchange would refuse the whole part);
 - **low participation**: `done` below 50 % of `expected` over this and the previous closed epoch → the participation flag
   (`RelayerFlag` reason 1), level-triggered, never refusing a call; cleared on measured recovery.
@@ -2478,6 +2493,9 @@ the feature-neutral levers (text getters, class merges not applied), and it stay
 of stream headroom. The ten deploys measured 88–91 KB streams on the private network ([§13.1](#131-verified)). Tally
 with its accounting measured 112,329 B, which is why accounting moved to **Rewards** (§5.9.4); Gov was not built in the
 Task 6b spike at all and measured about 72.7 KB.
+
+After the fixes of the second review (seat F2), measured the same way: Rewards 80,754 B, Bonds 89,491 B (509 B of
+headroom), Registry 88,613 B, Attest 94,966 B (unchanged).
 
 **Revision 9.8 additions** (estimates): Bonds about +0.2 KB (the genesis lock by signer mask, the `falseIds` done-set
 in place of the window, `uphold` keyed by `slashId`); Exchange a third accumulator day (state only, ≈ 100 B); Gov
@@ -3290,7 +3308,8 @@ operator console, and re-send the certificates a target is missing. No order of 
    condition attestations for open applications and active relayers (N5), and participation reports (finding
    2), over the number expected of each; an epoch without deposits counts the others only.
 7. Each share: `ownerShare` (50 % at the genesis, at least 50 %) to `csReturn` (D15), the rest to the payees certified for that epoch pro
-   rata; parts below 0.001 CS merged into `csReturn`'s. Paid as `Payout` parts to claims in Exchange.
+   rata; a payee part below 0.001 of the pot is paid to nobody and stays in the pot, and so does the payees' part of a
+   member without a certified list. Paid as `Payout` parts to claims in Exchange.
 8. Whatever the slices did not spend stays in the fund for the next epoch.
 
 ### 8.5 Relayer admission
@@ -4401,7 +4420,7 @@ taken by this plan" and "Cross-plan interfaces" sections of `docs/superpowers/pl
 | `ExchangeDebits` payload with `creditId` (plan Decisions 6, 8; N7) | §5.4 payload formats (`debitId:creditId:kind:wallet:amount`, 6 decimals) |
 | `RelayerFlag` `off` at a majority (plan Decision 15) | §5.5.3 |
 | `bindUpdate` and `leaveBond` name the node wallet (plan Decision 9) | §5.1, §5.6.3 items 2 and 4 |
-| Tally's small parts (plan Decision 16, N12) | §5.9.2 (below 1,000,000 ppb merged into `csReturn`'s entry) |
+| Tally's small parts (plan Decision 16, N12) | §5.9.2 (below 1,000,000 ppb paid to nobody: it stays in the pot) |
 | `inactiveSince` in Registry's relayer getter (relayer plan) | §5.8 |
 | Leftover `Allocation`; §3.3 numbering; references to the legacy README | §5.4, §7.10; §3.3 items 26–30; header, §5, §5.2, §15 |
 

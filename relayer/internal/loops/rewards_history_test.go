@@ -308,6 +308,8 @@ func (c *cluster) signedPayout(t *testing.T, at time.Duration) map[string]uint64
 	return out
 }
 
+// Epoch 0 is split with the ownerShare in force when it ended (0.5): a raise takes 7 days, so it falls due in epoch 1
+// at the earliest, and neither it nor a cut decided after the end reaches back, though both are in force at the close.
 func TestOwnerShareRaiseAndCutInThePayout(t *testing.T) {
 	t.Parallel()
 	for name, x := range map[string]struct {
@@ -317,9 +319,9 @@ func TestOwnerShareRaiseAndCutInThePayout(t *testing.T) {
 		close   time.Duration // after the start of epoch 1
 		owner   uint64        // of each member's 333,333,333
 	}{
-		"raise fallen due during the epoch after": {"0.600000", time.Hour, "", 2 * time.Hour, 199_999_999},
-		"raise not yet due":                       {"0.600000", 3 * time.Hour, "", 2 * time.Hour, 166_666_666},
-		"cut":                                     {"0.700000", time.Hour, "0.550000", 2 * time.Hour, 183_333_333},
+		"raise fallen due after the end, in force at the close": {"0.600000", time.Hour, "", 2 * time.Hour, 166_666_666},
+		"raise not yet due":           {"0.600000", 3 * time.Hour, "", 2 * time.Hour, 166_666_666},
+		"raise and cut after the end": {"0.700000", time.Hour, "0.550000", 2 * time.Hour, 166_666_666},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

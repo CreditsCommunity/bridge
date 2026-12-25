@@ -283,6 +283,10 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **88,025** | 25 | **89,563** |
 | **`CsUsdcAttest`** (pruned; Task 27: copy, status mirror, `conditions` per element, participation reports and trusted days; no decisions, flags or outputs yet) | 25 | **72,981** | 25 | **74,749** |
 | **`CsUsdcAttest`** (pruned, L6; Task 28 size round: text getters instead of JSON; `ConditionsDay`, the conditions flag, `Participation`, decisions; complete. **Above the 90,000 B target, owner-approved** 2026-12-19, `size_target` 95,000 B in the manifest) | 30 | **94,196** | 30 | **96,159** |
+| **`CsUsdcRewards`** (review F2: the share of the epoch end, parts below the floor and the rest of a member without a list stay in the pot, a new life frees the slot; before: 80,141 / 82,040) | F2 fixes | **80,754** | 27 | **82,653** |
+| **`CsUsdcBonds`** (review F2: every lowering restarts the excess wait, a whole bond displaces the smallest young deposit; before: 89,746 / 91,653) | F2 fixes | **89,491** | 27 | **91,398** |
+| **`CsUsdcRegistry`** (review F2: a `Slashed` applies in every status but Slashed, no key compared; before: 88,750 / 90,288) | F2 fixes | **88,613** | 25 | **90,151** |
+| **`CsUsdcAttest`** (review F2: the ended epochs close before the day's expected; the same size, 34 B under its 95,000 B target) | F2 fixes | **94,966** | 30 | **96,929** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -898,8 +902,9 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
     published status among rows with no flag data, then among rows with a seq floor but no raised flag; a row with a raised flag is never
     dropped. If every row holds a raised flag (1,024 flagged wallets gone) the compacting record is simply not recorded (never a refusal;
     bounded: no new structure, at most 1,024 rows).
-  - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet that held the signer key and is Active,
-    Inactive or Exiting becomes Slashed (terminal, never compacted, keeps `slashId`, out of the next set); any other is `received`.
+  - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet becomes Slashed in every status
+    but Slashed (terminal, never compacted, keeps `slashId`, out of the next set); no key is compared, since Bonds slashes for any key
+    of the bond's life and that life can span two records; a wallet unknown or already Slashed is `received`.
   - Retired versions are pruned lazily in `begin` once their 14 days pass, with their admit and retire subjects; `verFloor` (the highest
     proposal id of the dropped subjects) keeps old version certificates from applying again, and `decisionWin` only counts (a newer per-subject
     seq of a seen id still applies). A Slashed certificate for a compacted wallet stores SLASHED in its floors row (never evicted; a reapply
@@ -940,7 +945,7 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
 
 - **Deposits** (`payable` `bond`): each payment ≥ `BOND_MIN_PAYMENT`, the total ≤ `bondAmount` (`bond`), none for a
   bound wallet, not while blocked; 64 deposits, a new depositor evicting the stalest of at least 7 days (emitted to its
-  wallet in the same call), else `limit`. `withdrawBondDeposit()` at any time (spec 9.7: the WIP's 7-day lock is gone).
+  wallet in the same call), or, when it pays the whole `bondAmount` at once, the smallest deposit below it of any age, else `limit`. `withdrawBondDeposit()` at any time (spec 9.7: the WIP's 7-day lock is gone).
 - **Binding** (security review of Task 12): `bindBond` is called by the node wallet itself (`state` otherwise: its
   deposit, its consent), with the relayer's own `Bind` signatures (the Polygon-side consent), both mandatory.
   `bindUpdate` by the node wallet binds keys and changes `csReturn` (`signerSig` `""` only for a `csReturn` change on
@@ -1018,8 +1023,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   not under appeal, less its unpaid share) covers it, in full (`state` otherwise, the entry stays unpaid: final review I-3), and spends the slashes oldest first, never below an unpaid share. A slash
   is **settled** when nothing is left: its bond record is then compacted (the wallet may bond again) and its record
   may be evicted; an unsettled slash keeps its bond record, so at most 64 are unsettled and the 257th slash always
-  evicts the oldest settled record. `bond` (two thirds, at once, key `""`, CS with 6 decimals, ≥ `MIN_BOND` `cap`): a
-  decrease sets `excessReleaseAt` 30 days on for every held bond above it; `releaseExcessBond` (anyone) then pays the
+  evicts the oldest settled record. `bond` (two thirds, at once, key `""`, CS with 6 decimals, ≥ `MIN_BOND` `cap`): every
+  decrease sets `excessReleaseAt` 30 days on for every held bond above it (anew for a bond that already had one); `releaseExcessBond` (anyone) then pays the
   excess to `csReturn`.
 - **End of life** (§5.6.5, Q2-B). `block` at once records `blockedAt` and the members at the block (packed, 64);
   `payable bond` and `bindBond` close; a member at the block is held on `withdrawBond` and `releaseExcessBond` until a

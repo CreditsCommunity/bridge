@@ -502,6 +502,39 @@ final class RegistryTest {
         Check.isTrue(!g.rowSlash(node(0)), "an old row was dropped, the Slashed ones stay");
     }
 
+    /**
+     * A Slashed certificate marks the record of its node wallet in every status but Slashed, whatever keys the record holds
+     * (review F2 M-5): Bonds slashes a bond for any key of the bond's life, and a bond's life can span two records of
+     * Registry, so the key may be one that only a compacted record held.
+     */
+    static void testSlashedFollowsBondsWhateverTheRecordHolds() {
+        CsUsdcRegistry.Registry g = active(4);
+        // a wallet that left, applied again with a new key and is a member again: the Slashed names the key of its former record
+        CsUsdcRegistry.Relayer old = g.byNode(node(3));
+        g.setStatus(old, CsUsdcRegistry.Registry.EXITED, T0 + DAY);
+        g.flush(BRIDGE, statuses());
+        Check.isTrue(g.compact(old), "the former record is gone");
+        CsUsdcRegistry.Relayer again = g.add(node(3), evm(103), evm(7003), cs(3), "https://r3", "api", "1.0", sig(1), sig(2), T0 + 2 * DAY);
+        g.setStatus(again, CsUsdcRegistry.Registry.ACTIVE, T0 + 3 * DAY);
+        Check.isTrue(g.slash(again, 7, T0 + 4 * DAY), "Active again, slashed for the old key");
+        Check.eq(CsUsdcRegistry.Registry.SLASHED, again.status);
+        Check.eq(7L, again.slashId);
+        Check.isTrue(again.dirty, "published");
+        Check.isTrue(!g.isMember(again, T0 + 4 * DAY), "out of the next set");
+        Check.isTrue(!g.slash(again, 8, T0 + 5 * DAY), "once");
+        Check.eq(7L, again.slashId);
+        // every other status
+        int[] st = {CsUsdcRegistry.Registry.APPLIED, CsUsdcRegistry.Registry.INACTIVE, CsUsdcRegistry.Registry.EXITING,
+                CsUsdcRegistry.Registry.EXITED, CsUsdcRegistry.Registry.REJECTED, CsUsdcRegistry.Registry.CANCELLED};
+        for (int k = 0; k < st.length; k++) {
+            CsUsdcRegistry.Relayer r = apply(g, 10 + k, T0);
+            g.setStatus(r, st[k], T0);
+            Check.isTrue(g.slash(r, 20 + k, T0 + DAY), "status " + st[k]);
+            Check.eq(CsUsdcRegistry.Registry.SLASHED, r.status);
+            Check.eq(20L + k, r.slashId);
+        }
+    }
+
     /** 3,000 applications that are cancelled consume neither the key cap nor more than the floors bound. */
     static void testCancelledApplicationsDoNotConsumeCap() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();

@@ -75,6 +75,11 @@ type rwRaise struct {
 	Value uint64
 }
 
+// rwOwnerBefore is ownerShare before the first change of an epoch: what the epochs ended before it are split with.
+type rwOwnerBefore struct {
+	Epoch, Value uint64
+}
+
 // rwEpoch is what Rewards holds for an epoch, and the inputs of its close as of the first call that closed it.
 type rwEpoch struct {
 	Parts  map[uint8]string  `json:",omitempty"` // participation payload by source
@@ -140,6 +145,8 @@ type rwState struct {
 	MaxSeq uint64
 	Owner  uint64
 	Raise  *rwRaise `json:",omitempty"`
+	// Before is nil while ownerShare never changed.
+	Before *rwOwnerBefore `json:",omitempty"`
 	Epochs map[uint64]*rwEpoch
 	Mint   map[uint64]*rwMintEpoch
 	Mints  map[uint64]*rwRecord
@@ -701,17 +708,43 @@ func (s *rwState) changed() {
 	}
 }
 
-// runDue applies the waiting raise once due, as the contract does at the start of each call.
-func (s *rwState) runDue(ms int64) {
+// runDue applies the waiting raise once due, as the contract does at the start of each call: it is in force from its
+// due time.
+func (s *rwState) runDue(ms, t0 int64) {
 	if s.Raise != nil && s.Raise.DueMs <= ms {
-		s.Owner, s.Raise = s.Raise.Value, nil
+		s.setOwner(s.Raise.Value, s.Raise.DueMs, t0)
+		s.Raise = nil
 	}
+}
+
+// setOwner changes ownerShare at ms, keeping the value the epochs ended before ms are split with (Accounting's
+// shareChanged).
+func (s *rwState) setOwner(v uint64, ms, t0 int64) {
+	if v == s.Owner {
+		return
+	}
+	ep := uint64(0)
+	if ms > t0 && t0 >= 0 {
+		ep = period.Epoch(ms, t0)
+	}
+	if s.Before == nil || s.Before.Epoch != ep {
+		s.Before = &rwOwnerBefore{Epoch: ep, Value: s.Owner}
+	}
+	s.Owner = v
+}
+
+// ownerAt is the ownerShare in force when epoch ep ended.
+func (s *rwState) ownerAt(ep uint64) uint64 {
+	if s.Before != nil && s.Before.Epoch > ep {
+		return s.Before.Value
+	}
+	return s.Owner
 }
 
 // decideOwner takes an ownerShare decision applied at ms: a cut at once, a raise 7 days later, and either one takes
 // the place of a raise still waiting.
-func (s *rwState) decideOwner(value string, ms int64) {
-	s.runDue(ms)
+func (s *rwState) decideOwner(value string, ms, t0 int64) {
+	s.runDue(ms, t0)
 	v, err := units.ParseCS(value)
 	if err != nil || v < rwOwnerMin || v > rwOwnerMax {
 		return
@@ -721,7 +754,7 @@ func (s *rwState) decideOwner(value string, ms int64) {
 		s.Raise = &rwRaise{DueMs: ms + rwRaiseDelayMs, Value: uint64(v)}
 		return
 	}
-	s.Owner = uint64(v)
+	s.setOwner(uint64(v), ms, t0)
 }
 
 func (s *rwState) epoch(ep uint64) *rwEpoch {
@@ -741,7 +774,7 @@ func (s *rwState) epoch(ep uint64) *rwEpoch {
 
 // closeCall takes a successful closeAccounting: the first one of an epoch fixes its inputs.
 func (s *rwState) closeCall(ep uint64, ms, t0 int64) {
-	s.runDue(ms)
+	s.runDue(ms, t0)
 	x := s.epoch(ep)
 	if x.Inputs != nil {
 		x.Unsure = x.Unsure || x.Changed
@@ -750,7 +783,7 @@ func (s *rwState) closeCall(ep uint64, ms, t0 int64) {
 	if s.Set == nil {
 		return
 	}
-	in := &RewardInputs{Epoch: ep, EpochStartMs: rwEpochStart(ep, t0), OwnerPpm: s.Owner}
+	in := &RewardInputs{Epoch: ep, EpochStartMs: rwEpochStart(ep, t0), OwnerPpm: s.ownerAt(ep)}
 	sources := make([]uint8, 0, len(x.Parts))
 	for src := range x.Parts {
 		sources = append(sources, src)
@@ -822,7 +855,7 @@ func rewardsCall(s *rwState, c rwCall, t0 int64) {
 	case cert.Decision:
 		key, value, _ := strings.Cut(f.Payload, "|")
 		if f.Fields[1] == rwKindParam && key == "ownerShare" {
-			s.decideOwner(value, c.TimeMs)
+			s.decideOwner(value, c.TimeMs, t0)
 		}
 	}
 }

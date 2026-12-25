@@ -73,9 +73,9 @@ public class CsUsdcAttest extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot (copy
-     * nonce, §7.6), the expired versions (dropped, uncharged: at most 16), the decisions that are due, the participation
-     * expected of a new UTC day, the ConditionsDay of each ended day, the epochs ended 10 minutes ago and the conditions
-     * flags. Then the gate (§5.12).
+     * nonce, §7.6), the expired versions (dropped, uncharged: at most 16), the decisions that are due, the epochs ended 10 minutes ago
+     * (before the day's expected, so that two ended epochs still open never leave the epoch of now without a place), the
+     * participation expected of a new UTC day, the ConditionsDay of each ended day and the conditions flags. Then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
@@ -89,9 +89,9 @@ public class CsUsdcAttest extends SmartContract {
             byte[][] nodes = core.copy.members().nodes;
             params.prune(now);
             decisions.runDue(now, false, params, b);
+            out.close(now, core.genesis.t0, nodes, ends[PARTICIPATION], bridge, b);    // first: it makes room for the epoch of now
             out.expectDay(today, now, core.genesis.t0, nodes, b);
             out.conditionsDay(attest, mirror, today, ends[CONDITIONS_DAYS], bridge, b);
-            out.close(now, core.genesis.t0, nodes, ends[PARTICIPATION], bridge, b);
             out.flagWork(flags, ends[FLAGS], bridge, attest, mirror, now, b);
         }
         if (!linked() && method != M_RELAY) {                  // §5.12: relay is open (Genesis only before Normal); `attest` needs Normal

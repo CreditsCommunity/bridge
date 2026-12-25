@@ -254,9 +254,9 @@ func (m *attestModel) begin(c *callCtx) {
 	today := uint64(c.now / dayMs)
 	m.versions.prune(c.now)
 	m.dec.runDue(c, false, m)
+	m.closeParts(c) // first: it makes room for the epoch of now
 	m.expectDay(today, c.now)
 	m.conditionsDay(c, today)
-	m.closeParts(c)
 	m.flagWork(c)
 }
 

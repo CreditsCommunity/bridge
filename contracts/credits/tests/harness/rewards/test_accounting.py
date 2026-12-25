@@ -31,6 +31,11 @@ def by_key(ws):
     return sorted(ws)
 
 
+def own(share, ppm=500_000):
+    """What a member without a Payees list is paid of its share: the owner's part alone (review F3-2)."""
+    return share * ppm // 1_000_000
+
+
 # ---- participation and the close ------------------------------------------------------------------------------
 
 def test_close_after_both_sources_or_2_days(deploy, clock):
@@ -123,8 +128,8 @@ def test_eligible_member_whole_epoch_80_percent(deploy, clock):
     got = y.payout_map(0)
     elig = [i for i in range(14) if i not in (1, 3)]                     # the 15th is not eligible, 1 and 3 are below 80 %
     assert y.accounting(0)["eligible"] == len(elig) == 12
-    assert set(got) == {cs(i) for i in elig} and all(v == PPB // 12 for v in got.values())
-    assert sum(got.values()) == 12 * (PPB // 12) < PPB                   # the remainder is nobody's
+    assert set(got) == {cs(i) for i in elig} and all(v == own(PPB // 12) for v in got.values())   # no lists: the owner's part
+    assert sum(got.values()) == 12 * own(PPB // 12) < PPB                # the rest is nobody's
 
 
 def test_owner_share_snapshot_50_percent_to_csreturn_from_status(deploy, clock):
@@ -145,13 +150,29 @@ def test_owner_share_snapshot_50_percent_to_csreturn_from_status(deploy, clock):
     pa, pb = rest * 300 // 400, rest * 100 // 400
     assert got[cm.b58(a)] == pa and got[cm.b58(b)] == pb
     assert got[cs(0)] == share - pa - pb                                 # owner share and the rounding
-    assert all(got[cs(i)] == share for i in range(1, 14))
-    assert sum(got.values()) == 14 * share
+    assert all(got[cs(i)] == owner for i in range(1, 14))                # no Payees list: the owner's share only
+    assert sum(got.values()) == share + 13 * owner
     # after 7 days the 0.6 is in force; the epoch recorded keeps its 50 %
     clock.advance(days=7)
     y.tick()
     assert y.params()["ownerShare"] == "0.600000"
     assert y.payout_map(0)[cs(0)] == got[cs(0)]
+
+
+def test_owner_share_of_the_epoch_end(deploy, clock):
+    """An epoch is split with the ownerShare in force when it ended: a raise that comes due after the end does not reach
+    back, even when it is in force at the close (review F2 M-1)."""
+    y = setup(deploy, clock)
+    clock.advance(days=1)
+    assert y.decide(1, K_PARAM, "ownerShare", "0.8").startswith("pending ")         # due one day after epoch 0 ends
+    y.epoch_end(0, plus=2 * DAY)
+    y.full()
+    assert y.params()["ownerShare"] == "0.800000"
+    a = wallet(1)
+    assert y.payees(0, 0, [(a, 100)]) == "applied"
+    assert y.close(0) == "done"
+    share = PPB // 14
+    assert y.payout_map(0)[cm.b58(a)] == share - share * 500_000 // 1_000_000       # the payees' part at 50 %
 
 
 def test_payees_pro_rata(deploy, clock):
@@ -169,7 +190,7 @@ def test_payees_pro_rata(deploy, clock):
     for w, p in zip(ws, parts):
         assert got[cm.b58(w)] == p
     assert got[cs(5)] == share - sum(parts)
-    assert sum(got.values()) == 14 * share
+    assert sum(got.values()) == share + 13 * own(share)
 
 
 def test_payees_16_and_17(deploy, clock):
@@ -194,11 +215,12 @@ def test_payees_16_and_17(deploy, clock):
     assert y.close(0) == "done"
     got = y.payout_map(0)
     assert all(cm.b58(w) in got for w in ws[:16]) and cm.b58(ws[0]) in got
-    assert sum(got.values()) == 14 * (PPB // 14)
+    assert sum(got.values()) == 2 * (PPB // 14) + 12 * own(PPB // 14)    # two members with a list, twelve without
 
 
-def test_small_parts_merge_into_csreturn(deploy, clock):
-    """A payee part below 1,000,000 ppb (0.001 of the pot) is merged into csReturn's entry."""
+def test_small_parts_are_paid_to_nobody(deploy, clock):
+    """A payee part below 1,000,000 ppb (0.001 of the pot) is paid to nobody: it stays in the pot, not at csReturn
+    (review F2 M-2)."""
     y = setup(deploy, clock)
     y.epoch_end(0)
     y.full()
@@ -208,19 +230,23 @@ def test_small_parts_merge_into_csreturn(deploy, clock):
     got = y.payout_map(0)
     assert cm.b58(big) not in got and cm.b58(dust) in got
     share = PPB // 14
-    assert sum(got.values()) == 14 * share
+    assert sum(got.values()) == share + 13 * own(share)                  # the floor of 1 beside 10^12 is 0: nothing is left out
     # a payee part exactly at the limit stays: share x 80 % x a / (a + b) = 1,000,000 needs a ratio we can reach
     z = setup(deploy, clock)
     z.epoch_end(0)
     z.full()
-    rest = share - share * 500_000 // 1_000_000                          # 57,142,857
+    rest = share - share * 500_000 // 1_000_000                          # 35,714,286
     a_amt = 1
-    b_amt = 57                                                           # rest x 1 / 58 = 985,221: below
+    b_amt = 57                                                           # rest x 1 / 58 = 615,763: below
     ws = sorted([wallet(3), wallet(4)])
     z.payees(0, 0, [(ws[0], b_amt), (ws[1], a_amt)])
     assert z.close(0) == "done"
-    assert cm.b58(ws[1]) not in z.payout_map(0)
+    g = z.payout_map(0)
+    assert cm.b58(ws[1]) not in g
     assert rest * b_amt // (a_amt + b_amt) >= 1_000_000
+    pb, pa = rest * b_amt // (a_amt + b_amt), rest * a_amt // (a_amt + b_amt)
+    assert g[cm.b58(ws[0])] == pb
+    assert g[cs(0)] == share - rest + (rest - pb - pa)                   # the owner's share and the rounding: not the 615,763
 
 
 def test_parts_at_most_64_wallets_sum_1e9(deploy, clock):
@@ -257,8 +283,8 @@ def test_pending_shares_never_redistributed(deploy, clock):
     assert y.close(0) == "done"
     got = y.payout_map(0)
     assert set(got) == {cs(i) for i in range(2, 14)}
-    assert set(got.values()) == {PPB // 12}
-    assert sum(got.values()) == PPB - PPB % 12 == 999_999_996
+    assert set(got.values()) == {own(PPB // 12)}
+    assert sum(got.values()) == 12 * own(PPB // 12)
     # a member whose record the mirror lost while eligible is paid nothing and its share is not redistributed
     z = setup(deploy, clock)
     z.epoch_end(0)
@@ -266,7 +292,7 @@ def test_pending_shares_never_redistributed(deploy, clock):
     assert z.set_status(100 + 4, z.node(4), rwenv.EXITED) == "applied"          # no longer Active
     assert z.close(0) == "done"
     g = z.payout_map(0)
-    assert cs(4) not in g and set(g.values()) == {PPB // 13} and sum(g.values()) == 13 * (PPB // 13) < PPB
+    assert cs(4) not in g and set(g.values()) == {own(PPB // 13)} and sum(g.values()) == 13 * own(PPB // 13) < PPB
 
 
 # ---- the participation flag ----------------------------------------------------------------------------------
@@ -434,7 +460,8 @@ def test_participation_and_payouts_channel_acc(deploy, clock):
 
 def test_early_close_waits_for_payees(deploy, clock):
     """All three sources in: the early close needs every eligible member's Payees; with one missing it is `time` until the
-    epoch end + 2 days, then it closes (the missing member's share goes to its csReturn); with all in it closes at the end."""
+    epoch end + 2 days, then it closes (the missing member is paid its owner's share only, the rest stays in the pot); with
+    all in it closes at the end."""
     y = setup(deploy, clock)
     y.epoch_end(0)
     y.full()
@@ -445,6 +472,7 @@ def test_early_close_waits_for_payees(deploy, clock):
     y.refused_close(0, "time")
     clock.advance(seconds=1)
     assert y.close(0, early=True) == "done"
+    assert y.payout_map(0)[cs(13)] == own(PPB // 14)
     z = setup(deploy, clock)
     z.epoch_end(0)
     z.full()

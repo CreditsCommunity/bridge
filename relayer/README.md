@@ -1073,6 +1073,8 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 
 A derivation has three answers. It agrees: the certificate is signed. It contradicts the source: never signed, critical alarm (`participation-differs`, `payout-differs`). An input is not at hand (`loops.ErrNotAtHand`): not signed, a plain warning names the input, tried again. The source's own record, read at depth, is always required.
 
+The split the relayer derives is Rewards' own (`PayoutParts`): each eligible member's share is split with the `ownerShare` in force when the epoch ended; the owner's part and the rounding go to its `csReturn`, the rest pro rata to its payees; a payee part below 0.001 of the pot is nobody's and stays in the pot, and a member for which Rewards holds no Payees at the close (an empty list is a list, and is signed for a node without delegators) is paid its owner's part only.
+
 Before a Payout part is signed, the payees Rewards holds for each member are compared with the list this relayer signed. If they differ it signs no part of that epoch (critical `payees-differ`); with no list of its own it only says so.
 
 | Certificate | What the relayer checks it against |

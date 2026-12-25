@@ -51,7 +51,7 @@ final class BondsTest {
             s.pay(Keys.key(1, i), AMOUNT / 2, T0 + i);
         }
         byte[] late = Keys.key(1, 100);
-        Check.throwsPrefix("limit", () -> s.pay(late, AMOUNT, T0 + 7 * DAY - 1));
+        Check.throwsPrefix("limit", () -> s.pay(late, AMOUNT / 2, T0 + 7 * DAY - 1));    // a part payment (a whole bond displaces: M-4)
         Check.eq(64, s.deps.length / CsUsdcBonds.Bonds.DEP);
         s.pay(Keys.key(1, 1), UNIT * CsUsdcBonds.BOND_MIN_PAYMENT, T0 + 7 * DAY);   // not new: no eviction
         // the stalest is wallet 0 (T0): exactly 7 days old is evictable
@@ -61,6 +61,61 @@ final class BondsTest {
         Check.eq(-1L, s.deposit(Keys.key(1, 0)));
         Check.eq(AMOUNT / 2, s.deposit(late));
         Check.eq(64, s.deps.length / CsUsdcBonds.Bonds.DEP);
+    }
+
+    /**
+     * A full table of young part deposits does not keep out a wallet that pays the whole bond at once: it takes the place of the
+     * smallest deposit (the lowest key among equals), which is returned for emission; a whole bond is never displaced, and a
+     * part payment still waits for a deposit of 7 days (review F2 M-4).
+     */
+    static void testWholeBondDisplacesTheSmallestYoungDeposit() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        long min = CsUsdcBonds.BOND_MIN_PAYMENT * UNIT;
+        int small = -1;
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_DEPOSITS; i++) {
+            s.pay(Keys.key(1, i), i % 2 == 0 ? 2 * min : min, T0 + i);
+            if (i % 2 == 1 && (small < 0 || java.util.Arrays.compareUnsigned(Keys.key(1, i), Keys.key(1, small)) < 0)) {
+                small = i;
+            }
+        }
+        byte[] late = Keys.key(1, 100);
+        Check.throwsPrefix("limit", () -> s.pay(late, AMOUNT - min, T0 + DAY));          // a part payment: no place
+        byte[] ev = s.pay(late, AMOUNT, T0 + DAY);
+        Check.isTrue(java.util.Arrays.equals(Keys.key(1, small), java.util.Arrays.copyOf(ev, 32)), "the smallest, lowest key");
+        Check.eq(min, CsUsdcBonds.Recs.getLong(ev, 32));
+        Check.eq(-1L, s.deposit(Keys.key(1, small)));
+        Check.eq(AMOUNT, s.deposit(late));
+        Check.eq(64, s.deps.length / CsUsdcBonds.Bonds.DEP);
+        // a stale deposit goes first, whatever its size
+        byte[] ev2 = s.pay(Keys.key(1, 101), AMOUNT, T0 + 7 * DAY);
+        Check.isTrue(java.util.Arrays.equals(Keys.key(1, 0), java.util.Arrays.copyOf(ev2, 32)), "the stalest first");
+        // a table of whole bonds: nobody is displaced
+        CsUsdcBonds.Bonds t = new CsUsdcBonds.Bonds();
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_DEPOSITS; i++) {
+            t.pay(Keys.key(1, i), AMOUNT, T0 + i);
+        }
+        Check.throwsPrefix("limit", () -> t.pay(late, AMOUNT, T0 + DAY));
+        Check.eq(64, t.deps.length / CsUsdcBonds.Bonds.DEP);
+    }
+
+    /** Every lowering of bondAmount starts the 30 days of the excess anew: a second one releases nothing at once (review F2 M-3). */
+    static void testEveryLoweringRestartsTheExcessWait() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond b = bound(s, 0, T0);
+        CsUsdcBonds.Bond low = bound(s, 1, T0);
+        low.cs = AMOUNT / 2;                                                // never above the amounts below: no excess
+        s.amount(AMOUNT - 20_000 * UNIT, T0);
+        Check.eq(T0 + 30 * DAY, b.excessAt);
+        s.amount(AMOUNT - 40_000 * UNIT, T0 + 40 * DAY);                    // the first wait is over, the excess not taken
+        Check.eq(T0 + 70 * DAY, b.excessAt);
+        Check.eq(AMOUNT - 40_000 * UNIT, s.bondAmount);
+        s.amount(AMOUNT, T0 + 41 * DAY);                                    // a raise: no excess is left, the time stays
+        Check.eq(T0 + 70 * DAY, b.excessAt);
+        s.amount(AMOUNT - 10_000 * UNIT, T0 + 100 * DAY);                   // lowered again: 30 days from now
+        Check.eq(T0 + 130 * DAY, b.excessAt);
+        s.amount(AMOUNT - 10_000 * UNIT, T0 + 101 * DAY);                   // the same amount: not a lowering
+        Check.eq(0L, low.excessAt);
+        Check.eq(T0 + 130 * DAY, b.excessAt);
     }
 
     /** Spec 9.8 N-1: every set-0 bond must be bound with its set-0 key; only the signers' bonds are locked. */

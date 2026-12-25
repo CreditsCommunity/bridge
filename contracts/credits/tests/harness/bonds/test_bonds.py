@@ -51,10 +51,17 @@ def test_deposit_table_64_stale_eviction_emits(deploy, clock):
         b.pay(r, "10000")
         clock.advance(ms=1)
     b.c.fails(rs[64].node, "payable", cm.D("10000"), cm.h.v_bytes(b"bond"), prefix="limit")
+    # a wallet that pays the whole bond at once takes the place of the smallest young deposit (review F2 M-4)
+    whole = Relayer("d-whole")
+    res = b.c.call(whole.node, "payable", cm.D("100000"), cm.h.v_bytes(b"bond"))
+    assert res["ok"] and len(emitted(res)) == 1 and emitted(res)[0][1] == Decimal(10000)
+    gone = next(r for r in rs[:64] if r.b58 == emitted(res)[0][0])
+    assert b.c.get("getBondDeposit", cm.S(gone.b58)) == "" and b.state()["deposits"] == 64
+    stalest = rs[1] if gone is rs[0] else rs[0]
     clock.advance(days=7)
     res = b.c.call(rs[64].node, "payable", cm.D("10000"), cm.h.v_bytes(b"bond"))
-    assert res["ok"] and emitted(res) == [(rs[0].b58, Decimal(10000))]
-    assert b.c.get("getBondDeposit", cm.S(rs[0].b58)) == ""
+    assert res["ok"] and emitted(res) == [(stalest.b58, Decimal(10000))]
+    assert b.c.get("getBondDeposit", cm.S(stalest.b58)) == ""
     assert b.state()["deposits"] == 64
 
 

@@ -4,7 +4,10 @@ pragma solidity 0.8.28;
 import {VaultTestBase} from "./utils/VaultTestBase.sol";
 import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
 import {BlacklistUsdc, CostlyUsdc} from "./mocks/BlacklistUsdc.sol";
-import {Claim, VaultHashes} from "../src/lib/VaultTypes.sol";
+import {Block, Claim, Migration, VaultHashes} from "../src/lib/VaultTypes.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {MockSuccessorVault} from "./mocks/MockSuccessorVault.sol";
+import {PartialSuccessor} from "./mocks/PartialSuccessor.sol";
 
 /// @notice A queued claim whose payout fails is set aside, and `executeQueuedFrom` reaches any entry (spec 6.3;
 ///         stress findings S1-2 and S1-3). Setup: `_setupSeven` (cap 10,000, dailyCap 2,000, whitelist R1..R3), a token
@@ -572,5 +575,79 @@ contract QueueAsideTest is VaultTestBase {
             } catch {}
             assertEq(vault.queued(0).unlockTime, uint64(T0));
         }
+    }
+
+    // ------------------------------------------------ the same for a kind 1 (migration) entry
+
+    /// @dev The vault blocked, `target` registered and effective, one kind 1 entry of 1,500 to it queued (index 0,
+    ///      fallback bob), at T0 + 8 days.
+    function _queuedMigration(address target) internal {
+        Block memory b = Block(vault.nonces(IUsdcVault.MsgKind.Block) + 1);
+        vault.permanentBlock(b, _sigs(VaultHashes.hash(b), _r(1, 2, 3, 4)));
+        Migration memory m = Migration(vault.nonces(IUsdcVault.MsgKind.Migration) + 1, target);
+        vault.setMigration(m, _sigs(VaultHashes.hash(m), _r(1, 2, 3, 4)));
+        vm.warp(T0 + 8 days);
+        Claim memory c = Claim(nextId++, 1, target, 1_500 * USDC, bytes32(uint256(7)), bob);
+        vault.h_setCaps(10_000 * USDC, 1);
+        _queued(vault.claim(c, _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6))));
+        vault.h_setCaps(10_000 * USDC, 2_000 * USDC);
+    }
+
+    function _migrationKeepsItsPlace(MockSuccessorVault successor) internal {
+        vm.expectRevert(IUsdcVault.TokenRefusesAll.selector);
+        vault.executeQueued(10);
+        assertEq(vault.queued(0).unlockTime, uint64(T0 + 8 days), "set aside");
+        assertEq(vault.queueHead(), 0);
+        assertEq(successor.received(), 0);
+    }
+
+    function test_RefusesAll_migrationWhileTheTokenIsPaused() public {
+        _start();
+        MockSuccessorVault successor = new MockSuccessorVault(IERC20(address(usdc)), address(vault));
+        _queuedMigration(address(successor));
+        BlacklistUsdc(address(usdc)).setPaused(true);
+        _migrationKeepsItsPlace(successor);
+        BlacklistUsdc(address(usdc)).setPaused(false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(successor.received(), 1_500 * USDC);
+        assertEq(usdc.balanceOf(bob), 0);
+    }
+
+    function test_RefusesAll_migrationWhileTheVaultIsBlacklisted() public {
+        _start();
+        MockSuccessorVault successor = new MockSuccessorVault(IERC20(address(usdc)), address(vault));
+        _queuedMigration(address(successor));
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), true);
+        _migrationKeepsItsPlace(successor);
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(successor.received(), 1_500 * USDC);
+    }
+
+    /// @dev A successor that alone fails (a partial pull) is not the token refusing everything: set aside as before.
+    function test_RefusesAll_migrationToABrokenSuccessorIsStillSetAside() public {
+        _start();
+        _queuedMigration(address(new PartialSuccessor(IERC20(address(usdc)))));
+        assertEq(vault.executeQueued(10), 0);
+        assertEq(vault.queued(0).unlockTime, SET_ASIDE);
+        assertEq(vault.queueHead(), 1);
+    }
+
+    /// @dev A direct kind 1 claim while the token is paused is queued, not set aside: it keeps a place and reserves.
+    function test_RefusesAll_directMigrationWhilePausedIsQueued() public {
+        _start();
+        MockSuccessorVault successor = new MockSuccessorVault(IERC20(address(usdc)), address(vault));
+        Block memory b = Block(vault.nonces(IUsdcVault.MsgKind.Block) + 1);
+        vault.permanentBlock(b, _sigs(VaultHashes.hash(b), _r(1, 2, 3, 4)));
+        Migration memory m = Migration(vault.nonces(IUsdcVault.MsgKind.Migration) + 1, address(successor));
+        vault.setMigration(m, _sigs(VaultHashes.hash(m), _r(1, 2, 3, 4)));
+        vm.warp(T0 + 8 days);
+        BlacklistUsdc(address(usdc)).setPaused(true);
+        Claim memory c = Claim(nextId++, 1, address(successor), 1_500 * USDC, bytes32(uint256(7)), bob);
+        _queued(vault.claim(c, _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6))));
+        assertEq(vault.queued(0).unlockTime, uint64(T0 + 8 days));
+        BlacklistUsdc(address(usdc)).setPaused(false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(successor.received(), 1_500 * USDC);
     }
 }

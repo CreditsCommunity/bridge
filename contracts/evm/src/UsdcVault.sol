@@ -535,8 +535,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         if (gasleft() < PAYOUT_GAS) revert LowGas();
         if (q.kind != 0) {
             if (_tryMigrate(index, q)) return true;
-            q.unlockTime = SET_ASIDE;
-            emit QueuedClaimFailed(index, q.withdrawalId);
+            _setAside(index, q);
             return false;
         }
         uint256 amount = q.amount;
@@ -552,16 +551,21 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             emit QueuedClaimPaid(index, q.withdrawalId);
             emit Claimed(q.withdrawalId, q.kind, to, amount);
         } else {
-            // The refusal must be about this recipient: when the token refuses even a transfer of 0 from the vault to
-            // itself (all transfers paused, the vault blacklisted, or no gas left) nothing is set aside.
-            (bool any,) = address(usdc).call(abi.encodeCall(IERC20.transfer, (address(this), 0)));
-            if (!any) revert TokenRefusesAll();
             q.paid = false;
-            q.unlockTime = SET_ASIDE;
             userUsdc += amount;
             _window.sub(block.timestamp, amount);
-            emit QueuedClaimFailed(index, q.withdrawalId);
+            _setAside(index, q);
         }
+    }
+
+    /// @dev Sets aside a queued entry whose payout failed, of either kind. The failure must be about this entry: when
+    ///      the token refuses even a transfer of 0 from the vault to itself (all transfers paused, the vault
+    ///      blacklisted, or no gas left) the call reverts `TokenRefusesAll` and nothing is set aside.
+    function _setAside(uint256 index, QueuedClaim storage q) internal {
+        (bool any,) = address(usdc).call(abi.encodeCall(IERC20.transfer, (address(this), 0)));
+        if (!any) revert TokenRefusesAll();
+        q.unlockTime = SET_ASIDE;
+        emit QueuedClaimFailed(index, q.withdrawalId);
     }
 
     function _enqueue(Claim calldata c, bool delayed) internal {

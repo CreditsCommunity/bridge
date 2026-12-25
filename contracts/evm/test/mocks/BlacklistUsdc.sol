@@ -21,6 +21,20 @@ contract BlacklistUsdc is MockUsdc {
         require(!blacklisted[msg.sender] && !blacklisted[to], "Blacklistable: account is blacklisted");
         return super.transfer(to, value);
     }
+
+    function transferFrom(address from, address to, uint256 value) public virtual override returns (bool) {
+        require(!paused, "Pausable: paused");
+        require(
+            !blacklisted[msg.sender] && !blacklisted[from] && !blacklisted[to], "Blacklistable: account is blacklisted"
+        );
+        return super.transferFrom(from, to, value);
+    }
+
+    function approve(address spender, uint256 value) public virtual override returns (bool) {
+        require(!paused, "Pausable: paused");
+        require(!blacklisted[msg.sender] && !blacklisted[spender], "Blacklistable: account is blacklisted");
+        return super.approve(spender, value);
+    }
 }
 
 /// @notice A token whose transfer first uses up `transferWork` gas.

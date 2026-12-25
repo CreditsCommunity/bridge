@@ -286,3 +286,46 @@ func TestMintOrderOfABatchAcrossPages(t *testing.T) {
 	e.orderStep(t)
 	e.orderSeq(t, ids[0])
 }
+
+// An order made in a batch is signed from the own archive once Mint has evicted it.
+func TestMintOrderOfABatchEvicted(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	ids := c.newDeposits(t, 2)
+	c.finalize()
+	e := c.Envs[0]
+	e.refresh(t)
+	must(t, loops.DepositStep(ctx, e.L))
+	c.mintMany(t, c.mintSigned(ids, 0, 1), "applied", "applied")
+	c.W.AdvanceCreditsBlocks(20)
+	must(t, e.L.Refresh(ctx))
+	must(t, loops.MintOrderStep(ctx, e.L)) // the watchdog fails: archived, not signed
+	for _, id := range ids {
+		if _, ok := e.signed(t, cert.MintOrder, id); ok {
+			t.Fatal("signed while the watchdog fails")
+		}
+		if _, _, final, ok, _ := e.Store.Record("orders", id); !ok || !final {
+			t.Fatal("not archived", id)
+		}
+	}
+	for i := 2; i <= 1025; i++ {
+		if i%200 == 2 {
+			c.jump(t, time.Hour)
+			c.view(t, cert.VaultValues{NextDepositID: uint64(i + 200)}, c.W.Mint(0))
+		}
+		c.W.Deposit(user(2), 5*usd, 0)
+		c.mintDirect(t, uint64(i), 0, 1)
+	}
+	for _, id := range ids {
+		if _, ok, _ := c.W.Mint(0).Order(ctx, id); ok {
+			t.Fatal("not evicted", id)
+		}
+	}
+	c.jump(t, time.Minute)
+	e.orderStep(t)
+	for _, id := range ids {
+		if _, ok := e.signed(t, cert.MintOrder, id); !ok {
+			t.Fatal("not signed from the archive", id, e.L.Alarms)
+		}
+	}
+}

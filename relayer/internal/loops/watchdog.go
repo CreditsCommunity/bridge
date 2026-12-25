@@ -143,8 +143,10 @@ type wdState struct {
 	// Waiting are the checks last logged as waiting, and WaitingLoggedMs when.
 	Waiting         string `json:"waiting,omitempty"`
 	WaitingLoggedMs int64  `json:"waitingLoggedMs,omitempty"`
-	// Blind is, by check, since when it has not completed (node time).
-	Blind map[string]int64 `json:"blind,omitempty"`
+	// Blind is, by check, since when it has not completed, by this relayer's clock: a node that is down or whose
+	// head stands still has no time of its own to count the hour with (review F3-5). The name it had while it was
+	// kept in node time is not read: such an entry is blind since now.
+	Blind map[string]int64 `json:"blindSince,omitempty"`
 	// SuspectMs is, by check, the node's time when the failure of Suspects was first seen.
 	SuspectMs map[string]int64 `json:"suspectMs,omitempty"`
 	// Aged is, by check and id, when each suspicion of a comparison with Polygon was first seen.
@@ -331,7 +333,7 @@ func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Fa
 	for _, c := range r.checks() {
 		var found []Failure
 		var err error
-		now := r.h.HeadTimeMs
+		now := e.Clock.Now().UnixMilli()
 		if c.atOnce || r.h.Head != 0 {
 			found, err = r.guarded(ctx, c)
 		} else {

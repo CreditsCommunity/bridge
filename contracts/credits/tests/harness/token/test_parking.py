@@ -15,6 +15,8 @@ import pytest
 import tenv
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "multi" / "stress"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
+from relay import invariants  # noqa: E402
 from splice import splice, table  # noqa: E402
 
 WHALE = cm.key("p-whale")
@@ -179,16 +181,16 @@ def test_every_state_register_parks_and_unpark_works(deploy, clock):
         unpark(t, STRANGER, owner)
         assert str(t.balance(owner)) == "0.010000", label
 
+    assert t.decide(1, tenv.K_BLOCK) == "applied"
+    round_(ks[0], "blocked")
+    t.withdraw_only(clock)
+    assert t.decide(2, tenv.K_MIGRATION, cm.b58(cm.key("p-new-token")), "0x" + "22" * 20, executed_at=clock.now - 1000) == "applied"
+    round_(ks[1], "migration set")
     t.c.ok(n1, "pause", cm.S("test"))
-    round_(ks[0], "paused")
+    round_(ks[2], "paused")
     t.c.ok(n2, "pause", cm.S("test"))
     assert t.c.get("getPause").startswith("2|")
-    round_(ks[1], "full pause")
-    assert t.decide(1, tenv.K_BLOCK) == "applied"
-    round_(ks[2], "blocked")
-    t.withdraw_only(clock)
-    assert t.decide(2, tenv.K_MIGRATION, cm.b58(cm.key("p-new-token")), "0x" + "22" * 20) == "applied"
-    round_(ks[3], "migration set")
+    round_(ks[3], "full pause")
     assert t.accounts()["parked"] == tenv.Decimal(tenv.dec((PARK - 4) * CENT))
 
 
@@ -257,6 +259,42 @@ def test_who_may_take_a_balance_back_and_where_to(deploy, clock):
     assert info(t) == (1, 8192, 0, (PARK - 3) * CENT)
 
 
+def test_the_scenarios_ledger_sum_counts_what_is_parked(deploy, clock):
+    """I5 as tests/relay/invariants.py checks it after every pump of a scenario: with a bucket made, the balances of the
+    wallets alone no longer make up the supply."""
+    t, _ = parked_token(deploy, clock)
+
+    class NoDebits:
+        def get(self, method, *a):
+            return 0
+
+    class Bridge(dict):
+        wallets = list(t.wallets) + [cm.b58(WHALE)]
+
+    bridge = Bridge(Token=t.c, Exchange=NoDebits())
+    a = invariants.accounts(bridge)
+    total = sum(invariants.dec(t.c.get("balanceOf", cm.S(w))) for w in invariants.holders(bridge, None))
+    assert a["parked"] == PARK * CENT and total + a["exchange"] + a["fund"] + a["dust"] == a["supply"] - a["parked"]
+    invariants.check_i5(bridge, None)
+
+
+def test_a_small_transfer_to_a_parked_wallet_is_refused_a_mint_order_and_a_debit_are_not(deploy, clock):
+    """What parking changes for others (spec 3.3 item 43): a parked wallet has no row, so a transfer of less than
+    1 csUSDC to it is a new holder's. A mint order and a debit open its row whatever the amount."""
+    t, ks = parked_token(deploy, clock)
+    for k in (ks[0], ks[1], ks[2]):
+        assert t.balance(k) == 0
+    t.c.fails(WHALE, "transfer", cm.S(cm.b58(ks[0])), cm.D("0.999999"), prefix="amount: new holder")
+    t.transfer(WHALE, ks[0], "1")
+    t.fund(ks[1], "0.02")
+    nxt = t.counters()[0]
+    assert t.debits([(nxt, 0, 1, ks[2], 30_000)]) == "applied"
+    assert [str(t.balance(k)) for k in ks[:3]] == ["1.000000", "0.020000", "0.030000"]
+    # and what was parked is still there to take back, on top
+    unpark(t, STRANGER, ks[1])
+    assert str(t.balance(ks[1])) == "0.030000"
+
+
 # ---- parking never refuses ----------------------------------------------------------------------------------------
 
 def test_a_mint_order_and_64_debits_go_through_in_the_call_that_parks(deploy, clock):
@@ -288,13 +326,14 @@ def test_full_of_rows_of_one_csusdc_nothing_is_parked_or_refused(deploy, clock):
 def test_with_8192_buckets_nothing_more_is_parked_or_refused(deploy, clock):
     t, _ = parked_token(deploy, clock)
     root = bytes.fromhex(listed(t, 0)[0][2:])
+    index, units, path = proof(t, cm.key("p-m-0"))       # its list is no longer kept among 8,192 buckets
     t.c.contract.state = splice(t.c.contract.state, root, root + b"\x11" * 32 * 8191)
     small_rows(t, PARK, label="z")
     t.fund(cm.key("p-depositor"), "5")
     t.c.ok(STRANGER, "register")
     assert info(t)[0] == 8192 and str(t.balance(cm.key("p-depositor"))) == "5.000000"
     assert str(t.balance(cm.key("p-z-0"))) == "0.010000"
-    unpark(t, STRANGER, cm.key("p-m-0"))                  # a full table of roots does not stop a take-back
+    t.c.ok(STRANGER, "unpark", *args(cm.key("p-m-0"), 0, index, units, path))      # a full table of roots does not stop it
     assert str(t.balance(cm.key("p-m-0"))) == "0.010000"
 
 
@@ -315,23 +354,27 @@ def full_token(deploy, clock):
     t.members = members
     t.wallets = {}
     t.fund(WHALE, "900000")
-    small_rows(t, PARK, label="first")
+    firsts = small_rows(t, PARK, label="first")
+    # fill the table to the cap with holders of 1 csUSDC around the 256 cents: a register then parks the cents
+    have = int(t.balance(WHALE) * ONE)
+    ex_units = int(t.accounts()["exchange"] * ONE)
+    hs = [cm.key(f"p-h-{i}") for i in range(CAP - 1)]
+    others, refill = hs[PARK:], hs[:PARK]
+    whale = bal(WHALE, have - len(hs) * ONE)
+    base = [bal(ZERO, ex_units)] + [bal(k, ONE) for k in others]
+    cents = [bal(k, CENT) for k in firsts]
+    t.c.contract.state = splice(t.c.contract.state, table([bal(ZERO, ex_units), bal(WHALE, have)] + cents),
+                                table(base + [whale] + cents))
     t.c.ok(STRANGER, "register")
     assert info(t)[0] == 1
-    state = t.c.contract.state
+    state = splice(t.c.contract.state, table(base + [whale]), table(base + [whale] + [bal(k, ONE) for k in refill]))
     # the four lists and the 8,191 roots
     rows = b"".join(bal(cm.key(f"p-first-{i}"), CENT) for i in range(PARK))
     rows = b"".join(sorted(rows[i:i + 40] for i in range(0, len(rows), 40)))
     state = splice(state, rows, rows * 4)
     root = bytes.fromhex(listed(t, 0)[0][2:])
     state = splice(state, root, root + os.urandom(32 * 8190))
-    # 22,000 holders of 1 csUSDC
-    have = int(t.balance(WHALE) * ONE)
-    ex_units = int(t.accounts()["exchange"] * ONE)
-    hs = [cm.key(f"p-h-{i}") for i in range(CAP - 1)]
-    old = table([bal(ZERO, ex_units), bal(WHALE, have)])
-    new_rows = [bal(ZERO, ex_units), bal(WHALE, have - len(hs) * ONE)] + [bal(k, ONE) for k in hs]
-    t.c.contract.state = splice(state, old, table(new_rows))
+    t.c.contract.state = state
     assert holders(t) == CAP and info(t)[0] == 8191
     n = 0
     for i in range(26):

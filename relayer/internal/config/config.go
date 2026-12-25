@@ -191,7 +191,8 @@ func defaults() Config {
 	return Config{
 		Credits: CreditsCfg{MaxFeeCS: "0.1", Confirmations: minConfirmations, MinBalanceCS: "20", MaxInFlight: 8,
 			SubmitTurn: d(15 * time.Second)},
-		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "2"},
+		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "2", QueuePayments: true,
+			QueueMinUSDC: "0.1"},
 		Relayer: RelayerCfg{
 			CycleInterval:    d(2 * time.Second),
 			FullNodeMinAge:   1000000,
@@ -309,6 +310,9 @@ func (c Config) Validate() error {
 	}
 	if _, ok := parseDecimal(c.Polygon.MinSubmitterPOL); !ok {
 		bad("polygon.min_submitter_pol", "not a decimal amount")
+	}
+	if _, ok := parseDecimal(c.Polygon.QueueMinUSDC); !ok {
+		bad("polygon.queue_min_usdc", "not a decimal amount")
 	}
 
 	c.validatePaths(bad)

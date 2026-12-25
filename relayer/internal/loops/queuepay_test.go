@@ -117,8 +117,8 @@ func TestQueueHeadIsPaidOnceThereIsRoom(t *testing.T) {
 	c.waiting(t)
 	c.run(t, 3*time.Hour, 10*time.Minute)
 	c.pays(t, 0)
-	if c.alarmed != 0 {
-		t.Fatal("an alarm while the daily window has no room")
+	if c.alarmed != 0 || len(c.W.QueueSims()) != 0 {
+		t.Fatal("tried while the daily window has no room", c.alarmed, c.W.QueueSims())
 	}
 	c.count(t, c.Envs[0], 1, 600)
 	c.jump(t, 23*time.Hour)
@@ -257,13 +257,19 @@ func TestQueueTwoRelayersInTheSameMoment(t *testing.T) {
 	t.Parallel()
 	c := newQueueCluster(t)
 	c.waiting(t)
-	for _, e := range c.Envs {
-		c.step(t, e) // each has seen the entry
+	// each sees it payable while none can pay
+	balances := func(wei int64) {
+		for _, id := range c.W.Identities {
+			c.W.SetPOL(id.Submitter.Address(), big.NewInt(wei))
+		}
 	}
+	balances(1)
 	c.jump(t, 25*time.Hour)
 	for _, e := range c.Envs {
-		c.step(t, e) // each sees it payable, at the same moment
+		c.step(t, e)
 	}
+	c.pays(t, 0)
+	balances(9e18)
 	c.jump(t, 10*time.Minute)
 	// every relayer's turn has come and each still holds the finalized block of before the payment
 	for _, e := range c.Envs {
@@ -479,4 +485,37 @@ func TestQueueNothingWhileTheWatchdogDoesNotPass(t *testing.T) {
 	}
 	c.pays(t, 0)
 	c.count(t, c.Envs[0], 1, 600)
+}
+
+// unmined is a submitter whose queue payments are not mined.
+type unmined struct {
+	evm.Submitter
+	sent *int
+}
+
+func (u unmined) SimulateQueued(ctx context.Context, call evm.QueueCall) (uint64, error) {
+	return u.Submitter.(evm.QueuePayer).SimulateQueued(ctx, call)
+}
+
+func (u unmined) SubmitQueued(context.Context, evm.QueueCall) (common.Hash, error) {
+	*u.sent++
+	return common.Hash{1}, nil
+}
+
+func TestQueuePaymentIsNotSentAgainAtOnce(t *testing.T) {
+	t.Parallel()
+	c := newQueueCluster(t)
+	c.waiting(t)
+	e := c.Envs[0]
+	sent := 0
+	e.L.Submitter = unmined{e.L.Submitter, &sent}
+	c.jump(t, 25*time.Hour)
+	c.run(t, 90*time.Second, 10*time.Second, e)
+	if sent != 1 {
+		t.Fatalf("sent %d times in 90 s", sent)
+	}
+	c.run(t, 3*time.Minute, 10*time.Second, e)
+	if sent < 2 {
+		t.Fatal("not sent again")
+	}
 }

@@ -81,9 +81,6 @@ func (v *vaultSource) CallContract(c context.Context, msg ethereum.CallMsg, bloc
 	if err := v.gate(c, "call"); err != nil {
 		return nil, err
 	}
-	if block == nil {
-		return nil, errors.New("fake: latest asked")
-	}
 	if msg.To == nil || *msg.To != vaultAddr {
 		return nil, errors.New("fake: not the vault")
 	}
@@ -95,8 +92,14 @@ func (v *vaultSource) CallContract(c context.Context, msg ethereum.CallMsg, bloc
 	if err != nil {
 		return nil, err
 	}
+	// only the queue payments are simulated on the latest state (queue.go)
+	if block == nil && m.Name != "executeQueued" && m.Name != "executeQueuedFrom" {
+		return nil, errors.New("fake: latest asked")
+	}
 	v.calls = append(v.calls, fmt.Sprintf("%s%v", m.Name, args))
-	v.blocks = append(v.blocks, block.Uint64())
+	if block != nil {
+		v.blocks = append(v.blocks, block.Uint64())
+	}
 	f := v.views[m.Name]
 	if f == nil {
 		return nil, fmt.Errorf("fake: no view %s", m.Name)

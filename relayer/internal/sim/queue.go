@@ -22,7 +22,7 @@ type QueueUse struct {
 	Paid    uint64
 }
 
-// QueuePays are the queue payments sent, in order.
+// QueuePays are the queue payments the relayers asked to send, in order.
 func (w *World) QueuePays() []QueueUse {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -97,9 +97,10 @@ func (s submitter) SubmitQueued(_ context.Context, call evm.QueueCall) (common.H
 		return common.Hash{}, fmt.Errorf("evm: queue payment not sent: %w: no POL for the gas", evm.ErrRejected)
 	}
 	paid, err := s.w.executeQueued(call)
+	// one the vault reverts is listed too, paying nothing: a relayer must not send it
+	s.w.queuePays = append(s.w.queuePays, QueueUse{s.i, call, paid})
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("evm: queue payment not sent: %w", err)
 	}
-	s.w.queuePays = append(s.w.queuePays, QueueUse{s.i, call, paid})
 	return crypto.Keccak256Hash([]byte(fmt.Sprintf("queue %d", len(s.w.queuePays)))), nil
 }

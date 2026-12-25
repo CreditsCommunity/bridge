@@ -230,6 +230,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		out.OpenMints = append(out.OpenMints, m.DepositID)
 	}
 	s.money(ctx, e, &out, &failed, rec, found)
+	s.queue(e, &out, &failed)
 	out.LeavingBonds, err = loops.ClearWaits(e)
 	failed.note("BondClear waits", err)
 	out.Incidents, err = acceptedIncidents(e)
@@ -310,6 +311,13 @@ func (s *Service) participation(ctx context.Context, e *loops.Env, out *Status, 
 		p.Flagged = p.Flagged || f.On && f.Reason == 1
 	}
 	out.Participation = p
+}
+
+// queue fills in the vault's queued claims that wait.
+func (s *Service) queue(e *loops.Env, out *Status, failed *unread) {
+	if n, sum, err := e.QueueWaiting(); failed.note("vault queue", err) && n > 0 {
+		out.Queue = &QueueStatus{Waiting: n, USDC: loops.USDC(sum)}
+	}
 }
 
 func (s *Service) money(ctx context.Context, e *loops.Env, out *Status, failed *unread, rec contracts.Relayer,

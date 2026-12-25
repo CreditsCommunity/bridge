@@ -755,7 +755,8 @@ while the vault is not paused).
 
 **Queued claims.** The vault queues a claim that is large without a whitelist majority among its signatures (24
 hours), or that does not fit the rolling daily limit, and pays it only when somebody calls `executeQueued` or
-`executeQueuedFrom`: no relayer does. So the page says before the claim that it will be queued (and, when not all
+`executeQueuedFrom`. The relayers do so by themselves ("Paying the vault's queue" below), and the page keeps its
+button for who does not want to wait and for what they leave. So the page says before the claim that it will be queued (and, when not all
 relayers have signed yet, that more signatures may avoid it), reads the queue index from the claim's transaction,
 and for a claimed withdrawal shows its entry: index, amount, recipient and state (payable from a time, payable now,
 held back by the daily limit, set aside after a failed payout, paid). When the vault would pay it, the button "Pay
@@ -947,6 +948,33 @@ every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
 - **Restarts.** Give `evm.NewSubmitterWithLog` the log `loops.NewSentLog(store)`: it keeps the sent transactions and the
   last agreed pause state.
 
+### Paying the vault's queue
+
+The step `QueuePay` (`loops.QueuePayStep`, every 10 s) pays the vault's queued claims from the submitter account,
+once the daily limit has room and a claim's delay is over. It sends only what an `eth_call` from the submitter says
+pays at least one entry: the head of the line with `executeQueued(16)`, an entry behind a locked head, or one set
+aside, with `executeQueuedFrom(index, 1)`. A set-aside entry is tried after an hour, then at twice the interval each
+time, at most once a day. The relayers take turns (the vault's signers, 30 s apart), and each simulates right before it
+sends, so one that finds the entry paid sends nothing.
+
+Nothing is sent while the vault is paused, the daily window has no room, USDC refuses the vault's transfers, the
+watchdog has not passed, a signed update waits, or the submitter is below `min_submitter_pol`. A queue payment uses
+the sender of the updates, so the nonces do not clash, and a pause or an update takes the nonce of a queue payment
+that is not mined.
+
+**What it costs you.** The vault does **not** refund this gas. One payment of one claim is about 180,000 gas: about
+0.005 POL at 30 gwei, 0.1 POL at the highest price the relayer pays for it (500 gwei); a call that pays several claims
+costs more, about in proportion. With N relayers taking turns each pays about 1/N of the claims. A withdrawal that is
+paid at once, the ordinary case, costs you nothing.
+
+**Settings** (`[polygon]`): `queue_payments = true`; `false` switches the payments off. `queue_min_usdc = "0.1"`: a
+smaller claim is left to the claim page's button. The default is about the gas of one payment at the highest price
+(200,000 gas at 500 gwei is 0.1 POL), taking POL at 1 USD or less.
+
+**Seeing it.** `ctl status` and the console show the number of claims waiting and their sum, `status.json` has them as
+`queueWaiting` and `queueUsdc`. The alarm `queue-waiting` says that a claim that could be paid has waited more than an
+hour.
+
 ### Pause interface (for the watchdog)
 
 `loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
@@ -1137,8 +1165,10 @@ Notes:
 - **A genesis is signed once, so all must sign the same one.** Before it signs, `genesis-sign` reads
   `certs/Genesis/0.json` of the other founders (`relayer.founders`, or set 0 without a list) at the URLs of their
   applications in Registry, and counts a file only with that founder's own signature.
-  - Without `-t0` it takes the `t0` of the genesis found there and says so; the first founder to sign takes the current
-    hour. The others run it once the first one's file can be read at its URL.
+  - Agree on one `t0` (a full hour, in ms) before anybody signs, and give it to all with `-t0`: `-yes` is refused
+    without it, because two founders who sign on the two sides of an hour would sign two geneses that differ in `t0`
+    alone. Without `-t0`, and asked for `sign`, it takes the `t0` of the genesis found there and says so; the first
+    founder to sign takes the current hour.
   - If a founder published another genesis it refuses, also with `-yes`, and shows both hashes and the fields that
     differ. Find out with the other founders which one is right before anybody else signs.
   - A founder that has published none, or whose file cannot be read, is named and does not stop it: compare the hash
@@ -1199,7 +1229,7 @@ the executable it runs.
 | Where | What for | How much |
 | --- | --- | --- |
 | Node wallet (CS) | relays and posts; each costs about 0.02 CS and is not refunded; paid reads | above `credits.min_balance_cs` (alarm `cs-low`) |
-| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`) |
+| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool; payments of the vault's queue, not refunded | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`) |
 | Polygon wallet (POL) | the one `setSubmitter` call | a few cents |
 
 A pause takes about 400,000 gas, and up to 4,000,000 when it applies a pending whitelist: from about 0.01 POL at 30
@@ -1268,6 +1298,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
 | `incident-accepted` | You accepted a finding (`relayer ctl incidents`): it stands until `accept-incident <check> <id> --undo`. |
 | `pause-polygon-missing` | Critical: a pause is wanted and no finalized Polygon block is read, so the vault cannot be paused from here. Fix the Polygon RPC that does not answer; meanwhile ask another relayer to check the vault is paused (`relayer ctl status`). |
+| `queue-waiting` | A queued claim of the vault could be paid and has waited more than an hour. Check the submitter's POL (`pol-low`) and the log of the step `QueuePay`; anyone can pay it from the claim page. |
 | `vault-update-stale` | An approved vault action, or a signed update, has waited more than an hour. `relayer ctl pending` shows it: check the members that have not signed, the submitter's POL (`pol-low`) and `vault-action-held` / `vault-action-unusable`. |
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |

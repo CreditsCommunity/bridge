@@ -171,6 +171,9 @@ type Status struct {
 	TimedFeesCS string `json:"timedFeesCs"`
 	// Incidents are the findings of the watchdog this relayer's operator has accepted.
 	Incidents []StatusIncident `json:"incidents,omitempty"`
+	// QueueWaiting is the queued claims of the vault that are not paid, and QueueUSDC their sum.
+	QueueWaiting int    `json:"queueWaiting,omitempty"`
+	QueueUSDC    string `json:"queueUsdc,omitempty"`
 	// Replays are the replays running.
 	Replays []StatusReplay `json:"replays,omitempty"`
 }

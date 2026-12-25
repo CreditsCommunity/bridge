@@ -1157,3 +1157,21 @@ func (r *rig) atOnce(a, b cert.Fact, target cert.Target) *node {
 	r.t.Fatal("no relayer is early for both")
 	return nil
 }
+
+// A Decision record the start could not read is not forgotten: what asks for the Decisions reads them again, and says
+// so, instead of going on without it.
+func TestRestoreDoesNotPassADecisionItCannotRead(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	n := r.nodes[0]
+	f := decision(t, 1, 1, 9, "block", "1", 1, cert.TargetToken, cert.TargetRegistry, cert.TargetAttest, cert.TargetTally,
+		cert.TargetBonds, cert.TargetMint, cert.TargetRewards)
+	must(t, n.st.RecordFact(store.CertRecord{Type: f.Type, Key: f.Key(), Hash: [32]byte{1}, Fields: f.FieldsText(),
+		Payload: f.Payload, AtMs: 1}))
+	if err := n.p.Restore(ctx); err == nil {
+		t.Fatal("the record is taken")
+	}
+	if got, err := n.p.Decisions(ctx); err == nil {
+		t.Fatalf("answered without it: %v", got)
+	}
+}

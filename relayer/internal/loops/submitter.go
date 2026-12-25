@@ -79,11 +79,22 @@ func SubmitterStep(ctx context.Context, e *Env) error {
 	down := map[string]bool{}
 	from := e.submitFrom % len(updateKinds)
 	e.submitFrom = from + 1
+	waiting := false
 	for i := range updateKinds {
 		kind := updateKinds[(from+i)%len(updateKinds)]
-		if err := e.submitUpdate(ctx, kind, balance, down); err != nil {
+		ready, err := e.submitUpdate(ctx, kind, balance, down)
+		waiting = waiting || ready
+		if err != nil {
 			errs = append(errs, fmt.Errorf("loops: submit %s: %w", kind, err))
 		}
+	}
+	// no queue payment is sent while a signed update waits (queuepay.go)
+	var since int64
+	if waiting {
+		since = e.Clock.Now().UnixMilli()
+	}
+	if err := e.saveReport(updateReport, since); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
@@ -240,17 +251,18 @@ func (e *Env) due(ctx context.Context, kind string) (bool, error) {
 	return true, nil
 }
 
-func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, down map[string]bool) error {
+func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int,
+	down map[string]bool) (waiting bool, err error) {
 	if ok, err := e.due(ctx, kind); !ok || err != nil {
-		return err
+		return false, err
 	}
 	nonce, err := e.nextNonce(ctx, kind)
 	if err != nil {
-		return err
+		return waiting, err
 	}
 	_, set, err := e.Vault.Signers(ctx, e.Finalized.Number.Uint64())
 	if err != nil {
-		return e.evmError(err)
+		return waiting, e.evmError(err)
 	}
 	members := map[common.Address]bool{}
 	for _, a := range set {
@@ -258,22 +270,22 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 	}
 	signed, err := e.ready(ctx, kind, set)
 	if err != nil {
-		return err
+		return waiting, err
 	}
 	found, err := e.updates(ctx, kind, nonce, members, down)
 	if err != nil {
-		return err
+		return waiting, err
 	}
 	if len(found) > 0 {
 		var since int64
 		stale := "stale/" + kind + "-" + strconv.FormatUint(nonce, 10)
 		if err := e.loadReport(stale, &since); err != nil {
-			return err
+			return waiting, err
 		}
 		switch now := e.Clock.Now().UnixMilli(); {
 		case since == 0:
 			if err := e.saveReport(stale, now); err != nil {
-				return err
+				return waiting, err
 			}
 		case now-since > staleAfter.Milliseconds():
 			e.alarm(AlarmUpdateStale, "kind", kind, "nonce", nonce)
@@ -287,7 +299,7 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 		}
 	}
 	if len(ready) == 0 {
-		return nil
+		return waiting, nil
 	}
 	// the most signed first: a member can publish another message, so each is tried in turn
 	slices.SortFunc(ready, func(a, b [32]byte) int {
@@ -295,16 +307,22 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 	})
 	name := "submit/" + kind + "-" + strconv.FormatUint(nonce, 10)
 	now := e.Clock.Now().UnixMilli()
+	refused := map[string]int64{}
+	if err := e.loadReport(name+"/refused", &refused); err != nil {
+		return false, err
+	}
+	// one the vault has refused does not hold the queue payments back
+	waiting = slices.ContainsFunc(ready, func(h [32]byte) bool { return refused[hex.EncodeToString(h[:])] == 0 })
 	var at int64
 	if err := e.loadReport(name, &at); err != nil {
-		return err
+		return waiting, err
 	}
 	if at == 0 {
 		at = now + 1 + e.Rand.Int63n(submitJitter.Milliseconds())
-		return e.saveReport(name, at)
+		return waiting, e.saveReport(name, at)
 	}
 	if now < at {
-		return nil
+		return waiting, nil
 	}
 	gas := int64(estimateGas)
 	if kind == vaultSignerSet {
@@ -312,14 +330,10 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 	}
 	cost := new(big.Int).Mul(big.NewInt(gas*estimatePriceGwei), big.NewInt(1_000_000_000))
 	if balance == nil || balance.Cmp(cost) < 0 {
-		return nil
+		return waiting, nil
 	}
 	if err := e.saveReport(name, now+submitAgain.Milliseconds()); err != nil {
-		return err
-	}
-	refused := map[string]int64{}
-	if err := e.loadReport(name+"/refused", &refused); err != nil {
-		return err
+		return waiting, err
 	}
 	tries := 0
 	for _, hash := range ready {
@@ -333,18 +347,18 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 		switch {
 		case errors.Is(err, evm.ErrSendUnknown), errors.Is(err, evm.ErrPauseFirst):
 			e.log().Warn("submitter", "kind", kind, "nonce", nonce, "error", err)
-			return nil
+			return waiting, nil
 		case errors.Is(err, evm.ErrReverted):
 			e.log().Warn("submitter: the vault refuses", "kind", kind, "nonce", nonce, "error", err)
 			refused[key] = now + refusedFor.Milliseconds()
 			if err := e.saveReport(name+"/refused", refused); err != nil {
-				return err
+				return waiting, err
 			}
 		default:
-			return err
+			return waiting, err
 		}
 	}
-	return nil
+	return waiting, nil
 }
 
 // ---- pause -----------------------------------------------------------------------------------

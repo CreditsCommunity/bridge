@@ -60,6 +60,7 @@ export const VAULT_ABI = [
   'error NotPaused()',
   'error VaultPaused()',
   'error LowGas()',
+  'error TokenRefusesAll()',
 ];
 
 const REFUSALS = {
@@ -72,6 +73,7 @@ const REFUSALS = {
   BadNonce: 'This update has already been applied.',
   VaultPaused: 'The vault is paused: queued claims are paid again after the pause.',
   LowGas: 'The transaction has too little gas for the payout: let the wallet estimate it.',
+  TokenRefusesAll: 'USDC refuses all transfers of the vault for now. Nothing is lost: try again later.',
 };
 
 export const PAUSE_WARNING = 'This button stops the bridge for everyone: new deposits and large withdrawals are refused until the relayers lift the pause (small claims may still be paid). You pay the gas, and the vault does not refund it to you.';

@@ -711,6 +711,15 @@ func (s *submitter) submitOther(ctx context.Context, q request, pauses uint64) (
 			break
 		}
 	}
+	// a queue payment that is not mined gives its nonce to an update: nobody waits behind it
+	if !own && q.kind != queueKind {
+		for _, t := range sent {
+			if t.Kind == queueKind && t.Nonce >= latest && t.Nonce < pending {
+				nonce = t.Nonce
+				break
+			}
+		}
+	}
 	var held []*types.Transaction
 	for t := sent.at(nonce); !own && t != nil && t.Kind == "pause"; t = sent.at(nonce) {
 		held = append(held, t.Tx)
@@ -780,6 +789,12 @@ func (s *submitter) prepare(q request, nonce uint64, prior, old *SentTx, priceEr
 	price := atMost(aFifthMore(suggested), maxGasPrice)
 	if price.Cmp(minGasPrice) < 0 {
 		price.Set(minGasPrice)
+	}
+	// over a queue payment the price is raised, as a pool asks of a replacement
+	if prior == nil && old != nil && old.Kind == queueKind && q.kind != queueKind {
+		if least := atMost(raisedPrice(old.Tx.GasPrice()), maxGasPrice); price.Cmp(least) < 0 {
+			price = new(big.Int).Set(least)
+		}
 	}
 	if prior != nil {
 		least := raisedPrice(prior.Tx.GasPrice())

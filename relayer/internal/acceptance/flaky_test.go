@@ -1912,6 +1912,13 @@ func (f flakyVault) QueueRange(a0 context.Context, a1 uint64, a2 int, a3 uint64)
 	return f.in.QueueRange(a0, a1, a2, a3)
 }
 
+func (f flakyVault) QueueState(a0 context.Context, a1 uint64) (r0 evm.QueueState, err error) {
+	if err = f.p.call(f.class, "Vault.QueueState", ""); err != nil {
+		return r0, err
+	}
+	return f.in.QueueState(a0, a1)
+}
+
 func (f flakyVault) Signers(a0 context.Context, a1 uint64) (r0 uint64, r1 []common.Address, err error) {
 	if err = f.p.call(f.class, "Vault.Signers", ""); err != nil {
 		return r0, r1, err

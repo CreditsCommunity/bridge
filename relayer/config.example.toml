@@ -62,6 +62,11 @@ log_window = 5000
 # Alarm below this POL balance: the submitter pays vault gas first and is
 # refunded by the gas pool; keep a small POL balance.
 min_submitter_pol = "2"
+# Pay the vault's queued claims from the submitter. The gas is not refunded (spec 7.10).
+queue_payments = true
+# A queued claim below this many USDC is left to the claim page's button. 0.1 is about the gas of one payment at the
+# highest price the relayer pays (200,000 gas at 500 gwei = 0.1 POL), taking POL at 1 USD or less.
+queue_min_usdc = "0.1"
 
 [keys]
 # Key directory: mode 0700, key files 0600, owned by the relayer user.

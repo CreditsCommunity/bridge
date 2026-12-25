@@ -355,17 +355,21 @@ func (e *Env) payQueue(ctx context.Context, run *queueRun) error {
 		if err != nil && !errors.Is(err, evm.ErrReverted) {
 			return e.evmError(err)
 		}
-		if x.aside() {
-			x.Wait = min(2*x.Wait, queueLastRetry.Milliseconds())
-			x.Again = run.ms + x.Wait
+		tried := func() { // an entry set aside waits twice as long after each attempt
+			if x.aside() {
+				x.Wait = min(2*x.Wait, queueLastRetry.Milliseconds())
+				x.Again = run.ms + x.Wait
+			}
 		}
 		if err != nil {
+			tried()
 			// the whole call is refused: the token refuses the vault's transfers, or the vault is paused by now
 			e.log().Warn("queue: the vault would not pay", "error", err)
 			run.idle()
 			return nil
 		}
 		if paid == 0 {
+			tried()
 			x.Since, x.Tried = 0, run.ms
 			tries++
 			continue
@@ -375,8 +379,9 @@ func (e *Env) payQueue(ctx context.Context, run *queueRun) error {
 		}
 		// the watchdog runs beside this step: a queued claim may be what it has just found
 		if !e.releaseNow() {
-			return nil
+			return nil // no attempt: the wait of an entry set aside stays
 		}
+		tried()
 		hash, err := payer.SubmitQueued(ctx, call)
 		switch {
 		case errors.Is(err, evm.ErrPauseFirst):

@@ -124,6 +124,7 @@ func (r *Relayer) freshHead(ctx context.Context, l *loop) {
 	}
 	l.cycleHead = head
 	r.adopt(t.env, e, 0)
+	before, _ := r.gate.last()
 	if !r.do(ctx, t) {
 		l.fail()
 		return
@@ -131,7 +132,7 @@ func (r *Relayer) freshHead(ctx context.Context, l *loop) {
 	read := &loops.Env{}
 	read.AdoptHead(t.env)
 	l.read = read
-	r.revokeIfBack(read.Health)
+	r.revokeIfBack(before, t.env.Seen)
 	r.mu.Lock()
 	r.depth = read.Health
 	r.mu.Unlock()

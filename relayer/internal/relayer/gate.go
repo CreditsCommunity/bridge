@@ -6,6 +6,7 @@ package relayer
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,17 +38,25 @@ type verdict struct {
 	// env are the values read, copied; its head is H and its Finalized the finalized Polygon block.
 	env *loops.Env
 	ok  bool // the watchdog passed
+	// broke is gate.broke when it was published.
+	broke uint64
 }
 
 func (v *verdict) head() int64 { return v.env.Health.Head }
 
 type gate struct {
 	// mu is held for reading while a signature is made: only the check and the ECDSA signature run under it.
-	mu      sync.RWMutex
-	cur     *verdict
-	ids     uint64
-	revoked uint64
-	now     func() time.Duration
+	mu  sync.RWMutex
+	cur *verdict
+	ids uint64
+	// revoked counts the revocations, which void the run of the guard under way; broke the revocations and drops,
+	// after which no earlier verdict is signed under.
+	revoked, broke uint64
+	// recent are the verdicts published that are young enough to sign under; lastFail is the last one that did not
+	// pass.
+	recent   []*verdict
+	lastFail uint64
+	now      func() time.Duration
 	// lastBegan is that of the last verdict published; late counts the runs in a row during which it ran out.
 	lastBegan time.Duration
 	published bool
@@ -94,7 +103,11 @@ func (g *gate) publish(v *verdict, since uint64) bool {
 		return false
 	}
 	g.ids++
-	v.id, g.cur = g.ids, v
+	v.id, v.broke, g.cur = g.ids, g.broke, v
+	if !v.ok {
+		g.lastFail = v.id
+	}
+	g.recent = append(slices.DeleteFunc(g.recent, func(x *verdict) bool { return !g.fresh(x) }), v)
 	// late: the run took longer than a verdict lasts, or the one before ran out while it was under way
 	now, out := g.now(), g.lastBegan+verdictLife
 	if now-v.began > verdictLife || g.published && out >= v.began && out < now {
@@ -113,14 +126,16 @@ func (g *gate) revoke(string) {
 	defer g.mu.Unlock()
 	g.cur = nil
 	g.revoked++
+	g.broke++
 }
 
 // drop ends the verdict and leaves the run under way its own: the watchdog's first failure, after which the run
-// publishes its verdict as failed.
+// publishes its verdict as failed, and what the guard's own reading finds of the verdict before it.
 func (g *gate) drop() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.cur = nil
+	g.broke++
 }
 
 func (g *gate) fresh(v *verdict) bool {
@@ -138,14 +153,22 @@ func (g *gate) current() (*verdict, bool) {
 	return g.cur, true
 }
 
-// sign runs f under the read lock, only if the verdict id is the current one and not too old and allows says so.
+// sign runs f under the read lock, only if the verdict id may still be signed under and allows says so of it and of
+// the one in force. A step may finish under the verdict it began with after a newer one was published: while that
+// verdict is at most verdictLife old, nothing was revoked or dropped since, and none published since allows less.
 func (g *gate) sign(id uint64, allows func(*verdict) bool, f func() error) error {
 	if h := g.before.Load(); h != nil {
 		(*h)()
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	if v := g.cur; v == nil || v.id != id || !g.fresh(v) || allows != nil && !allows(v) {
+	cur := g.cur
+	i := slices.IndexFunc(g.recent, func(v *verdict) bool { return v.id == id })
+	if cur == nil || i < 0 {
+		return ErrRefused
+	}
+	own := g.recent[i]
+	if !g.fresh(own) || own.broke != g.broke || own.ok && g.lastFail > own.id || !allows(own) || !allows(cur) {
 		return ErrRefused
 	}
 	return f()
@@ -170,6 +193,21 @@ func (r *Relayer) gated(id uint64, health *credits.Health, allows func(*verdict)
 	return sig, err
 }
 
+// allows says of a verdict whether a signature for p may be made under it (spec 7.5 condition 4).
+func (r *Relayer) allows(p loops.Purpose) func(*verdict) bool {
+	return func(v *verdict) bool {
+		switch p {
+		case loops.ForClaim:
+			return v.ok && v.env.ReleaseAllowed()
+		case loops.ForSignerSet, loops.ForLowering, loops.ForWitness, loops.ForOperator:
+			return true
+		case loops.ForBootstrap:
+			return v.ok || r.firstWave
+		}
+		return v.ok
+	}
+}
+
 // operatorSigner is the signer of an operator's command: it reads the node's head when it signs, as the guard's own
 // reading does not stand once its next run has begun.
 type operatorSigner struct {
@@ -177,18 +215,23 @@ type operatorSigner struct {
 	e    *loops.Env
 	id   uint64
 	head int64
+	p    loops.Purpose
 }
+
+// For implements loops.PurposeSigner.
+func (s operatorSigner) For(p loops.Purpose) loops.Signer { s.p = p; return s }
 
 func (s operatorSigner) Address() common.Address { return s.r.d.Signer.Address() }
 
 func (s operatorSigner) SignDigest(d [32]byte) ([65]byte, error) {
 	ctx, cancel := context.WithTimeout(s.r.base, operatorRead)
 	defer cancel()
+	before, _ := s.r.gate.last()
 	if err := s.e.Rehead(ctx, s.head); err != nil {
 		return [65]byte{}, errors.Join(ErrRefused, err)
 	}
-	s.r.revokeIfBack(s.e.Health)
-	return s.r.gated(s.id, &s.e.Health, nil, d)
+	s.r.revokeIfBack(before, s.e.Seen)
+	return s.r.gated(s.id, &s.e.Health, s.r.allows(s.p), d)
 }
 
 // envSigner is the signer of one step's Env: it signs under the verdict the step began with.
@@ -196,12 +239,16 @@ type envSigner struct {
 	r  *Relayer
 	e  *loops.Env
 	id uint64
+	p  loops.Purpose
 }
+
+// For implements loops.PurposeSigner.
+func (s envSigner) For(p loops.Purpose) loops.Signer { s.p = p; return s }
 
 func (s envSigner) Address() common.Address { return s.r.d.Signer.Address() }
 
 func (s envSigner) SignDigest(d [32]byte) ([65]byte, error) {
-	return s.r.gated(s.id, &s.e.Health, nil, d)
+	return s.r.gated(s.id, &s.e.Health, s.r.allows(s.p), d)
 }
 
 // stamp is the verdict a step's context carries to the pipeline, and the step's Env.
@@ -223,17 +270,18 @@ func (s signer) Address() common.Address { return s.r.d.Signer.Address() }
 
 func (s signer) SignDigest([32]byte) ([65]byte, error) { return [65]byte{}, ErrRefused }
 
-// Bind implements pipeline.Binder. Under a verdict that did not pass only Burn, SignerSet and what may lower risk
-// are signed (the steps judge the risk; spec 7.5).
+// Bind implements pipeline.Binder. Under a verdict that did not pass only Burn and SignerSet are signed, and a
+// Decision, a Slashed or a FalseClaim that the step which asks has judged to lower risk (spec 7.5).
 func (s signer) Bind(ctx context.Context, t cert.Type) pipeline.Signer {
 	st, _ := ctx.Value(stampKey{}).(stamp)
-	return boundSigner{s.r, st, t}
+	return boundSigner{s.r, st, t, pipeline.Lowering(ctx)}
 }
 
 type boundSigner struct {
-	r  *Relayer
-	st stamp
-	t  cert.Type
+	r        *Relayer
+	st       stamp
+	t        cert.Type
+	lowering bool
 }
 
 func (s boundSigner) Address() common.Address { return s.r.d.Signer.Address() }
@@ -243,13 +291,20 @@ func (s boundSigner) SignDigest(d [32]byte) ([65]byte, error) {
 	if s.st.e != nil {
 		health = &s.st.e.Health
 	}
-	return s.r.gated(s.st.id, health, func(v *verdict) bool {
-		switch s.t {
-		case cert.Burn, cert.SignerSet, cert.Decision, cert.Slashed:
+	return s.r.gated(s.st.id, health, byType(s.t, s.lowering), d)
+}
+
+// byType says of a verdict whether a certificate of type t may be signed under it (spec 7.5 condition 4).
+func byType(t cert.Type, lowering bool) func(*verdict) bool {
+	return func(v *verdict) bool {
+		switch t {
+		case cert.Burn, cert.SignerSet:
 			return true
+		case cert.Decision, cert.Slashed, cert.FalseClaim:
+			return v.ok || lowering
 		}
 		return v.ok
-	}, d)
+	}
 }
 
 // ---- the verdict of this relayer ----------------------------------------------------------------
@@ -261,16 +316,28 @@ func (g *gate) last() (*verdict, bool) {
 	return g.cur, g.cur != nil
 }
 
-// revokeIfBack revokes the verdict when a reading h says that blocks it may name are gone: a head below its H, or a
-// block seen uncertain since.
-func (r *Relayer) revokeIfBack(h credits.Health) {
-	v, ok := r.gate.last()
-	if !ok || h.Head == 0 {
-		return
+// back says whether a reading h finds blocks gone that a verdict may name: a head below the H of before, the verdict
+// published when the reading began, or a block seen uncertain that the one published now does not know. The head is
+// the one the node gave, not one bounded by a verdict.
+func (r *Relayer) back(before *verdict, h credits.Health) bool {
+	if h.Head == 0 {
+		return false
 	}
-	if h.Head < v.head() || h.LastUncertain > v.env.Health.LastUncertain {
+	known := before
+	if v, ok := r.gate.last(); ok {
+		known = v
+	}
+	gone := before != nil && h.Head < before.head() || known != nil && h.LastUncertain > known.env.Health.LastUncertain
+	if gone {
 		r.log.Warn("the verdict is revoked: the head went back or a block is uncertain", "head", h.Head,
-			"of", v.head(), "uncertain", h.LastUncertain)
+			"uncertain", h.LastUncertain)
+	}
+	return gone
+}
+
+// revokeIfBack revokes the verdict, and that of a run of the guard under way, when back says so.
+func (r *Relayer) revokeIfBack(before *verdict, h credits.Health) {
+	if r.back(before, h) {
 		r.gate.revoke("head")
 	}
 }

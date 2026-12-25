@@ -49,14 +49,14 @@ func (e *Env) HeadAge() time.Duration {
 // node is still in sync and whether a block became uncertain; it vouches for no block above cycleHead, the head the cycle
 // started with, which is the one the watchdog saw. The time of the cycle, View.NowMs, stays.
 func (e *Env) Rehead(ctx context.Context, cycleHead int64) error {
-	e.Health = credits.Health{}
+	e.Health, e.Seen = credits.Health{}, credits.Health{}
 	read := e.Clock.Now()
 	h, err := e.Watch.Update(ctx)
 	if err != nil {
 		e.alarm(AlarmHeadStale, "critical", false, "details", "the node's head could not be read again: "+err.Error())
 		return fmt.Errorf("loops: %w", err)
 	}
-	e.Health, e.headReadAt = h.Under(cycleHead), read
+	e.Health, e.headReadAt, e.Seen = h.Under(cycleHead), read, h
 	if !h.Synced {
 		e.alarm(AlarmHeadStale, "critical", false, "details", "the node is not in sync: nothing that needs a block "+
 			"at depth is signed", "head", h.Head, "headTimeMs", h.HeadTimeMs)

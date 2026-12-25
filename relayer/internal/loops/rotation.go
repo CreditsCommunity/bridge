@@ -97,7 +97,12 @@ func (e *Env) ownSig(rec store.CertRecord, f cert.Fact) ([65]byte, error) {
 	if e.signedByMe(digest, rec.Sig) {
 		return rec.Sig, nil
 	}
-	sig, err := e.Signer.SignDigest(digest)
+	// only a Mint that is minted already is signed again here, for the participation
+	p := ForNothing
+	if rec.Type == cert.Mint {
+		p = ForWitness
+	}
+	sig, err := e.SignerFor(p).SignDigest(digest)
 	if err != nil {
 		return sig, fmt.Errorf("loops: %w", err)
 	}
@@ -109,11 +114,12 @@ func (e *Env) ownSig(rec store.CertRecord, f cert.Fact) ([65]byte, error) {
 
 // ownVaultSig is sig, the stored signature of the vault message hash of (kind, nonce), or one of the present key that
 // takes its place.
-func (e *Env) ownVaultSig(kind string, nonce uint64, hash, digest [32]byte, sig [65]byte) ([65]byte, error) {
+func (e *Env) ownVaultSig(kind string, nonce uint64, hash, digest [32]byte, sig [65]byte,
+	p Purpose) ([65]byte, error) {
 	if e.signedByMe(digest, sig) {
 		return sig, nil
 	}
-	sig, err := e.Signer.SignDigest(digest)
+	sig, err := e.SignerFor(p).SignDigest(digest)
 	if err != nil {
 		return sig, fmt.Errorf("loops: %w", err)
 	}
@@ -154,7 +160,7 @@ func (e *Env) resignUpdates(ctx context.Context) error {
 			e.alarm(AlarmCertConflict, "update", kind, "nonce", nonce, "error", "the own file is not what was signed")
 			continue
 		}
-		if err := e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig); err != nil {
+		if err := e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig, ForNothing); err != nil {
 			return err
 		}
 	}

@@ -612,7 +612,16 @@ func (r *Relayer) ControlEnv() *loops.Env {
 		src, id = v.env, v.id
 	}
 	r.adopt(e, src, id)
-	e.Signer = operatorSigner{r: r, e: e, id: id, head: src.Health.Head}
+	head := src.Health.Head
+	e.Signer = operatorSigner{r: r, e: e, id: id, head: head}
+	e.Bind = func(ctx context.Context) context.Context {
+		before, _ := r.gate.last()
+		if err := e.Rehead(ctx, head); err != nil {
+			r.log.Warn("the node's head is not read, nothing is signed", "error", err)
+		}
+		r.revokeIfBack(before, e.Seen)
+		return withStamp(ctx, id, e)
+	}
 	return e
 }
 
@@ -621,7 +630,7 @@ func (r *Relayer) adopt(e, from *loops.Env, id uint64) {
 	e.Adopt(from)
 	// nil stays nil: a watch-only relayer signs nothing
 	if e.Signer != nil {
-		e.Signer = envSigner{r, e, id}
+		e.Signer = envSigner{r: r, e: e, id: id}
 	}
 }
 
@@ -1008,6 +1017,9 @@ type values struct {
 func (r *Relayer) guard(ctx context.Context) guarded {
 	v := guarded{watchdog: "unknown"}
 	began := r.gate.now()
+	// a revocation by another loop from here on voids this run, also one made while the values are read
+	since := r.gate.revocations()
+	before, _ := r.gate.last()
 	now := &loops.Env{Self: r.latest.Load().env.Self, Clock: r.d.Clock}
 	now.Self.MemberIndex = nil
 	now.NoVerdict()
@@ -1019,11 +1031,13 @@ func (r *Relayer) guard(ctx context.Context) guarded {
 		}
 	}
 	if v.refreshed {
-		r.revokeIfBack(now.Health)
+		// what this run's own reading finds ends the verdict before it, not the one it is about to publish
+		if r.back(before, now.Health) {
+			r.gate.drop()
+		}
 	} else {
 		r.gate.revoke("the values were not read")
 	}
-	since := r.gate.revocations()
 	r.mu.Lock()
 	r.depth = now.Health
 	r.keyBehind = now.FormerKeyAt()

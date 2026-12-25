@@ -30,8 +30,9 @@ func (r *Relayer) InForce() bool {
 	return ok
 }
 
-// InForceSafe is whether the health of the verdict in force still stands (releaseNow asks it).
+// InForceSafe is what releaseNow asks of the verdict in force: the release conditions. The depth and the node's health
+// are the asking step's own reading (review of R2, I-3).
 func (r *Relayer) InForceSafe() bool {
 	e, ok := r.current()
-	return ok && e.Health.SafeToSign(e.Health.Head-r.d.Cfg.Credits.Confirmations)
+	return ok && e.ReleaseAllowed()
 }

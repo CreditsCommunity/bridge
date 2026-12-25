@@ -390,6 +390,50 @@ func TestPendingCertificateIsSignedAgainAfterARotation(t *testing.T) {
 	}
 }
 
+// The same in the order of the program: the restart checks before the first run of the guard, under which nothing is
+// signed; the certificate gets the new key's signature after it.
+func TestPendingCertificateIsSignedAgainAfterTheGuardsRun(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	keysOf := queued(t, g, 1)
+	x := g.Nodes[0]
+	old, _, err := x.st.Cert(cert.Mint, keysOf[0])
+	must(t, err)
+	must(t, g.W.Registry(0).Post(ctx, cert.Mint, keysOf[0], old.Sig))
+	key := x.rotate(t)
+	x.change = func(d *relayer.Deps) {
+		holdWallet(d)
+		w := g.W.Identities[x.i].NodeWallet
+		d.Ten.Mint = rotatedMint{d.Ten.Mint, w, key.Address()}
+	}
+	x.use(t, key)
+	signer := func() common.Address {
+		rec, _, err := x.st.Cert(cert.Mint, keysOf[0])
+		must(t, err)
+		fact, err := cert.Parse(rec.Type, rec.Fields, rec.Payload)
+		must(t, err)
+		a, err := eip712.Recover(cert.Digest(g.W.ChainID(), fact, g.W.Bridge(), g.W.VaultAddress()), rec.Sig)
+		must(t, err)
+		if rec.Hash != old.Hash {
+			t.Fatal("another hash")
+		}
+		return a
+	}
+	must(t, x.r.Recover(ctx))
+	if signer() == key.Address() {
+		t.Fatal("signed with no verdict")
+	}
+	must(t, x.r.GuardRun(ctx))
+	g.jump(t, 31*time.Second)
+	must(t, x.r.GuardRun(ctx))
+	must(t, x.r.SlowRun(ctx))
+	f, _, err := x.pub.GetCert(cert.Mint, keysOf[0])
+	must(t, err)
+	if a := signer(); a != key.Address() || common.HexToAddress(f.Signer) != key.Address() {
+		t.Fatalf("signed by %s, the file says %s", a, f.Signer)
+	}
+}
+
 // A file under the own name and a former key of the record is not a lost store; one of a stranger's key is.
 func TestFilesOfAFormerKeyAreNoMisfit(t *testing.T) {
 	t.Parallel()

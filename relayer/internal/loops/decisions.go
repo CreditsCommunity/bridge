@@ -286,7 +286,8 @@ func (e *Env) decide(ctx context.Context, b *govBook, it *govItem, checks *int) 
 	if !allowed {
 		return nil
 	}
-	if !e.WatchdogOK && !e.CanSign(cert.Decision, e.lowersRiskNow(ctx, d)) {
+	lowering := !e.WatchdogOK && e.lowersRiskNow(ctx, d)
+	if !e.CanSign(cert.Decision, lowering) {
 		return nil
 	}
 	if err := e.expiredDecision(ctx, f, d); err != nil {
@@ -296,7 +297,11 @@ func (e *Env) decide(ctx context.Context, b *govBook, it *govItem, checks *int) 
 	if !ok {
 		return nil
 	}
-	err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: d.Targets})
+	signing := ctx
+	if lowering {
+		signing = pipeline.WithLowering(ctx)
+	}
+	err = e.Pipe.Sign(signing, pipeline.Item{Fact: f, Seq: seq, Targets: d.Targets})
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		e.alarm(AlarmCertConflict, "proposalId", d.ProposalID, "error", err)

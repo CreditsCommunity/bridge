@@ -1,0 +1,39 @@
+package loops
+
+// What a signature is for: the relayer's gate judges by it (spec 7.5, "The money lane and its gate"). A Signer that
+// is asked without one signs only under a watchdog that passed.
+
+// Purpose says what a signature asked of Env.Signer is for.
+type Purpose uint8
+
+const (
+	// ForNothing says nothing: a watchdog that passed is needed.
+	ForNothing Purpose = iota
+	// ForClaim is the vault's Claim: USDC leaves with it, so the watchdog must have passed and the release
+	// conditions hold (ReleaseAllowed).
+	ForClaim
+	// ForSignerSet is the vault's signer set, signed whatever the watchdog says.
+	ForSignerSet
+	// ForLowering is a message the step has judged to lower risk.
+	ForLowering
+	// ForWitness is this relayer's signature of a Mint that is minted already: it can mint nothing (spec 7.3 step 5).
+	ForWitness
+	// ForOperator is what the operator's own command signs.
+	ForOperator
+	// ForBootstrap is what the first wave signs, which has no watchdog.
+	ForBootstrap
+)
+
+// PurposeSigner is a Signer that is told what a signature is for.
+type PurposeSigner interface {
+	Signer
+	For(Purpose) Signer
+}
+
+// SignerFor is e.Signer asked for p.
+func (e *Env) SignerFor(p Purpose) Signer {
+	if s, ok := e.Signer.(PurposeSigner); ok {
+		return s.For(p)
+	}
+	return e.Signer
+}

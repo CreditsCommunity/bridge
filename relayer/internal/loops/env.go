@@ -161,6 +161,10 @@ type Env struct {
 	Peers     publish.PeerFetcher
 	// Signer makes the signatures of certificates, claims and vault updates; in a relayer it asks the gate.
 	Signer Signer
+	// Bind, when set, is ctx for a signature of the pipeline made outside a step (an operator's command).
+	Bind func(context.Context) context.Context
+	// Seen is the head as the node gave it at the last Rehead; Health vouches for no block above the verdict's.
+	Seen credits.Health
 	// Pauser signs the vault's Pause, which follows a revocation at once and so asks no gate; nil: Signer.
 	Pauser Signer
 	Clock  clock.Clock

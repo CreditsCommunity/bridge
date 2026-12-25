@@ -112,6 +112,20 @@ type Binder interface {
 	Bind(ctx context.Context, t cert.Type) Signer
 }
 
+type loweringKey struct{}
+
+// WithLowering says that the step that signs under ctx has judged the certificate to lower risk: a Decision, a
+// Slashed or a FalseClaim is then signed while the watchdog fails. What signs stored records again never says so.
+func WithLowering(ctx context.Context) context.Context {
+	return context.WithValue(ctx, loweringKey{}, true)
+}
+
+// Lowering is whether ctx says so.
+func Lowering(ctx context.Context) bool {
+	b, _ := ctx.Value(loweringKey{}).(bool)
+	return b
+}
+
 func (p *Pipeline) signer(ctx context.Context, t cert.Type) Signer {
 	if b, ok := p.d.Signer.(Binder); ok {
 		return b.Bind(ctx, t)
@@ -1071,16 +1085,22 @@ func (p *Pipeline) Resend(ctx context.Context, channel string, keys []string) (i
 		}
 	}
 	n := 0
+	var errs []error // one key that is not sent does not hold the others back
 	for _, key := range slices.Compact(slices.Clone(keys)) {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		again, err := p.resend(ctx, channel, id{ty, key}, targets, match)
 		if err != nil {
-			return n, err
+			errs = append(errs, err)
+			continue
 		}
 		if again {
 			n++
 		}
 	}
-	return n, nil
+	return n, errors.Join(errs...)
 }
 
 func (p *Pipeline) resend(ctx context.Context, channel string, k id, targets []cert.Target,

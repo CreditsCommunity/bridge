@@ -123,10 +123,19 @@ func (r *Relayer) requeue(ctx context.Context) {
 	defer cancel()
 	e := r.newEnv("requeue", r.d.Ten)
 	src, id := r.latest.Load().env, uint64(0)
-	if v, ok := r.gate.last(); ok {
-		src, id = v.env, v.id
+	before, live := r.gate.last()
+	if live {
+		src, id = before.env, before.id
 	}
 	r.adopt(e, src, id)
+	// the depth and the health are of a reading of its own: the verdict's belongs to the guard's watch, whose next run
+	// moves it on
+	if live {
+		if err := e.Rehead(ctx, src.Health.Head); err != nil {
+			r.log.Warn("the node's head is not read, nothing is signed", "error", err)
+		}
+		r.revokeIfBack(before, e.Seen)
+	}
 	unpublished := r.unpublished
 	r.unpublished = nil
 	for _, w := range unpublished {
@@ -228,7 +237,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 	if v, ok := r.gate.last(); ok {
 		under = v.id
 	}
-	e.Signer = envSigner{r, e, under}
+	e.Signer = envSigner{r: r, e: e, id: under}
 	e.Rotated = len(r.former) > 0
 	errValues := e.Refresh(ctx)
 	if errValues != nil {
@@ -254,6 +263,16 @@ func (r *Relayer) recover(ctx context.Context) error {
 		return fmt.Errorf("relayer: own posts in Registry: %w", errPosts)
 	}
 
+	// signed with the values of the verdict it is signed under, and the depth of the reading just made
+	signing := e
+	if v, ok := r.gate.last(); ok && errValues == nil {
+		signing = r.newEnv("recover", r.d.GuardTen)
+		under = v.id
+		r.adopt(signing, v.env, under)
+		signing.AdoptReading(e)
+		signing.Rotated = e.Rotated
+	}
+
 	if !r.restored {
 		// which copies hold a former key is in the values: without them Restore would withdraw its signatures
 		// (review night N-2)
@@ -261,7 +280,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 			return fmt.Errorf("relayer: values, needed after a rotation: %w", errValues)
 		}
 		r.took.Store(false) // it queues all that is in the store
-		if err := r.pipe.Restore(withStamp(whole, under, e)); err != nil {
+		if err := r.pipe.Restore(withStamp(whole, under, signing)); err != nil {
 			if !onlyLater(err) {
 				return fmt.Errorf("relayer: %w", err)
 			}
@@ -286,7 +305,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 	}
 	slices.Sort(unpaid)
 	for _, id := range slices.Compact(unpaid) {
-		if err := r.republish(ctx, e, id); err != nil {
+		if err := r.republish(ctx, signing, id); err != nil {
 			return fmt.Errorf("relayer: %w", err)
 		}
 	}

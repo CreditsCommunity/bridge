@@ -1,11 +1,14 @@
 package loops_test
 
 import (
+	"encoding/json"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
@@ -97,5 +100,53 @@ func TestMigrationClaimAsksTheVerdictInForce(t *testing.T) {
 				t.Fatalf("%d sent: %s", len(rec.sent), c.W.LastRefusal())
 			}
 		})
+	}
+}
+
+// The health of the verdict in force is not asked: it is that of the guard's watch, which the guard's next run moves
+// on. The step's own reading is what says that the node is in sync and the facts are deep (review of R2, I-3).
+func TestAQueuePaymentIsSentWhileTheGuardReadsAgain(t *testing.T) {
+	t.Parallel()
+	c := newQueueCluster(t)
+	c.waiting(t)
+	c.jump(t, 25*time.Hour)
+	for _, e := range c.Envs {
+		current(e, func(x *loops.Env) { x.Health = credits.Health{} })
+	}
+	for range 12 {
+		for _, e := range c.Envs {
+			c.step(t, e)
+		}
+		c.jump(t, 30*time.Second)
+	}
+	c.pays(t, 1)
+}
+
+// An entry set aside that is not sent because no verdict allows it has had no attempt: its wait stays.
+func TestARefusedPaymentDoesNotDoubleTheWait(t *testing.T) {
+	t.Parallel()
+	c := newQueueCluster(t)
+	c.aside(t)
+	c.W.SetBlacklisted(recipient(2), false)
+	e := c.Envs[0]
+	waits := func() (out []int64) {
+		raw, ok, err := e.Store.Report("queue/book")
+		must(t, err)
+		var book struct {
+			Open map[uint64]struct{ Wait int64 }
+		}
+		if ok {
+			must(t, json.Unmarshal(raw, &book))
+		}
+		for _, x := range book.Open {
+			out = append(out, x.Wait)
+		}
+		return out
+	}
+	before := waits()
+	current(e, nil)
+	c.run(t, 40*time.Hour, 30*time.Minute, e)
+	if got := waits(); !slices.Equal(got, before) || len(before) != 1 || before[0] == 0 {
+		t.Fatal("waits", before, "then", got)
 	}
 }

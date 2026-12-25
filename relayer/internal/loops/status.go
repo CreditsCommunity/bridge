@@ -248,7 +248,11 @@ func (e *Env) signDue(ctx context.Context, b *factBook) error {
 			delete(b.Pending, k)
 			continue
 		}
-		switch err := e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: p.Head}); {
+		signing := ctx
+		if lowering {
+			signing = pipeline.WithLowering(ctx)
+		}
+		switch err := e.Pipe.Sign(signing, pipeline.Item{Fact: f, Seq: p.Head}); {
 		case errors.Is(err, store.ErrConflict):
 			e.alarm(AlarmCertConflict, "type", p.Type.Name(), "key", f.Key(), "error", err)
 		case errors.Is(err, pipeline.ErrQueueFull):

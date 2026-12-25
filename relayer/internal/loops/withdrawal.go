@@ -47,16 +47,24 @@ var falseClaimTo = common.Address{19: 0xfc}
 // errWait ends a step without an error: this id and the later ones wait.
 var errWait = errors.New("loops: wait")
 
-// mayRelease is what every step that lets USDC leave the vault requires: the node in sync with no uncertain block, the
-// watchdog clean, no suspicion of it open, Token not fully paused, no mint mismatch and the relayer not withheld.
+// mayRelease is what every step that lets USDC leave the vault requires: the node in sync with no uncertain block, and
+// what ReleaseAllowed says.
 func (e *Env) mayRelease() bool {
 	_, deep := e.deepSeq()
-	return deep && e.WatchdogOK && !e.openSuspicion && e.View.TokenPause.Kind != tokenPauseFull &&
+	return deep && e.ReleaseAllowed()
+}
+
+// ReleaseAllowed is the part of it the verdict says: the watchdog passed, no suspicion is open, Token is not fully
+// paused and Mint is not in mismatch.
+func (e *Env) ReleaseAllowed() bool {
+	return e.WatchdogOK && !e.openSuspicion && e.View.TokenPause.Kind != tokenPauseFull &&
 		e.View.MintMismatch == nil && !e.withheldAll()
 }
 
-// releaseNow is mayRelease asked right before USDC is sent: of the step's own values, and again of the verdict in
-// force at this moment, which may be a newer one than the step began with. With none in force, nothing is sent.
+// releaseNow is asked right before USDC is sent: mayRelease of the step's own values, and again ReleaseAllowed of the
+// verdict in force at this moment, which may be a newer one than the step began with. With none in force, nothing is
+// sent. Depth and the node's health are the step's own reading: the verdict's belongs to the guard's watch, which
+// its next run moves on.
 func (e *Env) releaseNow() bool {
 	if !e.verdictOK() || !e.mayRelease() {
 		return false
@@ -70,7 +78,7 @@ func (e *Env) releaseNow() bool {
 	}
 	x := *e
 	x.Adopt(current)
-	return x.mayRelease()
+	return x.ReleaseAllowed()
 }
 
 // WithdrawalStep signs the vault Claim of each of Custody's withdrawal records (spec 7.4): only of a record that is
@@ -709,7 +717,7 @@ func (e *Env) publishClaim(c eip712.Claim, seq int64, blockHash []byte, record b
 	} else if _, isFalse := accepted[c.WithdrawalID]; isFalse {
 		return nil
 	}
-	sig, err := e.Signer.SignDigest(e.claimDigest(c))
+	sig, err := e.SignerFor(ForClaim).SignDigest(e.claimDigest(c))
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}

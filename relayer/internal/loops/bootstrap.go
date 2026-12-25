@@ -376,7 +376,7 @@ func (e *Env) signBootstrap(ctx context.Context, st *bootState, applicants []con
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	sig, err := signFact(e.Store, e.Signer, e.Cfg.Polygon.ChainID, e.bridge(), vaultAddress(e), f, e.View.NowMs)
+	sig, err := signFact(e.Store, e.SignerFor(ForBootstrap), e.Cfg.Polygon.ChainID, e.bridge(), vaultAddress(e), f, e.View.NowMs)
 	if err != nil {
 		return err
 	}

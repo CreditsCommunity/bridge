@@ -697,7 +697,7 @@ func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, sig
 		return fmt.Errorf("loops: set %d: %w", n, err)
 	}
 	digest := cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e))
-	_, err = e.ownVaultSig(vaultSignerSet, n, rec.Hash, digest, stored)
+	_, err = e.ownVaultSig(vaultSignerSet, n, rec.Hash, digest, stored, ForSignerSet)
 	return err
 }
 

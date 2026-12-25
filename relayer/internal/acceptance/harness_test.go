@@ -34,6 +34,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
@@ -77,15 +78,27 @@ type options struct {
 	// noGenesisFile: the relayers start with new stores after the genesis, without its file. By default each relayer
 	// of set 0 has a store from before the genesis, which it signed, as in production.
 	noGenesisFile bool
+	genesisByHand bool // as cluster's
+	// wire changes what a starting process is wired from (the stress tests: chaos_test.go).
+	wire func(*node, *relayer.Deps)
+	// noPrime: a restarted relayer has not seen the blocks made while it was away, as in production.
+	noPrime bool
+	// runSpares: the identities in no set run a relayer too (they apply to be members later).
+	runSpares bool
 }
 
 type cluster struct {
+	wire    func(*node, *relayer.Deps)
+	noPrime bool
 	// founders is how many of the identities the configuration names as founders.
 	founders      int
 	t             *testing.T
 	W             *sim.World
 	N             []*node
 	noGenesisFile bool
+	// genesisByHand puts the genesis file where every relayer that starts looks for it: until S2-4 is repaired one that
+	// did not sign it never has it.
+	genesisByHand bool
 }
 
 type node struct {
@@ -107,8 +120,13 @@ func newCluster(t *testing.T, o options) *cluster {
 	if o.Relayers == 0 {
 		o.Relayers = 7
 	}
-	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, founders: o.Relayers}
-	for i := range o.Relayers {
+	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, genesisByHand: o.genesisByHand, founders: o.Relayers,
+		wire: o.wire, noPrime: o.noPrime}
+	n := o.Relayers
+	if o.runSpares {
+		n += o.Spares
+	}
+	for i := range n {
 		x := &node{i: i, c: c, dir: t.TempDir(), faults: o.faults[i], logs: &logBuffer{}}
 		c.N = append(c.N, x)
 		x.start()
@@ -164,18 +182,25 @@ func (x *node) start() {
 	st, err := store.Open(file, store.Identity{ChainID: w.ChainID(),
 		Vault: w.VaultAddress(), Registry: w.Bridge(), NodeWallet: id.NodeWallet})
 	must(t, err)
-	must(t, w.PrimeStore(st, watched))
+	if fresh || !x.c.noPrime {
+		must(t, w.PrimeStore(st, watched))
+	}
 	cfg := x.config()
 	pub, err := publish.New(cfg.Publish.Dir, w.ChainID(), w.Bridge())
 	must(t, err)
 	if fresh && !x.c.noGenesisFile {
 		x.genesisSign(st, pub)
 	}
+	if x.c.genesisByHand {
+		if _, ok, err := pub.GetCert(cert.Genesis, "0"); err != nil || !ok {
+			x.c.putGenesis(pub, x.i)
+		}
+	}
 	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
 	must(t, err)
 	peers := clusterPeers{x.c}
 	w.Restart(x.i)
-	r, err := relayer.New(relayer.Deps{
+	deps := relayer.Deps{
 		DialRemote: func(string) credits.Chain { return w.Chain() },
 		Cfg:        cfg, Store: st, Pub: pub, Peers: peers, Own: peers, Ten: w.Ten(x.i), Chain: w.Chain(),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(x.i), NodeWallet: id.NodeWallet,
@@ -183,7 +208,11 @@ func (x *node) start() {
 		Log: slog.New(slog.NewTextHandler(x.logs, &slog.HandlerOptions{Level: slog.LevelWarn})),
 		// no deadline of a step fires: a cycle waits for every step, so a run is the same on a loaded machine
 		After: func(time.Duration) <-chan time.Time { return nil },
-	})
+	}
+	if x.c.wire != nil {
+		x.c.wire(x, &deps)
+	}
+	r, err := relayer.New(deps)
 	must(t, err)
 	x.st, x.pub, x.r, x.up = st, pub, r, true
 }
@@ -407,6 +436,9 @@ func (c *cluster) claimFiles(id uint64) (out []publish.ClaimFile) {
 func (c *cluster) pay(id uint64) error {
 	c.t.Helper()
 	files := c.claimFiles(id)
+	// as the claim page does: only the signatures of the vault's present set
+	set := c.W.VaultSigners()
+	files = slices.DeleteFunc(files, func(f publish.ClaimFile) bool { return !set[common.HexToAddress(f.Signer)] })
 	if len(files) == 0 {
 		return errors.New("no claim is published")
 	}
@@ -441,13 +473,8 @@ func (c *cluster) do(i int, op control.Op) control.Result {
 	must(c.t, err)
 	var sig []byte
 	if len(p.TypedData) > 0 {
-		var td apitypes.TypedData
-		must(c.t, json.Unmarshal(p.TypedData, &td))
-		hash, _, err := apitypes.TypedDataAndHash(td)
+		sig, err = signTyped(c.W.Identities[i].Wallet, p.TypedData)
 		must(c.t, err)
-		signed, err := c.W.Identities[i].Wallet.SignDigest([32]byte(hash))
-		must(c.t, err)
-		sig = signed[:]
 	}
 	r, err := s.Execute(ctx, p.ID, sig)
 	must(c.t, err)
@@ -455,6 +482,20 @@ func (c *cluster) do(i int, op control.Op) control.Result {
 		c.t.Fatalf("relayer %d, %s: refused %+v (%s)", i, op.Kind, r.Refusal, c.W.LastRefusal())
 	}
 	return r
+}
+
+// signTyped is the signature of k, as a wallet's, over the typed data.
+func signTyped(k *keys.ECKey, data []byte) ([]byte, error) {
+	var td apitypes.TypedData
+	if err := json.Unmarshal(data, &td); err != nil {
+		return nil, err
+	}
+	hash, _, err := apitypes.TypedDataAndHash(td)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := k.SignDigest([32]byte(hash))
+	return sig[:], err
 }
 
 // slashByHand proves a claim that relayer of signed for a payment Custody never recorded and relays its FalseClaim

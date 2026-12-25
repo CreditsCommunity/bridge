@@ -54,15 +54,19 @@ func (v *mintView) Mint(_ context.Context, f cert.Fact, sigs [][65]byte) error {
 	}
 	defer v.lock()()
 	answer := ""
-	err = v.send("mint", args, func(c *callCtx, m model) {
+	err = v.sendThen("mint", args, func(c *callCtx, m model) {
 		if v.w.dropped("mints", f.Key()) {
 			answer = "applied"
 			return
 		}
 		m.(*mintModel).mint(c, f, sigs)
 		answer, c.answer = "applied", "applied"
+	}, func(err error) {
+		if err != nil {
+			answer = ""
+		}
+		v.w.logRelay(f, cert.TargetMint, v.i, answer, err)
 	})
-	v.w.logRelay(f, cert.TargetMint, v.i, answer, err)
 	return err
 }
 

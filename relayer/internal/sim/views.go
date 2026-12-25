@@ -225,20 +225,53 @@ func (v *contractView) me() [32]byte { return v.w.Identities[v.i].NodeWallet }
 
 func (v *contractView) lock() func() {
 	v.w.mu.Lock()
-	return v.w.mu.Unlock
+	leave := v.w.enter(v.i)
+	return func() { leave(); v.w.mu.Unlock() }
 }
 
-// send is one call of v's identity. With the OutcomeUnknown knob the call lands and the answer is lost.
+// send is one call of v's identity. With the OutcomeUnknown knob the call lands and the answer is lost; SetFate says
+// more.
 func (v *contractView) send(method string, params []*general.Variant, fn func(c *callCtx, m model)) error {
-	lost := v.w.unknown[v.i] > 0
-	if lost {
-		v.w.unknown[v.i]--
+	return v.sendThen(method, params, fn, func(error) {})
+}
+
+// sendThen is send; then runs with the contract's own answer when the call is applied, which may be later, or never.
+func (v *contractView) sendThen(method string, params []*general.Variant, fn func(c *callCtx, m model),
+	then func(error)) error {
+	w := v.w
+	defer w.live(v.i)()
+	exec := func() error {
+		err := w.exec(v.t, v.me(), txInfo{method: method, params: params}, fn)
+		then(err)
+		return err
 	}
-	err := v.w.exec(v.t, v.me(), txInfo{method: method, params: params}, fn)
-	if lost {
-		return fmt.Errorf("%w: simulated", credits.ErrOutcomeUnknown)
+	unknown := fmt.Errorf("%w: simulated", credits.ErrOutcomeUnknown)
+	fate := Fate{}
+	if w.unknown[v.i] > 0 {
+		w.unknown[v.i]--
+		fate.Kind = LandUnknown
+	} else if w.fate != nil {
+		fate = w.fate(v.i, method)
 	}
-	return err
+	switch fate.Kind {
+	case LandUnknown:
+		_ = exec()
+		return unknown
+	case Lose:
+		return unknown
+	case RefuseUnsent:
+		return errors.New("sim: the node did not take the transaction")
+	case Late:
+		w.late = append(w.late, lateTx{w.Clock.Now().Add(fate.After), func() { _ = exec() }})
+		return unknown
+	case LandTwice:
+		err := exec()
+		if method == "relay" || method == "mint" {
+			_ = exec()
+		}
+		return err
+	}
+	return exec()
 }
 
 func sigsArg(sigs [][65]byte) (*general.Variant, error) {
@@ -267,14 +300,18 @@ func (v *contractView) Relay(ctx context.Context, s cert.Signed) (contracts.Rela
 	params := []*general.Variant{credits.VString(f.Type.Name()), credits.VString(f.FieldsText()),
 		credits.VString(f.Payload), sigs}
 	var answer string
-	err = v.send("relay", params, func(c *callCtx, m model) {
+	err = v.sendThen("relay", params, func(c *callCtx, m model) {
 		if v.w.dropped(channelOf(v.t, f), f.Key()) {
 			answer = "applied"
 			return
 		}
 		answer = relayOn(c, m, f, s.Sigs)
+	}, func(err error) {
+		if err != nil {
+			answer = ""
+		}
+		v.w.logRelay(f, v.t, v.i, answer, err)
 	})
-	v.w.logRelay(f, v.t, v.i, answer, err)
 	if err != nil {
 		return contracts.RelayResult{}, err
 	}
@@ -304,7 +341,10 @@ func certDoneAnswer(s string) (contracts.CertDone, error) {
 }
 
 // CertDone implements contracts.Common.
-func (v *contractView) CertDone(_ context.Context, t cert.Type, key string) (out contracts.CertDone, err error) {
+func (v *contractView) CertDone(ctx context.Context, t cert.Type, key string) (out contracts.CertDone, err error) {
+	if err := ctx.Err(); err != nil { // as the client of a node answers
+		return out, err
+	}
 	defer v.lock()()
 	defer func() {
 		if p := recover(); p != nil {
@@ -361,7 +401,10 @@ func (v *contractView) Params(context.Context) (map[string]string, error) {
 }
 
 // Time implements contracts.Common.
-func (v *contractView) Time(context.Context) (int64, error) { return v.w.NowMs(), nil }
+func (v *contractView) Time(context.Context) (int64, error) {
+	defer v.lock()()
+	return v.w.headTimeMs(), nil
+}
 
 // StateRaw implements contracts.Common.
 func (v *contractView) StateRaw(context.Context) (string, error) {

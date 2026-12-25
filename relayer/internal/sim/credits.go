@@ -19,7 +19,11 @@ import (
 const creditsBase = int64(1_000_000) // the head at Start
 
 func (w *World) headSeq() int64 {
-	d := w.Clock.Now().Sub(w.start)
+	now := w.Clock.Now()
+	if w.frozen != nil {
+		now = *w.frozen
+	}
+	d := now.Sub(w.start)
 	n := int64(d / w.opts.CreditsBlock)
 	if d < 0 && d%w.opts.CreditsBlock != 0 {
 		n--
@@ -81,12 +85,16 @@ func (c chain) Block(_ context.Context, seq int64) (credits.Block, error) {
 func (c chain) Blocks(_ context.Context, from int64, limit int) ([]credits.Block, error) {
 	c.w.mu.Lock()
 	defer c.w.mu.Unlock()
+	return c.w.blocks(from, limit)
+}
+
+func (w *World) blocks(from int64, limit int) ([]credits.Block, error) {
 	if from < 0 || limit <= 0 || limit > 100 {
 		return nil, fmt.Errorf("sim: blocks from %d, limit %d", from, limit)
 	}
 	var out []credits.Block
-	for seq := min(from, c.w.headSeq()); seq >= 0 && len(out) < limit; seq-- {
-		out = append(out, c.w.block(seq))
+	for seq := min(from, w.headSeq()); seq >= 0 && len(out) < limit; seq-- {
+		out = append(out, w.block(seq))
 	}
 	return out, nil
 }
@@ -120,10 +128,14 @@ func (c chain) Balance(_ context.Context, wallet [32]byte) (units.CS, error) {
 func (c chain) ContractTxs(_ context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
 	c.w.mu.Lock()
 	defer c.w.mu.Unlock()
+	return c.w.contractTxs(contract, offset, limit)
+}
+
+func (w *World) contractTxs(contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
 	if offset < 0 || limit <= 0 || limit > 100 {
 		return nil, fmt.Errorf("sim: transactions from %d, limit %d", offset, limit)
 	}
-	all, head := c.w.txs[contract], c.w.headSeq()
+	all, head := w.txs[contract], w.headSeq()
 	var out []credits.ContractTx
 	skip := offset
 	for i := len(all) - 1; i >= 0 && int64(len(out)) < limit; i-- {

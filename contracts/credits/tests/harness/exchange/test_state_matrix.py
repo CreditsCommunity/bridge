@@ -18,6 +18,7 @@ def test_unlinked_relay_genesis_only(deploy, clock):
     c.fails(S1, "cancelAsk", cm.L(1), prefix="state")
     c.fails(S1, "claimCs", prefix="amount")                         # open: nothing to deliver
     c.fails(S1, "deliverCs", cm.S(cm.b58(S1)), prefix="amount")
+    c.ok(S1, "register")                                            # open: the lazy work only
     g = clock.now // DAY
     for t, v, p in (("ExchangeCredit", [0, 0, BUYER, 1, 0], ""), ("BandDay", [g + 1, 50_000, 47_500, 60_000], ""),
                     ("Payout", [0, 0, None], f"{cm.b58(BUYER)}:1")):
@@ -41,4 +42,29 @@ def test_normal_every_method_open_no_pause_no_block(deploy, clock):
     x.c.fails(BUYER, "deliverCs", cm.S(cm.b58(S1)), prefix="amount")
     for m in ("pause", "approveUnpause", "block"):
         assert not x.c.call(S1, m)["ok"], f"Exchange has no {m}"
+    x.i4()
+
+
+def test_register_runs_the_lazy_work_and_nothing_else(deploy, clock):
+    """`register()` by anyone takes the hourly snapshot of an hour nobody called Exchange in (the call a relayer makes
+    when a replay of the debits waits for a later snapshot), once an hour however often it is called, by a wallet that
+    holds nothing, and changes nothing else."""
+    x = xenv.audit(xenv.setup(deploy, clock))
+    assert x.ask(S1, "100", "0.05") == "ask 1"
+    stranger = cm.key("x-stranger")
+    last = lambda: x.c.get("getSnapshot").split("\n")[-1].split("|")[0]
+    clock.advance(hours=1)
+    hour = str(clock.now // 3_600_000)
+    assert last() != hour
+    x.c.ok(stranger, "register")
+    assert last() == hour
+    snap, accounts, market = x.c.get("getSnapshot"), x.c.get("getAccounts"), x.c.get("getMarket")
+    state = x.c.contract.state
+    for _ in range(3):                                              # as often as he likes: nothing more
+        x.c.ok(stranger, "register")
+    assert (x.c.get("getSnapshot"), x.c.get("getAccounts"), x.c.get("getMarket")) == (snap, accounts, market)
+    assert x.c.contract.state == state
+    clock.advance(hours=1)
+    x.c.ok(stranger, "register")
+    assert last() == str(clock.now // 3_600_000) != hour
     x.i4()

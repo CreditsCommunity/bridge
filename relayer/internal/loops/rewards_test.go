@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/mr-tron/base58"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -777,6 +778,74 @@ func TestPausedTokenIsCalledOnlyForTheHourlySnapshot(t *testing.T) {
 	}
 	if calls == 0 {
 		t.Fatal("no call in two paused hours")
+	}
+}
+
+type waitingRecords struct {
+	loops.Records
+	waits *bool
+}
+
+func (w waitingRecords) AwaitsSnapshot(src archive.Source) bool {
+	return *w.waits && src == archive.Debits
+}
+
+type countedExchange struct {
+	contracts.Exchange
+	calls *int
+}
+
+func (x countedExchange) Register(ctx context.Context) error {
+	*x.calls++
+	return x.Exchange.Register(ctx)
+}
+
+// Exchange has no hourly call of its own. When a replay of its debits waits for a snapshot of a later hour, a relayer
+// calls its register() once in an hour that has no snapshot; never otherwise.
+func TestExchangeIsWokenOnlyWhenAReplayOfItsDebitsWaitsForASnapshot(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	calls, waits := 0, false
+	e.L.Ten.Exchange = countedExchange{e.Ten.Exchange, &calls}
+	e.L.Records = waitingRecords{e.L.Records, &waits}
+	advanceTo(t, c.W, 0, 3*time.Hour+time.Second)
+	hourOfSnapshot := func() uint64 {
+		snaps, err := e.Ten.Exchange.Snapshot(ctx)
+		must(t, err)
+		if len(snaps) == 0 {
+			return 0
+		}
+		return snaps[len(snaps)-1].Period
+	}
+	steps := func() {
+		for range 4 {
+			e.freshEpoch(t)
+			must(t, loops.ExchangeWakeStep(ctx, e.L))
+			c.W.Advance(121 * time.Second)
+		}
+	}
+	steps()
+	if calls != 0 {
+		t.Fatalf("%d calls with no replay waiting", calls)
+	}
+	c.W.Advance(time.Hour - 484*time.Second)
+	waits = true
+	for hour := range 2 {
+		before := calls
+		had := hourOfSnapshot() == uint64(c.W.NowMs())/3_600_000
+		steps()
+		want := 1
+		if had {
+			want = 0
+		}
+		if calls-before != want || hourOfSnapshot() != uint64(c.W.NowMs())/3_600_000 {
+			t.Fatalf("hour %d: %d calls, want %d; snapshot of hour %d", hour, calls-before, want, hourOfSnapshot())
+		}
+		c.W.Advance(time.Hour - 484*time.Second)
+	}
+	if calls == 0 {
+		t.Fatal("Exchange was never called")
 	}
 }
 

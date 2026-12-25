@@ -1973,6 +1973,10 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
 - **Bids** (revision 8 `placeBid`, `payable` `sell`, `claimOrder`) are **not in this revision's Exchange**
   (Q1, decided 2026-12-11): with bids Exchange is about 78 KB. A separate bids contract can be added later
   without changing the others except Token's credit kinds.
+- `register()`, by anyone and in every state, runs the lazy work ([§5.2](#52-rules-common-to-the-ten-contracts): the
+  hourly snapshot, the epoch roll) and nothing else, as Token's. Users make debits without any relayer, and a replay
+  of the debits is confirmed only by a snapshot of a later hour: a relayer calls it, at most once an hour, when such
+  a replay waits and the hour has no snapshot.
 - CS leave through `deliverCs(wallet)` and `claimCs()` as revision 8 §5.6, always to the claim's own wallet,
   with the built full-claim-table rules, plus (N8, P4, R4): a claim is **untouched** while nothing was credited to
   it and no delivery succeeded since its last change; relayers deliver **every** claim untouched for 30 days, up
@@ -2314,7 +2318,7 @@ The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-
 
 Every contract except Registry is `Unlinked` until the genesis certificate, then `Normal`; Registry goes
 `Bootstrap` → `AwaitingVault` → `Normal` ([§5.14](#514-bootstrap-and-genesis)). `blocked` is a flag on top
-of `Normal`. Getters, `relay`, `deliverCs`/`claimCs` and `post` are open in every state.
+of `Normal`. Getters, `relay`, `deliverCs`/`claimCs`, Exchange's `register` and `post` are open in every state.
 
 **Before `Normal`.**
 
@@ -2343,7 +2347,7 @@ of `Normal`. Getters, `relay`, `deliverCs`/`claimCs` and `post` are open in ever
 | Bonds `payable` `bond`, `bindBond` | yes | — | — | no |
 | Bonds `bindUpdate`, `lockBond`, `leaveBond`, `slashUnbound`, `appeal`, `returnSlash`, applied `FalseClaim`, `BondClear` | yes | — | — | yes |
 | Bonds `withdrawBond`, `withdrawBondDeposit`, `releaseExcessBond`, `payReserve` | yes | — | — | yes (end-of-life rule for bonds: a member at the block needs an applied `bondRelease`, §5.6.5) |
-| Exchange `payable` `ask`, `cancelAsk`, `deliverCs`, `claimCs` | yes | — | — | yes |
+| Exchange `payable` `ask`, `cancelAsk`, `deliverCs`, `claimCs`, `register` | yes | — | — | yes |
 | Exchange applied `ExchangeCredit`, `BandDay`, `Payout` | yes | — | — | yes |
 | Registry `applyRelayer`, `activate` | yes | — | — | no |
 | Registry `leave` | yes | — | — | yes (end-of-life rule in Bonds) |
@@ -3078,6 +3082,11 @@ alone ([§3.3](#33-what-is-not-protected) item 39).
 - **Start.** From the deploy, or from the relayer's own checkpoint of the replayed state (every 1,000 transactions).
   A checkpoint is accepted only if its snapshot words equal the contract's hourly snapshot of that hour
   ([§7.6](#76-state-digests)), which the digest already makes common to the relayers.
+- **Confirmation.** A replayed record is certified only once a snapshot of the contract of a later hour equals the
+  replayed state's, and a contract takes its snapshot at its first call of an hour. Token and Exchange have
+  `register()` for an hour without a call ([§5.5.2](#552-ledger-holders-and-the-exchange-account), [§5.7](#57-exchange)).
+  - Mint has no such call: its orders are made by relayers' own calls, so a replay of Mint waits for the next mint or relay; more than 1,024 mints in one hour followed by none is not reachable in practice.
+  - Custody has no such call: a replay of its false claims waits for Custody's next call; more than 256 false claims in one hour followed by no call is not reachable in practice.
 - **Disagreement.** A replayed record that differs from the source's kept records, from a snapshot or from an
   archived copy of its own is the critical alarm `rebuild-mismatch`; nothing is certified from it. A **peer's** copy that differs
   is refused with an alarm and the replay stands (revision 9.12): the own node confirms the replay, and a peer could otherwise

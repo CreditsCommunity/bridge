@@ -1336,6 +1336,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `cancelAsk(long id)` | `void` | by its owner, in every state of Normal: its CS are emitted to the caller at once (payOut; below 0.001 CS to the dust), never through a claim (final review I-2). |
 | `deliverCs(String wallet)` | `void` | , by anyone: the wallet's claim in one emitted transfer to the wallet itself. |
 | `claimCs()` | `void` | deliverCs for the caller. |
+| `register()` | `void` | , by anyone, in every state: the lazy work and nothing else (the hourly snapshot, the epoch roll), as Token's. A relayer calls it when a replay of the debits waits for a snapshot of a later hour and nobody calls. |
 | `getState()` | `String` | state\|copyNonce\|asks\|claims\|nextDebitId\|bandDay. |
 | `getBounds()` | `String` | asks\|claims\|debits\|credits (applied kept)\|pots (open epochs)\|pending payout entries, each n/bound. |
 | `getAccounts()` | `String` | Exchange's CS: asksEscrow\|claims\|dust\|pots (§10 I4). |

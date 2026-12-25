@@ -120,6 +120,12 @@ func (v *exchangeView) CsClaimable(_ context.Context, wallet [32]byte) (out unit
 	return out, nil
 }
 
+// Register is the contract's register(): the lazy work and nothing else, open in every state.
+func (v *exchangeView) Register(context.Context) error {
+	defer v.lock()()
+	return v.send("register", nil, func(c *callCtx, x model) { x.begin(c) })
+}
+
 func (v *exchangeView) DeliverCs(_ context.Context, wallet [32]byte) error {
 	defer v.lock()()
 	return v.send("deliverCs", []*general.Variant{credits.VString(b58(wallet))}, func(c *callCtx, x model) {

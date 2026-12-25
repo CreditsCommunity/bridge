@@ -96,6 +96,11 @@ type Records interface {
 	Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error)
 }
 
+// SnapshotWaiter is a Records that tells when a replay of a source waits for a snapshot of a later hour.
+type SnapshotWaiter interface {
+	AwaitsSnapshot(src archive.Source) bool
+}
+
 var _ StoreAPI = (*store.Store)(nil)
 
 // SelfInfo is who this relayer is.

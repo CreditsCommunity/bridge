@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/mr-tron/base58"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -1114,4 +1115,55 @@ func SliceStep(ctx context.Context, e *Env) error {
 	// nothing was sent: it does not count
 	st.Sends, st.DueMs = st.Sends-1, now
 	return errors.Join(fmt.Errorf("loops: register: %w", err), e.saveState(rwSliceReport, st))
+}
+
+const rwWakeReport = "rewards/exchange-wake"
+
+// ExchangeWakeStep calls Exchange's register(), which takes its hourly snapshot, when a replay of the debits waits for
+// a snapshot of a later hour and the hour has none: users make debits without any relayer, and after more than 512 of
+// them in Exchange's last active hour nothing else would call it (the watchdog needs the debits, so no relay is
+// signed). As SliceStep: after a random delay of 0-120 s, at most once an hour (a lost call again, at most 3 times).
+func ExchangeWakeStep(ctx context.Context, e *Env) error {
+	w, can := e.Records.(SnapshotWaiter)
+	if !can || e.Ten.Exchange == nil || !e.memberOf(cert.TargetExchange) || !e.Health.Synced || e.View.NowMs <= 0 ||
+		!w.AwaitsSnapshot(archive.Debits) {
+		return nil
+	}
+	now := e.View.NowMs
+	hour := uint64(now) / 3_600_000
+	snaps, err := e.Ten.Exchange.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: snapshot of Exchange: %w", err)
+	}
+	if len(snaps) > 0 && snaps[len(snaps)-1].Period >= hour {
+		return nil // the hour has its snapshot: the next replay, or the next hour, tells
+	}
+	var st rwSliceState
+	if err := e.loadState(rwWakeReport, &st); err != nil {
+		return err
+	}
+	if st.Hour != hour || st.DueMs == 0 {
+		st = rwSliceState{Hour: hour, DueMs: now + e.Rand.Int63n(rwSliceDelayMs+1)}
+		if err := e.saveState(rwWakeReport, st); err != nil {
+			return err
+		}
+	}
+	if st.Landed || st.Sends >= rwSliceSends || now < st.DueMs {
+		return nil
+	}
+	st.Sends, st.DueMs = st.Sends+1, now+rwRetryMs
+	if err := e.saveState(rwWakeReport, st); err != nil {
+		return err
+	}
+	err = e.Ten.Exchange.Register(ctx)
+	switch {
+	case err == nil:
+		st.Landed = true
+		return e.saveState(rwWakeReport, st)
+	case errors.Is(err, contracts.ErrRefused), outcomeUnknown(err):
+		e.log().Warn("Exchange's register not confirmed", "error", err)
+		return nil
+	}
+	st.Sends, st.DueMs = st.Sends-1, now
+	return errors.Join(fmt.Errorf("loops: register of Exchange: %w", err), e.saveState(rwWakeReport, st))
 }

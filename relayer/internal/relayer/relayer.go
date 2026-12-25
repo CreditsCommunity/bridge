@@ -249,6 +249,9 @@ type records struct {
 	busy chan struct{}
 }
 
+// AwaitsSnapshot implements loops.SnapshotWaiter.
+func (x records) AwaitsSnapshot(src archive.Source) bool { return x.a.AwaitsSnapshot(src) }
+
 func (x records) Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error) {
 	select {
 	case x.busy <- struct{}{}:
@@ -526,6 +529,7 @@ func (r *Relayer) wire() {
 	plain("SlashUnbound", loops.SlashUnboundStep).every = slashUnboundEvery
 	plain("Deliver", loops.DeliverStep)
 	plain("Slice", loops.SliceStep)
+	plain("ExchangeWake", loops.ExchangeWakeStep)
 }
 
 // ControlEnv is an Env of the values and the verdict of the last cycle for one operator's command (package control).

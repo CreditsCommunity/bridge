@@ -38,6 +38,15 @@ const (
 // errNoSnapshot is an unverified replay that only a later snapshot can confirm.
 var errNoSnapshot = fmt.Errorf("%w: no snapshot of an hour after theirs is known", ErrUnverified)
 
+// AwaitsSnapshot reports that the last replay of src's records ended unconfirmed for want of a snapshot of a later
+// hour: only a call of the contract in a later hour makes one.
+func (a *Archive) AwaitsSnapshot(src Source) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	j := a.jobs[targets[src]]
+	return j != nil && j.src == src && j.over && errors.Is(j.err, errNoSnapshot)
+}
+
 // stands says whether the outcome of j is still the answer. A replay nothing could confirm gives the same until a
 // new snapshot exists, and a contract takes one at its first call of an hour.
 func (a *Archive) stands(j *job) bool {

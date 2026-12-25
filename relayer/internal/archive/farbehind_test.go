@@ -171,4 +171,9 @@ func TestReplayLateNamesTheRecordsAndTheCause(t *testing.T) {
 		!strings.Contains(d, "no snapshot of an hour after theirs") {
 		t.Errorf("%s", d)
 	}
+	// What the loop that calls register() reads: this replay waits for a snapshot, and no other source's does.
+	if !r.a.AwaitsSnapshot(Burns) || r.a.AwaitsSnapshot(Credits) || r.a.AwaitsSnapshot(Debits) {
+		t.Errorf("awaits a snapshot: burns %v, credits %v, debits %v", r.a.AwaitsSnapshot(Burns),
+			r.a.AwaitsSnapshot(Credits), r.a.AwaitsSnapshot(Debits))
+	}
 }

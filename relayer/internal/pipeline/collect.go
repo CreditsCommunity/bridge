@@ -421,6 +421,8 @@ func (p *Pipeline) fetch(ctx context.Context, x *peer) (out fetched) {
 	}
 	// files are the open.json read, by type and key; nil for a type the peer has none of
 	files := map[cert.Type]map[string][]publish.OpenSig{}
+	// full are the types whose file holds as many as one can: the oldest may have been left out of it
+	full := map[cert.Type]bool{}
 	// stopped: nothing more is asked of the peer; what the files already read hold is still taken
 	stopped := false
 	for _, w := range x.want {
@@ -431,7 +433,7 @@ func (p *Pipeline) fetch(ctx context.Context, x *peer) (out fetched) {
 			}
 			list, err := p.d.Peers.Open(budget, x.url, w.k.t)
 			if err == nil {
-				file = map[string][]publish.OpenSig{}
+				file, full[w.k.t] = map[string][]publish.OpenSig{}, len(list) >= publish.MaxOpen
 				for _, s := range list {
 					file[s.Key] = append(file[s.Key], s)
 				}
@@ -444,7 +446,7 @@ func (p *Pipeline) fetch(ctx context.Context, x *peer) (out fetched) {
 				out.sigs = append(out.sigs, peerSig{w.k, sig})
 				continue
 			}
-			if !w.old {
+			if !w.old && !full[w.k.t] {
 				continue
 			}
 		}

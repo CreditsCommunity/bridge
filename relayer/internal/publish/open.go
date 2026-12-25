@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// maxOpen is the most signatures of one open.json. The file is also no larger than a peer reads (maxPeerBody).
-	maxOpen  = 256
+	// MaxOpen is the most signatures of one open.json. The file is also no larger than a peer reads (maxPeerBody).
+	MaxOpen  = 256
 	openName = "open"
 )
 
@@ -37,9 +37,9 @@ type openFile struct {
 	Sigs []json.RawMessage `json:"sigs"`
 }
 
-// entries are the newest maxOpen entries of f that have the format.
+// entries are the newest MaxOpen entries of f that have the format.
 func (f openFile) entries(t cert.Type) []OpenSig {
-	raw := f.Sigs[max(0, len(f.Sigs)-maxOpen):]
+	raw := f.Sigs[max(0, len(f.Sigs)-MaxOpen):]
 	out := make([]OpenSig, 0, len(raw))
 	for _, r := range raw {
 		var s OpenSig
@@ -54,7 +54,7 @@ func openPath(t cert.Type) []string { return []string{"certs", t.Name(), openNam
 
 // PutOpen replaces open.json of type t with sigs, the newest last; the oldest are left out of what does not fit.
 func (p *Publisher) PutOpen(t cert.Type, sigs []OpenSig) error {
-	sigs = sigs[max(0, len(sigs)-maxOpen):]
+	sigs = sigs[max(0, len(sigs)-MaxOpen):]
 	f := openFile{Type: t.Name(), Sigs: []json.RawMessage{}}
 	size := len(`{"type":"","sigs":[]}`) + len(f.Type)
 	first := len(sigs)

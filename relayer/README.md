@@ -735,7 +735,7 @@ relayer's only surface on the network.
   `status.json` and `relayers.json`. Writes are atomic. `certs/<type>/open.json` holds the relayer's signatures of
   that type not yet settled (`key`, `hash`, `sig`), at most 256 and within the 64 KiB a peer reads, the newest last. A
   relayer reads that one file of each peer, and asks for a single file only for a certificate missing from it and
-  signed 30 s ago or more, or from a peer that has no `open.json`.
+  signed 30 s ago or more, or whose peer's file is full (256), or from a peer that has no `open.json`.
 - **Server.** `GET` and `HEAD` only, CORS `*`, no listing. Only these names and, under `/claim/`, the claim page
   (`.html .js .css .svg .png .ico .json`, at most one directory, `vendor/`) are served; never a dotfile, a symlink
   or a file with a second hard link (copy the claim page, do not link it). TLS with `publish.tls_cert` and

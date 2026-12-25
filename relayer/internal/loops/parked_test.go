@@ -8,12 +8,14 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/mr-tron/base58"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
@@ -27,7 +29,12 @@ import (
 
 func parkingCluster(t *testing.T, cap int) *cluster {
 	t.Helper()
-	return newClusterOf(t, sim.Options{Relayers: 3, Founders: 3, HolderCap: cap})
+	c := newClusterOf(t, sim.Options{Relayers: 3, Founders: 3, HolderCap: cap})
+	for _, e := range c.Envs {
+		token := e.W.Address(cert.TargetToken)
+		e.L.Cfg.Contracts.Token = base58.Encode(token[:])
+	}
+	return c
 }
 
 // smallWallet is the i-th wallet of a row below 1 csUSDC; its amount is 20,000 + i%1000 units.
@@ -330,6 +337,12 @@ func TestParkingMissedComesFromTheReplay(t *testing.T) {
 		t.Fatal("rows that do not give the root are served")
 	}
 	e.L.Records = replayed{rows: map[uint64][]contracts.ParkedRow{0: rows}}
+	e.parkedStep(t) // a replay is long: it is not asked again at once
+	if _, ok, _ := e.Pub.GetParked(0); ok {
+		t.Fatal("asked again at once")
+	}
+	c.jump(t, 2*time.Hour)
+	deepen(c.W)
 	e.parkedStep(t)
 	e.served(t, 0, 9, 10)
 }

@@ -34,6 +34,9 @@ const (
 	FalseClaims Source = publish.SourceFalseClaims
 	Digests     Source = publish.SourceDigests
 	SignerSets  Source = publish.SourceSignerSets
+	// Parked names the replays for the leaves of Token's parked buckets (ParkedRows): no record and nothing of
+	// archive/.
+	Parked Source = "parked"
 )
 
 var (
@@ -44,7 +47,8 @@ var (
 
 // targets is the contract each source is read from.
 var targets = map[Source]cert.Target{Burns: cert.TargetToken, Credits: cert.TargetToken, Debits: cert.TargetExchange,
-	Orders: cert.TargetMint, FalseClaims: cert.TargetCustody, Digests: cert.TargetTally, SignerSets: cert.TargetRegistry}
+	Orders: cert.TargetMint, FalseClaims: cert.TargetCustody, Digests: cert.TargetTally, SignerSets: cert.TargetRegistry,
+	Parked: cert.TargetToken}
 
 func replayed(src Source) bool {
 	switch src {
@@ -230,6 +234,8 @@ type Archive struct {
 	jobs    map[cert.Target]*job
 	pending map[recordKey]replayedRecord
 	wanted  map[Source]time.Time // since when a source waits for a replay that has not given its records
+	// parked are the rows of the buckets replayed and not taken yet by ParkedRows
+	parked map[uint64][]contracts.ParkedRow
 
 	alarmMu sync.Mutex
 	alarms  []alarm
@@ -250,7 +256,8 @@ func New(st StoreAPI, pub *publish.Publisher, peers publish.PeerFetcher, ten fun
 		o.Now = time.Now
 	}
 	a := &Archive{st: st, pub: pub, peers: peers, ten: ten, o: o, replayer: o.Replayer, jobs: map[cert.Target]*job{},
-		pending: map[recordKey]replayedRecord{}, wanted: map[Source]time.Time{}}
+		pending: map[recordKey]replayedRecord{}, wanted: map[Source]time.Time{},
+		parked: map[uint64][]contracts.ParkedRow{}}
 	a.ctx, a.stop = context.WithCancel(context.Background())
 	if r := o.Replayer; r != nil {
 		r.store, r.snapshots, r.targets, r.alarm = st, a.snapshot, o.Contracts, a.raise

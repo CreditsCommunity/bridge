@@ -319,6 +319,8 @@ func publishedShape(s []string) bool {
 		return name == "index" || number(name)
 	case len(s) == 2 && (s[0] == "withdrawals" || s[0] == "digests" || s[0] == "evidence"):
 		return number(name)
+	case len(s) == 2 && s[0] == "parked":
+		return parkedName(name)
 	case len(s) == 2 && s[0] == "updates":
 		kind, nonce, ok := strings.Cut(name, "-")
 		return ok && slices.Contains(updateKinds, kind) && number(nonce)

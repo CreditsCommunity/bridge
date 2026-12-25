@@ -261,6 +261,9 @@ type Env struct {
 	mintOffset int64
 	// mintAnswers are what that search read of state rows whose calls it has still to reach.
 	mintAnswers map[credits.TxID]string
+	// of ParkedStep: the place in Token's history of its unpark calls, and the served lists as the index shows them
+	parked credits.Scanner
+	index  parkedIndexed
 	// signedPerRun is signedPerRun unless a test lowers it.
 	signedPerRun int
 }

@@ -276,6 +276,11 @@ type records struct {
 	busy chan struct{}
 }
 
+// ParkedRows implements loops.ParkedReplay.
+func (x records) ParkedRows(ctx context.Context, bucket uint64) ([]contracts.ParkedRow, error) {
+	return x.a.ParkedRows(ctx, bucket)
+}
+
 // AwaitsSnapshot implements loops.SnapshotWaiter.
 func (x records) AwaitsSnapshot(src archive.Source) bool { return x.a.AwaitsSnapshot(src) }
 
@@ -581,6 +586,8 @@ func (r *Relayer) wire() {
 	aside(plain("Deliver", loops.DeliverStep))
 	plain("Slice", loops.SliceStep)
 	plain("ExchangeWake", loops.ExchangeWakeStep)
+	// the parked lists: nothing is signed or sent, and a peer or a long history may make it slow
+	background(plain("Parked", loops.ParkedStep))
 }
 
 // ControlEnv is an Env of the values and the verdict of the last cycle for one operator's command (package control).

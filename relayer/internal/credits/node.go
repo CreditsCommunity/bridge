@@ -15,6 +15,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -284,6 +285,7 @@ func (n *Node) Read(ctx context.Context, source, contract [32]byte, method strin
 	if err := checkInvocation(tx.SmartContract); err != nil {
 		return nil, err
 	}
+	defer meter.Read(ctx, contract, method, time.Now())
 	var r *api.TransactionFlowResult_
 	if err := n.query(ctx, flow(tx, &r)); err != nil {
 		return nil, err
@@ -300,6 +302,7 @@ func (n *Node) ReadSigned(ctx context.Context, from Signer, contract [32]byte, m
 	if err := checkMaxFee(maxFee); err != nil {
 		return nil, SendResult{}, err
 	}
+	defer meter.Read(ctx, contract, "paid "+method, time.Now())
 	res, err := n.Send(ctx, from, func(innerID uint64) (*api.Transaction, error) {
 		return NewCall(from, innerID, contract, method, params, maxFee, time.Now())
 	})

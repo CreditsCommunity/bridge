@@ -21,6 +21,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 )
 
 // Source is one Polygon RPC provider.
@@ -75,6 +77,7 @@ func DialSource(rawURL string) (Source, error) {
 type limitTransport struct{ next http.RoundTripper }
 
 func (t limitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer meter.Read(r.Context(), [32]byte{}, "evm", time.Now())
 	resp, err := t.next.RoundTrip(r)
 	if err == nil {
 		resp.Body = &limitBody{resp.Body, maxResponse}

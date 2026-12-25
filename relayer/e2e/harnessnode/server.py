@@ -34,6 +34,7 @@ sys.path.insert(0, str(HERE.parents[2] / "contracts" / "credits" / "tools"))
 import deploy_tx  # noqa: E402
 
 import blocks  # noqa: E402
+import meter  # noqa: E402
 
 FLOW_TIMEOUT_S = 90                   # then "Transaction in progress"
 MAX_PAGE = 100                        # limitPage
@@ -368,7 +369,8 @@ class Node:
         from thriftpy2.transport import TBufferedTransportFactory
         self.host, self.port = host, port
         # no client timeout: the relayer keeps idle connections
-        self.server = make_server(types()[0].API, Handler(chain), host, port, proto_factory=TBinaryProtocolFactory(),
+        self.handler = Handler(chain)
+        self.server = make_server(types()[0].API, self.handler, host, port, proto_factory=TBinaryProtocolFactory(),
                                   trans_factory=TBufferedTransportFactory(), client_timeout=None)
         self.server.daemon = True
         self._stop = threading.Event()
@@ -414,6 +416,7 @@ def main(argv):
     ap.add_argument("--work", help="executor work directory (default: a temporary one)")
     ap.add_argument("--clock-offset", metavar="FILE",
                     help="seconds the node's clock runs ahead of the machine's, read at each use")
+    ap.add_argument("--meter", type=int, metavar="SECONDS", help="print what the calls took, every so often (meter.py)")
     a = ap.parse_args(argv)
     if len(a.jar) != 1:
         ap.error("one --jar: a harness node runs one executor")
@@ -435,7 +438,12 @@ def main(argv):
             chain = blocks.Chain(engine, funds=funds, history=a.history, block_ms=a.block_ms,
                                  trusted=[base58.b58decode(w) for w in a.trusted],
                                  clock=offset_clock(a.clock_offset) if a.clock_offset else None)
+            if a.meter:
+                engine = meter.Meter(engine, a.jdk)
+                chain.engine = engine
             node = Node(chain, a.port, a.block_ms, a.host)
+            if a.meter:
+                engine.watch(chain, node.handler, a.meter)
             node.start()
             print(f"harness node: executor {name}, listening on {a.host}:{a.port}", flush=True)
             done.wait()

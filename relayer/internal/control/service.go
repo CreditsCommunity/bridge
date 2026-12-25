@@ -21,6 +21,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
@@ -118,11 +119,15 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	var e *loops.Env
 	var bond *BondStatus
 	var failed unread
+	ctx, end := meter.In(ctx, "(status)")
+	defer end()
+	asked := time.Now()
 	// The bond is read here and not where it is shown: reading whether a BondClear is due keeps what it read in the
 	// store, as the step that signs it does, so no cycle may run meanwhile; and a status waits for the end of a cycle
 	// once. A second wait, after the readings below, was a whole cycle whenever these took longer than the pause
 	// between two cycles, on a slow node at nearly every status.
 	err := s.host.Locked(func() error {
+		meter.Since("(status waits)", asked)
 		e = s.host.ControlEnv()
 		bond = s.bondStatus(ctx, e, &failed)
 		return nil

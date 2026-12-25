@@ -203,7 +203,7 @@ func TestClockSetBackDoesNotKeepAVerdictYoung(t *testing.T) {
 	l.guard(t)
 	before := signedRecords(t, l.x)
 	l.g.W.Advance(61 * time.Second)
-	set.Store(int64(-time.Hour))
+	set.Store(int64(-30 * time.Second)) // by the wall clock the verdict is 31 s old
 	l.lane(t)
 	if n := signedRecords(t, l.x); n != before {
 		t.Fatal("signed under an old verdict", n-before)

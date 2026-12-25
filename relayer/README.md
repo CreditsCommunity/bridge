@@ -317,8 +317,9 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   it, after checking it against the deposit (parts add up, Token's caps, recipient, price), else `order-differs`.
   Every order is archived, and signed from the archive once Mint has evicted it (1,024 orders).
 - `ReportMintStep` sends `reportMintSigs` once, within 10 minutes of a mint of this relayer's data whose record
-  lacks its signature (the record's mask spares it only while the signer set is that of the mint), and archives the
-  mint records. A relayer that had not signed the mint makes that signature for the report alone, once the mint is
+  lacks its signature, once the mint is deep (the record's mask spares it only while the signer set is that of the
+  mint), and archives the
+  mint records. A `mint` goes with every signature collected, so few are left to report. A relayer that had not signed the mint makes that signature for the report alone, once the mint is
   deep and matches its finalized deposit: it is no `Mint` certificate and is not published.
 - A minted deposit is compared with the finalized one, also by a relayer that never signed it, while the watchdog
   fails and while Token is paused. One of other data (critical alarm `mint-differs`) enters the list of open
@@ -374,8 +375,9 @@ which fills `Env.Records`.
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
 - **Delivery.** `deliverCs` at most 16 times a cycle: depositors with a claim and no CS, then claims of at least
-  0.001 CS untouched for 30 days, the oldest first, each after a random delay of 0-60 s and a fresh read of the claim.
-  A refused one waits 10 minutes, 1 hour, then a day.
+  0.001 CS untouched for 30 days, the oldest first, each in turn among Exchange's members (as a certificate to
+  Credits, by the wallet and the credit awaited, or the time the claim is untouched since; the step that first finds a
+  claim sends nothing) and after a fresh read of the claim. A depositor is queued before its credit is signed. A refused one waits 10 minutes, 1 hour, then a day.
 ## Burn relays
 
 `BurnStep` signs the `Burn` of Token's requests from Custody's next withdrawal on, in order, paused or not and
@@ -730,7 +732,10 @@ relayer's only surface on the network.
   highest 2,048 ids), `withdrawals/<id>.json`, `certs/<type>/<key>.json`, `archive/<source>/<id>.json` and
   `archive/<source>/roots/<bucket>.json` (sources `burns`, `credits`, `debits`, `orders`, `falseclaims`, `digests`,
   `signersets`, `withdrawals`), `digests/<period>.json`, `updates/<kind>-<nonce>.json`, `evidence/<atMs>.json`,
-  `status.json` and `relayers.json`. Writes are atomic.
+  `status.json` and `relayers.json`. Writes are atomic. `certs/<type>/open.json` holds the relayer's signatures of
+  that type not yet settled (`key`, `hash`, `sig`), at most 256 and within the 64 KiB a peer reads, the newest last. A
+  relayer reads that one file of each peer, and asks for a single file only for a certificate missing from it and
+  signed 30 s ago or more, or from a peer that has no `open.json`.
 - **Server.** `GET` and `HEAD` only, CORS `*`, no listing. Only these names and, under `/claim/`, the claim page
   (`.html .js .css .svg .png .ico .json`, at most one directory, `vendor/`) are served; never a dotfile, a symlink
   or a file with a second hard link (copy the claim page, do not link it). TLS with `publish.tls_cert` and

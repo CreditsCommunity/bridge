@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -235,10 +236,22 @@ func (p *Pipeline) incomplete(ctx context.Context, cs *copies, k id, e *entry) (
 	return false, nil
 }
 
+// openWait is how long a certificate missing from a peer's open.json waits before its single file is asked.
+const openWait = 30 * time.Second
+
 type peer struct {
 	signer common.Address
 	url    string
-	want   []id
+	want   []wanted
+}
+
+// wanted is a signature asked of a peer: what tells it is one, and whether the certificate was signed openWait ago.
+type wanted struct {
+	k       id
+	hash    string
+	digest  [32]byte
+	members map[common.Address]bool
+	old     bool
 }
 
 type peerSig struct {
@@ -252,12 +265,14 @@ type fetched struct {
 }
 
 // Collect fetches the signatures the queued certificates lack from the members' files, all peers at once and each
-// within its own time budget, and reads the new post calls. A signature is kept only if it is over this relayer's
+// within its own time budget: from a member's open.json of each type, and file by file for what is not in it and was
+// signed openWait ago, or from a member that has none. It and reads the new post calls. A signature is kept only if it is over this relayer's
 // fact and by a member of a target's copy; what a peer serves is otherwise ignored.
 func (p *Pipeline) Collect(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.postsRead = false
+	defer p.writeOpen()
 	if err := p.resignFormer(ctx); err != nil {
 		p.log.Warn("signing again with the running key", "error", err)
 	}
@@ -307,6 +322,7 @@ func (p *Pipeline) Collect(ctx context.Context) error {
 	var peers []*peer
 	urls := p.d.MemberURLs()
 	p.round++
+	asked := p.nowMs()
 	for signer, url := range urls {
 		if signer == p.self {
 			continue
@@ -315,8 +331,10 @@ func (p *Pipeline) Collect(ctx context.Context) error {
 		for i := range want {
 			// each cycle starts elsewhere, so that a slow peer's budget reaches every certificate in turn
 			k := want[(i+p.round)%len(want)]
-			if _, have := p.q[k].sigs[signer]; members[k][signer] && !have {
-				x.want = append(x.want, k)
+			e := p.q[k]
+			if _, have := e.sigs[signer]; members[k][signer] && !have {
+				x.want = append(x.want, wanted{k: k, hash: hexutil.Encode(e.hash[:]), digest: e.digest, members: members[k],
+					old: asked-e.signedAtMs >= openWait.Milliseconds()})
 			}
 		}
 		if len(x.want) > 0 {
@@ -389,29 +407,76 @@ func (p *Pipeline) checkOwn(ctx context.Context, url string, wg *sync.WaitGroup)
 func (p *Pipeline) fetch(ctx context.Context, x *peer) (out fetched) {
 	budget, cancel := context.WithTimeout(ctx, p.peerBudget)
 	defer cancel()
-	for _, k := range x.want {
-		f, err := p.d.Peers.Cert(budget, x.url, k.t, k.key)
+	// answered notes what a request told of the peer; false ends the reading of it
+	answered := func(err error) bool {
 		switch {
-		case err == nil:
-			out.answered = true
-			sig, err := hexutil.Decode(f.Signature)
-			if err == nil && len(sig) == 65 {
-				out.sigs = append(out.sigs, peerSig{k, [65]byte(sig)})
-			}
-		case errors.Is(err, publish.ErrPeerNotFound), errors.Is(err, publish.ErrBadAnswer),
+		case err == nil, errors.Is(err, publish.ErrPeerNotFound), errors.Is(err, publish.ErrBadAnswer),
 			errors.Is(err, publish.ErrTooLarge):
-			out.answered = true // reachable: the file is missing or bad
-		case ctx.Err() != nil: // the caller gave up: the peer is not to blame
-			return out
-		default:
+			out.answered = true // reachable: the file is there, or missing or bad
+			return budget.Err() == nil
+		case ctx.Err() == nil: // else the caller gave up: the peer is not to blame
 			out.failed = true
-			return out
 		}
-		if budget.Err() != nil {
-			return out
+		return false
+	}
+	// files are the open.json read, by type and key; nil for a type the peer has none of
+	files := map[cert.Type]map[string][]publish.OpenSig{}
+	// stopped: nothing more is asked of the peer; what the files already read hold is still taken
+	stopped := false
+	for _, w := range x.want {
+		file, read := files[w.k.t]
+		if !read {
+			if stopped {
+				continue
+			}
+			list, err := p.d.Peers.Open(budget, x.url, w.k.t)
+			if err == nil {
+				file = map[string][]publish.OpenSig{}
+				for _, s := range list {
+					file[s.Key] = append(file[s.Key], s)
+				}
+			}
+			files[w.k.t] = file
+			stopped = !answered(err)
 		}
+		if file != nil {
+			if sig, ok := w.among(file); ok {
+				out.sigs = append(out.sigs, peerSig{w.k, sig})
+				continue
+			}
+			if !w.old {
+				continue
+			}
+		}
+		if stopped {
+			continue
+		}
+		f, err := p.d.Peers.Cert(budget, x.url, w.k.t, w.k.key)
+		if err == nil {
+			if sig, err := hexutil.Decode(f.Signature); err == nil && len(sig) == 65 {
+				out.sigs = append(out.sigs, peerSig{w.k, [65]byte(sig)})
+			}
+		}
+		stopped = !answered(err)
 	}
 	return out
+}
+
+// among is the first signature of file that is over w's own fact and by a member.
+func (w wanted) among(file map[string][]publish.OpenSig) (sig [65]byte, ok bool) {
+	for _, s := range file[w.k.key] {
+		if s.Hash != w.hash {
+			continue
+		}
+		b, err := hexutil.Decode(s.Sig)
+		if err != nil || len(b) != 65 {
+			continue
+		}
+		if a, err := recovered(w.digest, [65]byte(b)); err == nil && w.members[a] {
+			return [65]byte(b), true
+		}
+	}
+	return sig, false
 }
 
 // readPosts takes the new posts of members: a queued certificate keeps a signature of a member of its targets'

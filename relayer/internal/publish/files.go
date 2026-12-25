@@ -324,7 +324,7 @@ func publishedShape(s []string) bool {
 		return ok && slices.Contains(updateKinds, kind) && number(nonce)
 	case len(s) == 3 && s[0] == "certs":
 		t, ok := certType(s[1])
-		return ok && ValidKey(t, name)
+		return ok && (name == openName || ValidKey(t, name))
 	case len(s) == 3 && s[0] == "archive":
 		return slices.Contains(sources, s[1]) && number(name)
 	case len(s) == 4 && s[0] == "archive" && s[2] == "roots":

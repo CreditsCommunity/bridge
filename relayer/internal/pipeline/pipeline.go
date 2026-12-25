@@ -177,6 +177,8 @@ type entry struct {
 	signedAtMs   int64
 	// sigs are the signatures by signer, this relayer's included.
 	sigs map[common.Address][65]byte
+	// mine is this relayer's signature as published: a former key's while that one counts. It is what open.json holds.
+	mine [65]byte
 	// delay is the wall time (ms) before which a target is not submitted, chosen once.
 	delay map[cert.Target]int64
 	// again is the same for a Payout that waits, chosen when a claim slot is seen free.
@@ -201,6 +203,8 @@ type Pipeline struct {
 	self     common.Address
 
 	conflict bool
+	// stale are the types whose open.json is to be written again (open.go).
+	stale map[cert.Type]bool
 	// missed are, by type, the NotBefore of the newest certificate of an epoch dropped because the epoch had moved on.
 	missed map[cert.Type]int64
 	// expired are the decisions dropped as too old; latest is the highest seq signed of each decision subject.
@@ -290,6 +294,7 @@ func (p *Pipeline) configured(targets []cert.Target) bool {
 func (p *Pipeline) Sign(ctx context.Context, it Item) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.writeOpen()
 	return p.sign(ctx, it)
 }
 
@@ -406,6 +411,10 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		return err
 	}
 	p.note(f)
+	if e := p.q[k]; e != nil && e.mine != sig {
+		e.mine = sig
+		p.reopen(k.t)
+	}
 	if queued && it.Extra != nil {
 		p.q[k].Extra = it.Extra
 	}
@@ -444,12 +453,13 @@ func (p *Pipeline) resignFormer(ctx context.Context) error {
 
 func (p *Pipeline) enqueue(k id, it Item, hash, digest [32]byte, sig [65]byte, own common.Address, atMs int64) {
 	e := &entry{Item: it, hash: hash, digest: digest, signedAtMs: atMs,
-		sigs: map[common.Address][65]byte{own: sig}, delay: map[cert.Target]int64{}, again: map[cert.Target]int64{}}
+		sigs: map[common.Address][65]byte{own: sig}, mine: sig, delay: map[cert.Target]int64{}, again: map[cert.Target]int64{}}
 	for _, s := range p.posted.take(k) {
 		e.add(s)
 	}
 	p.q[k] = e
 	p.ids = append(p.ids, k)
+	p.reopen(k.t)
 	if p.delivered(k) {
 		p.awaiting[k] = true
 	}
@@ -558,6 +568,7 @@ func (p *Pipeline) prune() error {
 			return false
 		}
 		delete(p.q, k)
+		p.reopen(k.t)
 		return true
 	})
 	return first
@@ -616,6 +627,7 @@ func (p *Pipeline) restored() (m restoredMark, err error) {
 func (p *Pipeline) Restore(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.writeOpen()
 	mark, err := p.restored()
 	if err != nil {
 		return fmt.Errorf("pipeline: %w", err)
@@ -1047,6 +1059,7 @@ func intersect(a, b []cert.Target) (out []cert.Target) {
 func (p *Pipeline) Resend(ctx context.Context, channel string, keys []string) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.writeOpen()
 	ty, targets, match, err := channelTypes(channel)
 	if err != nil {
 		return 0, err

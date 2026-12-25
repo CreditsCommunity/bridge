@@ -125,6 +125,13 @@ func (e *Env) credit(ctx context.Context, id uint64) (stop bool, err error) {
 		e.alarm(AlarmExchangeDiffers, "critical", true, "creditId", id, "error", err)
 		return false, nil
 	}
+	// the depositor is queued before the credit is signed: a signed credit is not looked at again. An entry whose credit
+	// is not applied waits and sends nothing.
+	if c.Kind == 1 {
+		if err := e.changeDeliveries(func(b *deliveryBook) { b.queue(c.Wallet, id) }); err != nil {
+			return true, err
+		}
+	}
 	err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: rec.Seq, Targets: []cert.Target{cert.TargetExchange}})
 	switch {
 	case errors.Is(err, store.ErrConflict):
@@ -134,11 +141,6 @@ func (e *Env) credit(ctx context.Context, id uint64) (stop bool, err error) {
 		return true, nil
 	case err != nil:
 		return true, fmt.Errorf("loops: credit %d: %w", id, err)
-	}
-	if c.Kind == 1 {
-		if err := e.changeDeliveries(func(b *deliveryBook) { b.queue(c.Wallet, id) }); err != nil {
-			return true, err
-		}
 	}
 	return false, nil
 }

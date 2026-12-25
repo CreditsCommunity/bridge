@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"math/rand"
 	"slices"
 	"strconv"
 	"time"
@@ -59,10 +60,21 @@ func Distance(members []cert.Member, self common.Address, t cert.Type, key strin
 
 // wait is how long this relayer waits for those before it.
 func (p *Pipeline) wait(members []cert.Member, k id, t cert.Target, moved int) time.Duration {
-	d := Distance(members, p.self, k.t, k.key, t, moved)
-	w := time.Duration(min(d, turnsApart)) * p.d.Turn
+	return turnAfter(Distance(members, p.self, k.t, k.key, t, moved), p.d.Turn, p.d.Rand)
+}
+
+// turnAfter is the wait of the relayer at distance d.
+func turnAfter(d int, turn time.Duration, r *rand.Rand) time.Duration {
+	w := time.Duration(min(d, turnsApart)) * turn
 	if d >= turnsApart {
-		w += time.Duration(p.d.Rand.Int63n(lateSpread.Milliseconds()+1)) * time.Millisecond
+		w += time.Duration(r.Int63n(lateSpread.Milliseconds()+1)) * time.Millisecond
 	}
 	return w
+}
+
+// DeliveryWait is how long self waits before it sends a deliverCs, among the members of Exchange's copy: claim is
+// "<wallet base58>:<credit>", or "<wallet base58>:<untouched since, ms>" for a claim nobody waits for.
+func DeliveryWait(members []cert.Member, self common.Address, claim string, turn time.Duration,
+	r *rand.Rand) time.Duration {
+	return turnAfter(Distance(members, self, cert.ExchangeCredit, claim, cert.TargetExchange, 0), turn, r)
 }

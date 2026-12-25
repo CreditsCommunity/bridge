@@ -377,7 +377,8 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		return e.differs(id, rec.Hash, own)
 	}
 	over := e.View.NowMs-rec.TimeMs > reportWindowMs
-	if _, member := e.Self.MemberIndex[cert.TargetMint]; member && !over && (signed || rec.TimeMs <= deepMs) {
+	// only a deep mint: the mask read is then that of the mint itself and every signature it carried
+	if _, member := e.Self.MemberIndex[cert.TargetMint]; member && !over && rec.TimeMs <= deepMs {
 		var f cert.Fact
 		sig, ok := mine.Sig, true
 		if signed {

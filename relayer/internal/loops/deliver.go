@@ -17,6 +17,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -28,8 +29,6 @@ const (
 	sweepAfterMs = 30 * 24 * 3_600_000
 	// deliveriesPerStep bounds the deliverCs calls of one DeliverStep.
 	deliveriesPerStep = 16
-	// deliverDelayMaxMs spreads the relayers, so that they do not all pay for one claim.
-	deliverDelayMaxMs = 60_000
 	claimPage         = 100
 	claimPages        = 20
 	// depositorsKept bounds the queue of depositors; what it misses the 30-day sweep delivers.
@@ -64,7 +63,9 @@ func (b *deliveryBook) of(swept bool) Deliveries {
 
 func (b *deliveryBook) queue(wallet [32]byte, credit uint64) {
 	k := base58.Encode(wallet[:])
-	if _, ok := b.Depositors[k]; !ok && len(b.Depositors) >= depositorsKept {
+	cur, ok := b.Depositors[k]
+	// the same credit again, as while it cannot be signed, keeps its turn
+	if ok && cur.Credit == credit || !ok && len(b.Depositors) >= depositorsKept {
 		return
 	}
 	b.Depositors[k] = Delivery{Credit: credit}
@@ -258,7 +259,7 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 			continue
 		}
 		if d.NotBeforeMs == 0 {
-			d.NotBeforeMs = e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)
+			d.NotBeforeMs = e.turnAt(k, d.Credit)
 			run.set(false, k, d)
 		}
 		if e.View.NowMs < d.NotBeforeMs || len(run.sent) >= deliveriesPerStep {
@@ -291,7 +292,7 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 	for _, k := range old {
 		if _, ok := q[k]; !ok {
 			run.set(true, k, Delivery{UntouchedMs: claims[k].UntouchedSinceMs,
-				NotBeforeMs: e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)})
+				NotBeforeMs: e.turnAt(k, uint64(claims[k].UntouchedSinceMs))})
 		}
 	}
 	for _, k := range old {
@@ -305,6 +306,15 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 		}
 	}
 	return nil
+}
+
+// turnAt is when this relayer's turn comes to deliver the claim of the wallet k that of names: the credit awaited, or
+// the time the claim is untouched since (spec 7.10). The relayers take turns so that one pays for it and not all; none
+// relies on another, and each reads the claim again before it sends. The step that draws the turn sends nothing.
+func (e *Env) turnAt(k string, of uint64) int64 {
+	wait := pipeline.DeliveryWait(e.View.Copies[cert.TargetExchange].Members, e.Self.Signer,
+		k+":"+strconv.FormatUint(of, 10), e.Cfg.Credits.SubmitTurn.Duration, e.Rand)
+	return e.View.NowMs + 1 + wait.Milliseconds()
 }
 
 // deliverBackOff is the wait after the n-th refusal (Decision 36).

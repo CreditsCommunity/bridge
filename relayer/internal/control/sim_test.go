@@ -96,6 +96,14 @@ func (p clusterPeers) Cert(_ context.Context, base string, t cert.Type, key stri
 	return found(pub.GetCert(t, key))
 }
 
+func (p clusterPeers) Open(_ context.Context, base string, t cert.Type) ([]publish.OpenSig, error) {
+	pub, err := p.pub(base)
+	if err != nil {
+		return nil, err
+	}
+	return found(pub.GetOpen(t))
+}
+
 func (p clusterPeers) Claim(_ context.Context, base string, id uint64) (publish.ClaimFile, error) {
 	pub, err := p.pub(base)
 	if err != nil {

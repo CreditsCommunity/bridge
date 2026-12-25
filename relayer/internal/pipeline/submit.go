@@ -196,6 +196,7 @@ type pair struct {
 func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.writeOpen()
 	items := make([]Item, len(p.ids))
 	for i, k := range p.ids {
 		items[i] = p.q[k].Item
@@ -682,7 +683,8 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 	if ready, err := p.ready(ctx, e.Fact, t); !ready || err != nil {
 		return nil, err
 	}
-	if !raisedBar(e.Fact, t) {
+	// a mint goes with every signature collected: each counts for participation at once and needs no report
+	if k.t != cert.Mint && !raisedBar(e.Fact, t) {
 		sigs = sigs[:need]
 	}
 	signed := cert.Signed{Fact: e.Fact}

@@ -42,6 +42,15 @@ func (h *hookedToken) Credit(ctx context.Context, id uint64) (contracts.CreditRe
 	return h.Token.Credit(ctx, id)
 }
 
+// CreditsFrom is the read Credits makes now, by pages.
+func (h *hookedToken) CreditsFrom(ctx context.Context, id uint64, n int) ([]contracts.CreditRecord, error) {
+	if f := h.before; f != nil {
+		h.before = nil
+		f()
+	}
+	return h.Token.CreditsFrom(ctx, id, n)
+}
+
 // twoDepositors is a relayer with the first depositor queued, its delay drawn and past, and the second depositor's
 // conversion ready for the next CreditStep.
 func twoDepositors(t *testing.T) (*xcluster, *env) {

@@ -112,6 +112,17 @@ public class CsUsdcMint extends SmartContract {
             throw Err.err("paused", "mismatch");
         }
         mints.check(depositId, view.nextDepositId);
+        apply(c, mask, now);
+        return "applied";
+    }
+
+    /**
+     * Records a Mint certificate that passed every check, its mint order, the participation of its signers and both
+     * channel ends: the one way to apply it (mint, mintMany).
+     */
+    private void apply(Cert c, long mask, long now) {
+        long depositId = c.u64(0);
+        Members m = core.copy.members();
         byte[] k = c.b32(1);
         long a = c.units(2);
         GenesisData g = core.genesis;
@@ -132,7 +143,6 @@ public class CsUsdcMint extends SmartContract {
         String key = Long.toString(depositId);
         ends[MINTS].add(key, Cert.hashStruct(c));
         ends[MINT_ORDERS].add(key, Cert.hashStruct(Cert.parse("MintOrder", orders.fields(depositId), "", bridge())));
-        return "applied";
     }
 
     /** The Mint certificate of a deposit's arguments: the amount at most MAX_DEPOSIT (`cap`), canonical text (`mismatch`). */
@@ -161,8 +171,82 @@ public class CsUsdcMint extends SmartContract {
         Members m = core.copy.members();
         long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L);
         Cert.need(mask, 1);
+        return report(c, mask, now);
+    }
+
+    // ---- several deposits in one call (§5.4) ----------------------------------------------------
+
+    /** The Mint entries of a batch (Cert.many), the amount and the price of each within the bounds mint gives them. */
+    private static Cert[] deposits(String entries, String[] sigs) {
+        Cert[] c = Cert.many("Mint", entries, bridge(), sigs);
+        for (Cert x : c) {
+            Amt.usdc(BigDecimal.valueOf(x.units(2), 6));
+            if (x.units(2) > MintParams.MAX_DEPOSIT) {
+                throw Err.err("cap", "amount");
+            }
+            Amt.price(BigDecimal.valueOf(x.units(3), 6));
+        }
+        return c;
+    }
+
+    /**
+     * mintMany(entries) (§5.4 "Several certificates in one call"): up to 16 Mint certificates. An open conflict refuses
+     * the call (`paused`); every entry is parsed and bounded (`cap`, `amount`) first, then taken in order, one line
+     * each: `limit`, `done`, `blocked` as mint's checks (before any recovery; nothing recorded), `signature` below T,
+     * else `applied` as by mint. Anything else refused throws and nothing of the call stays.
+     */
+    public String mintMany(String entries) {
+        long now = begin(MintGate.M_MINT);
+        if (mints.mismatch >= 0) {
+            throw Err.err("paused", "mismatch");
+        }
+        String[] sigs = new String[16];
+        Cert[] c = deposits(entries, sigs);
+        Members m = core.copy.members();
+        String[] out = new String[c.length];
+        for (int i = 0; i < c.length; i++) {
+            out[i] = mints.refusal(c[i].u64(0), view.nextDepositId);
+            if (out[i] == null) {
+                long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c[i]), sigs[i], m, 0L);
+                if (Long.bitCount(mask) < core.copy.t()) {
+                    out[i] = "signature";
+                } else {
+                    apply(c[i], mask, now);
+                    out[i] = "applied";
+                }
+            }
+        }
+        return String.join("\n", out);
+    }
+
+    /**
+     * reportMany(entries) (§5.4): reportMintSigs for up to 16 deposits, every entry parsed and bounded first, then one
+     * line each: `state` not minted, `done` minted with its record gone, `signature` no member's signature, else as
+     * reportMintSigs (`ok <joined> <orphans>` or `mismatch`; the entries after a `mismatch` go on).
+     */
+    public String reportMany(String entries) {
+        long now = begin(MintGate.M_REPORT);
+        String[] sigs = new String[16];
+        Cert[] c = deposits(entries, sigs);
+        Members m = core.copy.members();
+        String[] out = new String[c.length];
+        for (int i = 0; i < c.length; i++) {
+            long id = c[i].u64(0);
+            if (mints.recs.get(id) == null) {
+                out[i] = mints.done.has(id) ? "done" : "state";
+            } else {
+                long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c[i]), sigs[i], m, 0L);
+                out[i] = mask == 0 ? "signature" : report(c[i], mask, now);
+            }
+        }
+        return String.join("\n", out);
+    }
+
+    /** The witness's report of certificate c by the members in mask, as reportMintSigs answers it. */
+    private String report(Cert c, long mask, long now) {
+        long depositId = c.u64(0);
         Mints.Rec r = mints.recs.get(depositId);
-        long[] w = witness.report(mints, depositId, Cert.hashStruct(c), mask, m, core.copy.t(), now,
+        long[] w = witness.report(mints, depositId, Cert.hashStruct(c), mask, core.copy.members(), core.copy.t(), now,
                 Witness.epoch(r == null ? now : r.time, core.genesis.t0), core.copy.nonce);
         return w[2] != 0 ? "mismatch" : "ok " + w[0] + " " + w[1];
     }
@@ -262,6 +346,20 @@ public class CsUsdcMint extends SmartContract {
     @Getter
     public String getMintedBelow() {
         return mints.done.below + "|" + mints.above;
+    }
+
+    /**
+     * The getMint line of every id from max(id, 0) on, at most min(n, 100) and none above the highest minted, joined by
+     * \n: an id in between that is not minted shows status 0 (§5.5b).
+     */
+    @Getter
+    public String getMintsFrom(long id, int n) {
+        StringBuilder b = new StringBuilder();
+        long k = Math.max(0, id);
+        for (int i = 0; i < Math.min(n, 100) && k < mints.above; i++, k++) {
+            b.append(i == 0 ? "" : "\n").append(mints.text(k));
+        }
+        return b.toString();
     }
 
     /** The MintOrder fields in catalogue order, as a relayer signs them: depositId|to|net|fee|conversion|maxCsPrice (to 0x hex, amounts in 10^-6 units); "" when not among the last 1,024. */
@@ -367,6 +465,19 @@ public class CsUsdcMint extends SmartContract {
                 throw Err.err("state", "type");
         }
         return done ? "applied" : "none";
+    }
+
+    /** getCertDone for each of 1 to 100 keys joined by `,` (`limit`), in their order, joined by \n (§5.2). */
+    @Getter
+    public String getCertsDone(String type, String keys) {
+        String[] k = keys.split(",", -1);
+        if (keys.isEmpty() || k.length > 100) {
+            throw Err.err("limit", "1 to 100 keys");
+        }
+        for (int i = 0; i < k.length; i++) {
+            k[i] = getCertDone(type, k[i]);
+        }
+        return String.join("\n", k);
     }
 
 //! module: Err
@@ -1148,6 +1259,39 @@ public class CsUsdcMint extends SmartContract {
                 throw bad();
             }
             return p;
+        }
+
+        /**
+         * The entries of a batch (§5.4): every line `fields#sigs` parsed as type, the sigs of line i put in sigs[i]
+         * (16 slots). `limit` above 16 entries, 20,480 characters or 64 signatures in all, counted from the lengths of
+         * the sigs before anything is recovered; an empty text is one malformed entry (`mismatch`).
+         */
+        static Cert[] many(String type, String entries, byte[] bridge32, String[] sigs) {
+            if (entries == null) {
+                throw bad();
+            }
+            String[] e = entries.length() > 20_480 ? null : entries.split("\n", -1);
+            if (e == null || e.length > 16) {
+                throw Err.err("limit", "batch too large");
+            }
+            Cert[] out = new Cert[e.length];
+            int n = 0;
+            for (int i = 0; i < e.length; i++) {
+                int h = e[i].indexOf('#');
+                if (h < 0 || e[i].indexOf('#', h + 1) >= 0) {
+                    throw bad();
+                }
+                sigs[i] = e[i].substring(h + 1);
+                if (sigs[i].length() % SIG_TEXT != 0) {
+                    throw Err.err("signature", "malformed signatures");
+                }
+                n += sigs[i].length() / SIG_TEXT;
+                if (n > MAX_SIGS) {
+                    throw Err.err("limit", "more than 64 signatures");
+                }
+                out[i] = parse(type, e[i].substring(0, h), "", bridge32);
+            }
+            return out;
         }
 
         /** hashStruct of a parsed certificate; SignerSet: the vault's (Members.hashStruct). */
@@ -2309,15 +2453,21 @@ public class CsUsdcMint extends SmartContract {
          * over mintedBelow (`limit`), not minted (`done`), while blocked with a limit set below it (`blocked`).
          */
         void check(long id, long nextDeposit) {
+            String w = refusal(id, nextDeposit);
+            if (w != null) {
+                throw Err.err(w, "limit".equals(w) ? "window" : "done".equals(w) ? "mint" : "limit");
+            }
+        }
+
+        /** The word check throws for id (`limit`, `done`, `blocked`), null when a mint of id passes it. */
+        String refusal(long id, long nextDeposit) {
             if (id - nextDeposit >= Done.WINDOW || id - done.below >= Done.WINDOW) {
-                throw Err.err("limit", "window");
+                return "limit";
             }
             if (done.has(id)) {
-                throw Err.err("done", "mint");
+                return "done";
             }
-            if (blocked && blockLimit >= 0 && id >= blockLimit) {
-                throw Err.err("blocked", "limit");
-            }
+            return blocked && blockLimit >= 0 && id >= blockLimit ? "blocked" : null;
         }
 
         void add(long id, byte[] hash, long mask, long now, long nonce) {

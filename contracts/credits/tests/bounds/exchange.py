@@ -113,6 +113,30 @@ def build_max(env):
     assert env.get("getBounds").split("|")[4] == "4/4"
 
 
+def many_call(label, cs, expect, state="max"):
+    text = "\n".join(f"{c.fields}#{c.sigs}" for c in cs)
+    return Call(label, RELAYER, "relayMany", (cm.S("ExchangeCredit"), cm.S(text)), Answer("\n".join(expect)), state=state)
+
+
+def batch_calls(env, out):
+    """relayMany (spec §5.4), 64 signatures in one call. 16 entries of 4 signatures apply only on a copy of at most 7:
+    the state "seven" is the state at the bounds after a SignerSet of seven. There 14 credits of 2 fills, one of 19 and
+    one of 50: 97 fills, all applied."""
+    cid = _s["cid"]
+    out.append(many_call("relayMany ExchangeCredit, 1 entry of 64 signatures, 50 fills",
+                         [credit_cert(cid, 0, claim(1), 1_000_000, signers=None)], ["applied"]))
+    out.append(many_call("relayMany ExchangeCredit, 16 entries of 4 signatures, below the majority",
+                         [credit_cert(cid + i, 1, claim(i), 10, signers=list(range(4))) for i in range(16)],
+                         ["signature"] * 16))
+    assert relay(env, SIGNER.signer_set(2, MEMBERS[:7], signers=FIRST)) == "applied"
+    env.save("seven")
+    seven = certs.TestSigner(KEYS[:7], chain_id=137, bridge=xenv.REG, vault=xenv.VAULT)
+    amounts = [10] * 14 + [180, 500]
+    out.append(many_call("relayMany ExchangeCredit, 16 entries of 4 signatures, 97 fills",
+                         [seven.cert("ExchangeCredit", [cid + i, 1, claim(i), a, 0], signers=list(range(4)))
+                          for i, a in enumerate(amounts)], ["applied"] * 16, state="seven"))
+
+
 def calls(env):
     n = sizes(env)
     full = _s["full"]
@@ -156,4 +180,8 @@ def calls(env):
     ]
     for g, a in getters:
         out.append(Call(f"{g}", None, g, a, Answer(env.get(g, *a))))
+    hundred = env.S(",".join(str(cid - 1 - i) for i in range(min(100, cid))))
+    keys = (env.S("ExchangeCredit"), hundred)
+    out.append(Call("getCertsDone, 100 keys", None, "getCertsDone", keys, Answer(env.get("getCertsDone", *keys))))
+    batch_calls(env, out)
     return out

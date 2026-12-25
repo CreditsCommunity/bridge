@@ -240,6 +240,39 @@
             return p;
         }
 
+        /**
+         * The entries of a batch (§5.4): every line `fields#sigs` parsed as type, the sigs of line i put in sigs[i]
+         * (16 slots). `limit` above 16 entries, 20,480 characters or 64 signatures in all, counted from the lengths of
+         * the sigs before anything is recovered; an empty text is one malformed entry (`mismatch`).
+         */
+        static Cert[] many(String type, String entries, byte[] bridge32, String[] sigs) {
+            if (entries == null) {
+                throw bad();
+            }
+            String[] e = entries.length() > 20_480 ? null : entries.split("\n", -1);
+            if (e == null || e.length > 16) {
+                throw Err.err("limit", "batch too large");
+            }
+            Cert[] out = new Cert[e.length];
+            int n = 0;
+            for (int i = 0; i < e.length; i++) {
+                int h = e[i].indexOf('#');
+                if (h < 0 || e[i].indexOf('#', h + 1) >= 0) {
+                    throw bad();
+                }
+                sigs[i] = e[i].substring(h + 1);
+                if (sigs[i].length() % SIG_TEXT != 0) {
+                    throw Err.err("signature", "malformed signatures");
+                }
+                n += sigs[i].length() / SIG_TEXT;
+                if (n > MAX_SIGS) {
+                    throw Err.err("limit", "more than 64 signatures");
+                }
+                out[i] = parse(type, e[i].substring(0, h), "", bridge32);
+            }
+            return out;
+        }
+
         /** hashStruct of a parsed certificate; SignerSet: the vault's (Members.hashStruct). */
         static byte[] hashStruct(Cert p) {
             if (p.type == C_SIGNER_SET) {

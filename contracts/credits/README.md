@@ -288,6 +288,9 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcBonds`** (review F2: every lowering restarts the excess wait, a whole bond displaces the smallest young deposit; before: 89,746 / 91,653) | F2 fixes | **89,491** | 27 | **91,398** |
 | **`CsUsdcRegistry`** (review F2: a `Slashed` applies in every status but Slashed, no key compared; before: 88,750 / 90,288) | F2 fixes | **88,613** | 25 | **90,151** |
 | **`CsUsdcAttest`** (review F2: the ended epochs close before the day's expected; the same size, 34 B under its 95,000 B target) | F2 fixes | **94,966** | 30 | **96,929** |
+| **`CsUsdcExchange`** (pruned; `relayMany`, `getCertsDone`; +1,534) | speed C1 | **75,474** | 23 | **77,316** (77,394 / 77,316) |
+| **`CsUsdcCustody`** (pruned; `relayMany`, `getCertsDone`; +1,419) | speed C1 | **73,146** | 30 | **75,305** (75,383 / 75,305) |
+| **`CsUsdcMint`** (pruned; `mintMany`, `reportMany`, `getMintsFrom`, `getCertsDone`; +2,655) | speed C2 | **85,908** | 32 | **87,989** (88,067 / 87,989) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -1273,10 +1276,14 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 |---|---|---|
 | `reportMintSigs(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)` | `String` | Members' signatures on Mint data of a minted id whose record is kept (`state` not minted, `done` record gone): on the minted data new signers join the record's mask and, within 10 minutes of the mint, count for participation; on other data each signer gets an orphan mark once per id, and at `T` members Mint enters `mismatch` (answer `mismatch`; `mint` is then `paused` until `conflict`). Otherwise `ok <joined> <orphans>`. Never blocks a mint. |
 | `mint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)` | `String` | applies the Mint certificate of the deposit at T members of Mint's copy (`signature`), once, in any order. |
+| `mintMany(String entries)` | `String` | `mint` for several deposits. Entries `fields#sigs` joined by \n, at most 16, 20,480 characters and 64 signatures in all (`limit`); every one parsed first, then one line of answer each ([§5.4](../../docs/spec.md#54-certificates)). An open conflict `paused`, an amount above `MAX_DEPOSIT` `cap`. Lines: `applied`, `done`, `limit`, `blocked`, `signature`. |
+| `reportMany(String entries)` | `String` | `reportMintSigs` for several deposits, the same entries. Lines: `state` (not minted), `done` (record gone), `signature` (no member's), `ok <joined> <orphans>`, `mismatch`. |
 | `getState()` | `String` | state\|blocked\|blockedAt\|copyNonce\|blockDepositLimit (-1 none)\|mismatch 1/0\|t0. |
 | `getParams()` | `String` | bridgeFee\|minDeposit\|conversionRate\|conversionMin\|conversionMax\|swapFee\|bridgeFeeRate (6-decimal fractions and amounts). |
 | `getMint(long id)` | `String` | id\|status\|hash\|mask\|time\|other\|otherMask (status 0 not minted, 1 minted, record kept, 2 minted, record evicted). |
 | `getMintedBelow()` | `String` | mintedBelow\|nextOrderId: the watermark of the minted ids and the highest minted id + 1. |
+| `getMintsFrom(long id, int n)` | `String` | The `getMint` line of every id from max(id, 0) on, at most min(n, 100) and none above the highest minted, joined by \n; an id not minted shows status 0. |
+| `getCertsDone(String type, String keys)` | `String` | What `getCertDone` answers for each of 1 to 100 keys joined by `,` (`limit` otherwise), in their order, joined by \n. |
 | `getOrder(long id)` | `String` | The MintOrder fields in catalogue order, as a relayer signs them: depositId\|to\|net\|fee\|conversion\|maxCsPrice (to 0x hex, amounts in 10^-6 units); "" when not among the last 1,024. |
 | `getOrdersFrom(long id, int n)` | `String` | The kept orders among the ids id to id + min(n, 100), one getOrder line each, joined by \n. |
 | `getMismatch()` | `String` | depositId\|hashA\|hashB\|since of the open conflict, "" when there is none. |
@@ -1289,6 +1296,8 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | Method | Returns | Answer or effect |
 |---|---|---|
 | `proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback, String sigHex, String merklePath)` | `long` | Open to anyone in every state once linked, with no certificate: the claim is hashed in the vault's domain, the signer recovered from `sigHex` must be a key of the signer history with no false claim yet, not the caller's own, and the claim must be false against the records and roots. Records the false claim (the last 256 kept) and the `falseClaims` source end; returns the `falseId`. |
+| `relayMany(String type, String entries)` | `String` | `relay` for several `Burn` certificates (any other type `state`). Entries `fields#sigs` joined by \n, at most 16, 20,480 characters and 64 signatures in all (`limit`); every one parsed first, then one line of answer each ([§5.4](../../docs/spec.md#54-certificates)). Lines: `applied`, `done` (below `nextWithdrawalId`), `order` (above it), `signature`; after an entry that is not applied the later ids answer `order`. |
+| `getCertsDone(String type, String keys)` | `String` | What `getCertDone` answers for each of 1 to 100 keys joined by `,` (`limit` otherwise), in their order, joined by \n. |
 | `getState()` | `String` | state\|copyNonce\|t0\|nextWithdrawalId (copyNonce and t0 -1 before the genesis). |
 | `getParams()` | `String` | creditsConfirmations\|proofDepthMs (proofDepth = max(100, 10 x creditsConfirmations) blocks of 2,000 ms). |
 | `getWithdrawal(long id)` | `String` | id\|kind\|from\|to\|creditsTo\|fallback\|amount\|time\|hash of a kept record, "" when not kept (kind 0: creditsTo and fallback empty). |
@@ -1337,6 +1346,8 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `deliverCs(String wallet)` | `void` | , by anyone: the wallet's claim in one emitted transfer to the wallet itself. |
 | `claimCs()` | `void` | deliverCs for the caller. |
 | `register()` | `void` | , by anyone, in every state: the lazy work and nothing else (the hourly snapshot, the epoch roll), as Token's. A relayer calls it when a replay of the debits waits for a snapshot of a later hour and nobody calls. |
+| `relayMany(String type, String entries)` | `String` | `relay` for several `ExchangeCredit` certificates (any other type `state`; a kind above 2 throws before anything). Entries `fields#sigs` joined by \n, at most 16, 20,480 characters and 64 signatures in all (`limit`); every one parsed first, then one line of answer each ([§5.4](../../docs/spec.md#54-certificates)). Lines: `applied`, `done`, `limit` (beyond the window), `signature`, `later` (50 fills or more already made in this call: this entry and all after it). |
+| `getCertsDone(String type, String keys)` | `String` | What `getCertDone` answers for each of 1 to 100 keys joined by `,` (`limit` otherwise), in their order, joined by \n. `BandDay` is refused (`state`): this getter never reads the time. |
 | `getState()` | `String` | state\|copyNonce\|asks\|claims\|nextDebitId\|bandDay. |
 | `getBounds()` | `String` | asks\|claims\|debits\|credits (applied kept)\|pots (open epochs)\|pending payout entries, each n/bound. |
 | `getAccounts()` | `String` | Exchange's CS: asksEscrow\|claims\|dust\|pots (§10 I4). |

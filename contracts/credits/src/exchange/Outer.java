@@ -182,9 +182,7 @@ public class CsUsdcExchange extends SmartContract {
                 if (c.u8(1) > 2) {
                     throw Cert.bad();
                 }
-                credits.add(id);
-                credit(id, c.u8(1), c.b32(2), c.units(3), c.u64(4), now);
-                ends[CREDITS].add(key, Cert.hashStruct(c));
+                exchangeCredit(c, now);
                 return "applied";
             case Cert.C_BAND_DAY:
                 Cert.need(mask, core.copy.majority());
@@ -203,6 +201,59 @@ public class CsUsdcExchange extends SmartContract {
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /**
+     * Applies an ExchangeCredit certificate and its `credits` target end: the one way to apply it (relay, relayMany).
+     * Returns the fills it made.
+     */
+    private int exchangeCredit(Cert c, long now) {
+        long id = c.u64(0);
+        credits.add(id);
+        int fills = credit(id, c.u8(1), c.b32(2), c.units(3), c.u64(4), now);
+        ends[CREDITS].add(Cert.key(c), Cert.hashStruct(c));
+        return fills;
+    }
+
+    /**
+     * relayMany("ExchangeCredit", entries) (§5.4 "Several certificates in one call"): up to 16 certificates
+     * (Cert.many), every one parsed first (a kind above 2 throws there), then taken in order, one line each: `later`
+     * once 50 fills or more were made in this call (that entry and all after it), `done`, `limit` beyond the window
+     * (both before any recovery; neither is recorded), `signature` below the majority, else `applied` as by relay.
+     * Anything else refused throws and nothing of the call stays.
+     */
+    public String relayMany(String type, String entries) {
+        long now = begin(Gate.M_RELAY);
+        if (!linked() || !"ExchangeCredit".equals(type)) {
+            throw Err.err("state", "type");
+        }
+        String[] sigs = new String[16];
+        Cert[] c = Cert.many(type, entries, bridge(), sigs);
+        for (Cert x : c) {
+            if (x.u8(1) > 2) {
+                throw Cert.bad();
+            }
+        }
+        Members m = core.copy.members();
+        String[] out = new String[c.length];
+        int fills = 0;
+        for (int i = 0; i < c.length; i++) {
+            long id = c[i].u64(0);
+            if (fills >= MAX_FILLS) {
+                out[i] = "later";
+            } else if (credits.has(id)) {
+                out[i] = "done";
+            } else if (id - credits.below >= Done.WINDOW) {
+                out[i] = "limit";
+            } else if (Long.bitCount(Cert.signers(Cert.digest(EVM_CHAIN_ID, c[i]), sigs[i], m, 0L))
+                    < core.copy.majority()) {
+                out[i] = "signature";
+            } else {
+                fills += exchangeCredit(c[i], now);
+                out[i] = "applied";
+            }
+        }
+        return String.join("\n", out);
     }
 
     /** Room in the rolling 24 hours of applied kind-0 and kind-1 volume (H2) at now; rolls the window. */
@@ -239,9 +290,9 @@ public class CsUsdcExchange extends SmartContract {
      * that would open a claim below 1 CS is skipped. The asks are taken inside the band, at most price (kinds 0
      * and 1, 0 = none); the CS go to the wallet's claim, or to the epoch's pot for a slice (taker: the zero
      * wallet). One debit of kind 1 per maker; the rest one debit of kind 0 to the wallet, or of kind 2 for a slice
-     * (Task 10 ruling: the fund's csUSDC goes back to the fund, never to a wallet). They sum to amount (L7).
+     * (Task 10 ruling: the fund's csUSDC goes back to the fund, never to a wallet). They sum to amount (L7). Returns the number of fills.
      */
-    void credit(long id, int kind, byte[] wallet, long amount, long price, long now) {
+    int credit(long id, int kind, byte[] wallet, long amount, long price, long now) {
         long cap = kind == 0 ? MAX_CREDIT : kind == 1 ? CONVERSION_MAX_HARD : SLICE_MAX;
         long budget = amount > cap || kind < 2 && !claims.room(wallet, now) ? 0 : amount;
         if (kind < 2) {
@@ -303,6 +354,7 @@ public class CsUsdcExchange extends SmartContract {
         while (applied.size() > Done.WINDOW) {
             applied.pollFirstEntry();
         }
+        return fills.size();
     }
 
     /** Records debit nextDebitId (spec §5.7.2) and adds its leaf to the source end of `debits`. */
@@ -587,6 +639,22 @@ public class CsUsdcExchange extends SmartContract {
     @Getter
     public long getEpoch() {
         return epoch(getTime());
+    }
+
+    /** getCertDone for each of 1 to 100 keys joined by `,` (`limit`), in their order, joined by \n (§5.2). */
+    @Getter
+    public String getCertsDone(String type, String keys) {
+        if ("BandDay".equals(type)) {          // getCertDone reads the block time for it: not in a plain getter
+            throw Err.err("state", "type");
+        }
+        String[] k = keys.split(",", -1);
+        if (keys.isEmpty() || k.length > 100) {
+            throw Err.err("limit", "1 to 100 keys");
+        }
+        for (int i = 0; i < k.length; i++) {
+            k[i] = getCertDone(type, k[i]);
+        }
+        return String.join("\n", k);
     }
 
     //@MODULES

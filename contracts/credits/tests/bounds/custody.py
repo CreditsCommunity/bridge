@@ -13,7 +13,9 @@ Not reachable through public calls: 16 pending decisions and 256 subjects (Custo
 with 256 folds together; they are in the synthetic worst case (unit/custody/StateBudgetTest, 313,652 B).
 
 Timed: `relay Burn` with 33 and with 64 signatures; `proveFalseSignature` with a fold path, with a kept record;
-`relay SignerSet` with 43 and 64 signatures at N = 64; `relay Decision`; every getter.
+`relay SignerSet` with 43 and 64 signatures at N = 64; `relay Decision`; every getter. `relayMany` with one entry of 64
+signatures, and with 16 entries of 4 signatures, all applied: that one needs a copy of at most 7, so it runs at "seven",
+the state at the bounds after a SignerSet of seven members.
 """
 import os
 import sys
@@ -102,6 +104,13 @@ def decision(env, sg, pid, key, value, seq=1):
                    signers=list(range(33)))
 
 
+def burns_text(sg, nid, n, sigs):
+    """The entries of relayMany: n Burn certificates from nid on, each signed by the first `sigs` keys."""
+    cs = [sg.cert("Burn", cenv.burn_values(nid + i, ALICE, 1_000_000 + nid + i), signers=list(range(sigs)))
+          for i in range(n)]
+    return "\n".join(f"{c.fields}#{c.sigs}" for c in cs)
+
+
 def calls(env):
     sg, nonce, keysets, last = _s["sg"], _s["nonce"], _s["keysets"], _s["last"]
     n = len(sg.keys)
@@ -154,4 +163,15 @@ def calls(env):
                ("getCertDone", (env.S("Decision"), env.S("2")))]
     for g, a in getters:
         out.append(Call(g, None, g, a, Answer(env.get(g, *a))))
+    hundred = env.S(",".join(str(last - i) for i in range(100 if last >= 100 else last)))
+    out.append(Call("getCertsDone, 100 keys", None, "getCertsDone", (env.S("Burn"), hundred),
+                    Answer(env.get("getCertsDone", env.S("Burn"), hundred))))
+    out.append(Call("relayMany Burn, 1 entry of 64 signatures", RELAYER, "relayMany",
+                    (env.S("Burn"), env.S(burns_text(sg, nid, 1, 64))), Answer("applied")))
+    ks = certs.make_keys(7, "cb-seven")
+    assert relay(env, sg.signer_set(nonce + 1, cenv.members(ks), signers=list(range(33)))) == "applied"
+    env.save("seven")
+    out.append(Call("relayMany Burn, 16 entries of 4 signatures", RELAYER, "relayMany",
+                    (env.S("Burn"), env.S(burns_text(signer(ks), nid, 16, 4))),
+                    Answer("\n".join(["applied"] * 16)), state="seven"))
     return out

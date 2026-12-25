@@ -402,3 +402,21 @@ func TestARelayerThatLosesItsRecordHasNoVerdict(t *testing.T) {
 		t.Fatal("signed", n-before)
 	}
 }
+
+// As T4b, for the queue payment and the migration claim: with the guard itself stuck nothing revokes, and after 60 s
+// no verdict is in force for them either. (Each step sends nothing then: loops, TestQueuePaymentAsksTheVerdictInForce
+// and TestMigrationClaimAsksTheVerdictInForce.)
+func TestNoVerdictInForceForASendAfterSixtySeconds(t *testing.T) {
+	t.Parallel()
+	l := newLane(t, nil)
+	l.guard(t)
+	end := l.hangGuard(t)
+	if !l.x.r.InForce() {
+		t.Fatal("no verdict in force during a run of the guard")
+	}
+	l.g.W.Advance(61 * time.Second)
+	if l.x.r.InForce() {
+		t.Fatal("still in force after 60 s")
+	}
+	end()
+}

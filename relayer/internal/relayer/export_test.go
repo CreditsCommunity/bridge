@@ -23,3 +23,9 @@ func (r *Relayer) OnSign(f func()) {
 	}
 	r.gate.before.Store(&f)
 }
+
+// InForce is what a queue payment and a claim ask right before USDC is sent.
+func (r *Relayer) InForce() bool {
+	_, ok := r.current()
+	return ok
+}

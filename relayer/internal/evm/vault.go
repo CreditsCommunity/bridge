@@ -107,6 +107,7 @@ type VaultReader interface {
 	// QueueRange is at most n entries from index from, paid ones included, also behind the queue's head, where an
 	// entry set aside is still unpaid; tail is the index after the last entry.
 	QueueRange(ctx context.Context, from uint64, n int, block uint64) (entries []QueuedClaim, tail uint64, err error)
+	QueueState(ctx context.Context, block uint64) (QueueState, error)
 	Nonce(ctx context.Context, kind uint8, block uint64) (uint64, error)
 	PauseNonce(ctx context.Context, signer common.Address, block uint64) (uint64, error)
 	LastPauseByNodeWallet(ctx context.Context, nodeWallet [32]byte, block uint64) (uint64, error)

@@ -104,7 +104,7 @@ contract VaultHandler is VaultTestBase {
     address[11] internal _walletOf; // r => Polygon wallet evmWalletOfR(r)
     mapping(address => address) internal _subOwner; // submitter account => wallet that registered it
     mapping(address => address) internal _subOfWallet; // wallet => its current submitter
-    uint256 internal _gMaxPerTx = 0.5 ether;
+    uint256 internal _gMaxPerTx = 1 ether;
     uint256 internal _gPerHour = 2.5 ether;
     uint256 internal _gRefundHour; // now_ / 1 hours of `_gRefundInHour`
     uint256 internal _gRefundInHour;

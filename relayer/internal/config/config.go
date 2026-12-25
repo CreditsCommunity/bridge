@@ -127,6 +127,10 @@ type PolygonCfg struct {
 	MinSubmitterPOL  string   `toml:"min_submitter_pol"` // POL, decimal
 	// TrustOneTraceSource takes the trace of a single RPC: two that agree are needed otherwise.
 	TrustOneTraceSource bool `toml:"trust_one_trace_source"`
+	// QueuePayments has the submitter pay the vault's queued claims (spec 7.10); the vault does not refund their gas.
+	QueuePayments bool `toml:"queue_payments"`
+	// QueueMinUSDC is the smallest queued claim it pays; a smaller one is left to the claim page's button.
+	QueueMinUSDC string `toml:"queue_min_usdc"`
 }
 
 // KeysCfg describes key isolation.

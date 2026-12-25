@@ -140,7 +140,7 @@ contract GasPoolTest is VaultTestBase {
     }
 
     function _defaultGp() internal view returns (GasParams memory) {
-        return _gp(0.1 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether);
+        return _gp(0.1 ether, 50 ether, 1 ether, 500 gwei, 2.5 ether);
     }
 
     function _minDepositData(uint64 nonce, uint256 amount, uint256[] memory by) internal view returns (bytes memory) {
@@ -164,6 +164,12 @@ contract GasPoolTest is VaultTestBase {
                 (, lastOk) = abi.decode(logs[i].data, (uint256, bool));
             }
         }
+    }
+
+    function test_GasPool_launchParameters() public {
+        _deploy(3, 10_000 * USDC, 2_000 * USDC);
+        assertEq(vault.maxRefundPerTx(), 1 ether);
+        assertEq(vault.maxRefundPerHour(), 2.5 ether);
     }
 
     // ---------------------------------------------------------------- refunds
@@ -191,7 +197,7 @@ contract GasPoolTest is VaultTestBase {
         assertTrue(vault.isSigner(altKeyOf(2)));
         assertFalse(vault.isSigner(keyOf(2)));
         assertGt(refund, 0);
-        assertLe(refund, 0.5 ether);
+        assertLe(refund, 1 ether);
         assertEq(vault.gasPool(), 0.2 ether - refund);
         assertEq(address(vault).balance, vault.gasPool());
         assertEq(vault.refundedWindow(), refund);
@@ -427,11 +433,11 @@ contract GasPoolTest is VaultTestBase {
 
     function test_SetGasParams_hardCaps() public {
         _setupSeven();
-        _expectAboveCap(_gp(0.1 ether + 1, 50 ether, 0.5 ether, 500 gwei, 2.5 ether), 1);
-        _expectAboveCap(_gp(0.1 ether, 500 ether + 1, 0.5 ether, 500 gwei, 2.5 ether), 2);
+        _expectAboveCap(_gp(0.1 ether + 1, 50 ether, 1 ether, 500 gwei, 2.5 ether), 1);
+        _expectAboveCap(_gp(0.1 ether, 500 ether + 1, 1 ether, 500 gwei, 2.5 ether), 2);
         _expectAboveCap(_gp(0.1 ether, 50 ether, 5 ether + 1, 500 gwei, 2.5 ether), 3);
-        _expectAboveCap(_gp(0.1 ether, 50 ether, 0.5 ether, 5_000 gwei + 1, 2.5 ether), 4);
-        _expectAboveCap(_gp(0.1 ether, 50 ether, 0.5 ether, 500 gwei, 25 ether + 1), 5);
+        _expectAboveCap(_gp(0.1 ether, 50 ether, 1 ether, 5_000 gwei + 1, 2.5 ether), 4);
+        _expectAboveCap(_gp(0.1 ether, 50 ether, 1 ether, 500 gwei, 25 ether + 1), 5);
         assertEq(vault.nonces(IUsdcVault.MsgKind.GasParams), 0);
 
         GasParams memory g = _gp(0.1 ether, 500 ether, 5 ether, 5_000 gwei, 25 ether);
@@ -446,7 +452,7 @@ contract GasPoolTest is VaultTestBase {
         assertEq(vault.nonces(IUsdcVault.MsgKind.GasParams), 1);
 
         // replay and too few signatures
-        bytes memory replay = _gasParamsData(GasParams(1, 0.1 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether));
+        bytes memory replay = _gasParamsData(GasParams(1, 0.1 ether, 50 ether, 1 ether, 500 gwei, 2.5 ether));
         (bool ok, bytes memory ret) = address(vault).call(replay);
         assertFalse(ok);
         assertEq(bytes4(ret), IUsdcVault.BadNonce.selector);
@@ -460,7 +466,7 @@ contract GasPoolTest is VaultTestBase {
         _setupSeven();
         vm.warp(T0);
         assertEq(vault.gasFee(), vault.MAX_GAS_FEE()); // the fee at launch is the top: a vote can only lower it
-        _exec(address(this), _gasParamsData(_gp(0.05 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether)));
+        _exec(address(this), _gasParamsData(_gp(0.05 ether, 50 ether, 1 ether, 500 gwei, 2.5 ether)));
         assertEq(vault.currentGasFee(), 0.05 ether);
 
         usdc.mint(alice, 1_000 * USDC);
@@ -478,7 +484,7 @@ contract GasPoolTest is VaultTestBase {
         assertEq(vault.gasPool(), 0.05 ether);
 
         // back to the top, which is inclusive: a deposit with exactly 0.1 POL passes, one unit more does not
-        GasParams memory g = GasParams(2, 0.1 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether);
+        GasParams memory g = GasParams(2, 0.1 ether, 50 ether, 1 ether, 500 gwei, 2.5 ether);
         _exec(address(this), _gasParamsData(g));
         assertEq(vault.gasFee(), 0.1 ether);
         vm.startPrank(alice);

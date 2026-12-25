@@ -96,6 +96,9 @@ type vaultState struct {
 	queue             []evm.QueuedClaim
 	queueSigs         map[uint64][][65]byte
 	queueHead         int
+	// usdcRefuses: the token refuses every transfer of the vault; blacklisted: it refuses these recipients.
+	usdcRefuses bool
+	blacklisted map[common.Address]bool
 }
 
 type vaultDeposit struct {
@@ -433,39 +436,85 @@ func (s *vaultState) claimReserve(now int64, paused bool) int64 {
 func (w *World) ExecuteQueued(count int) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.vaultTx(func(s *vaultState, now int64) {
+	_, err := w.executeQueued(evm.QueueCall{Count: uint64(count)})
+	return err
+}
+
+// executeQueued is executeQueuedFrom of the vault (executeQueued when the call is not by index): the paid entries are
+// counted, a refused payout sets its entry aside, and a token that refuses every transfer reverts the call. The caller
+// holds mu.
+func (w *World) executeQueued(call evm.QueueCall) (paid uint64, err error) {
+	err = w.vaultTx(func(s *vaultState, now int64) {
+		paid = 0
 		if s.paused {
 			vthrow("VaultPaused")
 		}
-		end := min(len(s.queue), s.queueHead+count)
-		window, reserve, reserved := s.window.total(now), int64(0), false
-		for i := s.queueHead; i < end; i++ {
+		head := s.queueHead
+		from := head
+		if call.ByIndex {
+			from = int(call.From)
+		}
+		end := len(s.queue)
+		if from < end && call.Count < uint64(end-from) {
+			end = from + int(call.Count)
+		}
+		window, reserve, reservedAt := s.window.total(now), int64(0), -1
+		for i := head; i < min(head+reserveScan, len(s.queue)); i++ {
+			q := s.queue[i]
+			if !q.Paid && int64(q.UnlockTime) <= now && q.Amount.Int64() <= s.userUsdc {
+				reserve, reservedAt = q.Amount.Int64(), i
+				break
+			}
+		}
+		for i := from; i < end; i++ {
+			if i == reservedAt {
+				reserve = 0
+			}
 			q := s.queue[i]
 			amount := q.Amount.Int64()
-			if q.Paid || int64(q.UnlockTime) > now || amount > s.userUsdc {
+			aside := q.UnlockTime == evm.SetAside
+			if q.Paid || amount > s.userUsdc {
+				continue
+			}
+			if aside && i != from && i >= head || !aside && int64(q.UnlockTime) > now {
 				continue
 			}
 			fits := window+amount+reserve <= s.dailyCap
 			if amount > s.dailyCap {
 				fits = window == 0 && reserve == 0
 			}
-			if fits {
-				to := q.To
-				if q.Kind == 1 && !(to == s.migrationTarget && now >= s.migrationTime &&
-					now < int64(q.FirstSeen)+migrationFallback) {
-					to = q.Fallback
+			if !fits {
+				if reserve == 0 && !aside {
+					reserve = amount
 				}
-				s.queue[i].Paid = true
-				claim := q.Claim()
-				w.pay(s, evm.ClaimEvent{ID: q.ID, Kind: q.Kind, Amount: claim.Amount, Claim: &claim,
-					Sigs: s.queueSigs[q.Index]}, to, now, amount)
-				window += amount
-			} else if !reserved {
-				reserve, reserved = amount, true
+				continue
 			}
+			to := q.To
+			if q.Kind == 1 && !(to == s.migrationTarget && now >= s.migrationTime &&
+				now < int64(q.FirstSeen)+migrationFallback) {
+				to = q.Fallback
+			}
+			if s.usdcRefuses || s.blacklisted[to] {
+				if s.usdcRefuses {
+					vthrow("TokenRefusesAll")
+				}
+				s.queue[i].UnlockTime = evm.SetAside
+				continue
+			}
+			s.queue[i].Paid = true
+			claim := q.Claim()
+			w.pay(s, evm.ClaimEvent{ID: q.ID, Kind: q.Kind, Amount: claim.Amount, Claim: &claim,
+				Sigs: s.queueSigs[q.Index]}, to, now, amount)
+			window += amount
+			paid++
 		}
-		for s.queueHead < end && s.queue[s.queueHead].Paid {
-			s.queueHead++
+		if from <= head {
+			h := head
+			for h < end && (s.queue[h].Paid || s.queue[h].UnlockTime == evm.SetAside) {
+				h++
+			}
+			s.queueHead = h
 		}
 	})
+	return paid, err
 }

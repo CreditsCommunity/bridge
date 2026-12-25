@@ -250,13 +250,21 @@ func (s lying) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.
 type flakySubmitter struct {
 	evm.Submitter
 	p *process
+	h *chaos
 }
 
 func (s flakySubmitter) Submit(ctx context.Context, u evm.SignedUpdate) (common.Hash, error) {
+	if s.h.holds(u.Kind) {
+		err := errors.New("chaos: the update is held back")
+		s.h.sent(s.p.x.i, u.Kind, err)
+		return common.Hash{}, err
+	}
 	if err := s.p.call("submitter", "Submit", u.Kind); err != nil {
+		s.h.sent(s.p.x.i, u.Kind, err)
 		return common.Hash{}, err
 	}
 	h, err := s.Submitter.Submit(ctx, u)
+	s.h.sent(s.p.x.i, u.Kind, err)
 	if err == nil && s.p.w.rate["submitter"] > 0 && s.p.chance("submit unknown") < 0.3 {
 		return h, &evm.SendUnknownError{Hash: h, Hashes: []common.Hash{h}}
 	}
@@ -315,6 +323,14 @@ type chaos struct {
 	broken  []string
 	liars   map[int]bool // relayers a scenario has slashed on purpose
 	trace   uint64
+
+	// the queue payments (chaos_queue_test.go); drains: the run ends by paying the queue
+	drains bool
+	qmu    sync.Mutex
+	late   []lateQueue
+	unsent map[int]waitingSend
+	// holding is the round until which updates of heldKind are not taken
+	holding int
 }
 
 func newChaos(t *testing.T, seed int64, o options) *chaos {
@@ -327,7 +343,7 @@ func newChaos(t *testing.T, seed int64, o options) *chaos {
 	h := &chaos{storm: 0.2, seed: seed, rng: rand.New(rand.NewSource(seed)), procs: make([]*process, n), back: make([]int, n),
 		lives: make([]int, n), cursor: make([]uint64, n), signed: map[string][32]byte{},
 		facts: map[string]map[[32]byte][]int{}, claims: map[string][32]byte{}, events: map[string]int{},
-		refusal: map[string]int{}, paid: map[uint64]bool{}, liars: map[int]bool{}}
+		refusal: map[string]int{}, paid: map[uint64]bool{}, liars: map[int]bool{}, unsent: map[int]waitingSend{}}
 	for range n {
 		h.weather = append(h.weather, &weather{rate: map[string]float64{}, fate: map[sim.FateKind]float64{}})
 		h.until = append(h.until, map[string]int{})
@@ -358,7 +374,7 @@ func (h *chaos) wire(x *node, d *relayer.Deps) {
 	must(x.c.t, err)
 	d.Polygon = polygon
 	d.Vault = flakyVault{d.Vault.(vaultAll), p, "vault"}
-	d.Submitter = flakySubmitter{d.Submitter, p}
+	d.Submitter = flakySubmitter{d.Submitter, p, h}
 	d.Peers, d.Own = flakyPeers{d.Peers, p, "peers"}, flakyPeers{d.Own, p, "peers"}
 	d.Clock = skewed{d.Clock, w}
 }
@@ -563,6 +579,7 @@ func (h *chaos) step() {
 		h.trouble()
 		h.act()
 	}
+	h.mineLate()
 	for i, x := range h.N {
 		if !x.up {
 			continue
@@ -711,7 +728,8 @@ func (h *chaos) served() (missing []string) {
 		}
 	}
 	for _, b := range h.burns {
-		if !h.W.Paid(b.id) {
+		// a queued claim waits for the daily window: drain has its own check
+		if !h.W.Paid(b.id) && !(h.drains && h.queued(b.id)) {
 			missing = append(missing, "withdrawal "+strconv.FormatUint(b.id, 10))
 		}
 	}
@@ -774,6 +792,7 @@ func (h *chaos) unpause(unfounded bool) {
 
 // finish checks what must hold at the end of a run and reports it.
 func (h *chaos) finish() {
+	h.checkQueue()
 	credited := map[string]int{}
 	for _, r := range h.W.Relays(cert.MintOrder) {
 		if r.Outcome == "applied" {
@@ -874,7 +893,9 @@ func TestChaos(t *testing.T) {
 	for seed := first; seed < first+seeds; seed++ {
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
 			t.Parallel()
-			o := options{Options: sim.Options{Relayers: n}, noPrime: true, faults: map[int]string{}}
+			// a low daily cap, so that claims are queued and the relayers pay them
+			o := options{Options: sim.Options{Relayers: n, DailyCap: units.CsUSDC(envInt("CHAOS_DAILY_CAP", 100)) * usdc},
+				noPrime: true, faults: map[int]string{}}
 			r := rand.New(rand.NewSource(seed + 1<<40))
 			for i := range int(envInt("CHAOS_LIARS", 0)) {
 				o.faults[n-1-i] = dishonest[r.Intn(len(dishonest))]
@@ -888,7 +909,9 @@ func TestChaos(t *testing.T) {
 			for range rounds {
 				h.step()
 			}
+			h.drains = true
 			h.settle(200)
+			h.drain(int(envInt("CHAOS_DRAIN", 600)))
 			h.finish()
 		})
 	}

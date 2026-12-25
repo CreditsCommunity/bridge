@@ -432,6 +432,22 @@ func (m *measures) facts(ctx context.Context) (string, error) {
 
 var tenNames = []string{"Registry", "Bonds", "Token", "Mint", "Custody", "Exchange", "Attest", "Tally", "Gov", "Rewards"}
 
+// replayGuard is the files a replay's executor is kept from, laid out as a relayer's.
+func replayGuard(e *harness.Env) (p archive.Protected, err error) {
+	root := filepath.Join(e.Work, "replay-protected")
+	for _, d := range []string{"keys", "db", "public", "control"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			return p, err
+		}
+	}
+	var c config.Config
+	c.Keys.Dir = filepath.Join(root, "keys")
+	c.Store.Path = filepath.Join(root, "db", "store.db")
+	c.Publish.Dir = filepath.Join(root, "public")
+	c.Control.Socket = filepath.Join(root, "control", "ctl.sock")
+	return archive.ProtectedPaths(c), nil
+}
+
 // replay rebuilds the records of Token, Mint and Custody from the real node's history on the community executor
 // (spec 7.10), and times it. The rebuilt burns and credits of Token and mint orders of Mint are compared with the ones
 // the contracts hold, and Custody's withdrawals with the rebuilt burns.
@@ -442,17 +458,10 @@ func (m *measures) replay(ctx context.Context) (string, error) {
 		return "", err
 	}
 	jar, jdk := e.ExecutorJar()
-	root := filepath.Join(e.Work, "replay-protected")
-	for _, d := range []string{"keys", "db", "public", "control"} {
-		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
-			return "", err
-		}
+	protected, err := replayGuard(e)
+	if err != nil {
+		return "", err
 	}
-	var protected config.Config
-	protected.Keys.Dir = filepath.Join(root, "keys")
-	protected.Store.Path = filepath.Join(root, "db", "store.db")
-	protected.Publish.Dir = filepath.Join(root, "public")
-	protected.Control.Socket = filepath.Join(root, "control", "ctl.sock")
 	// only an executor in its module form can replay: the others are not tried
 	got := map[string]string{"official": "skipped: the replay needs the executor in its module form " +
 		"(executor-community-4 and later)"}
@@ -468,7 +477,7 @@ func (m *measures) replay(ctx context.Context) (string, error) {
 			}
 			r := archive.NewReplayer(config.ReplayCfg{ExecutorJar: executor.jar, JDK: jdk, Classes: classes}, e.Chain(),
 				archive.WithTargets(map[cert.Target][32]byte{c.target: key}),
-				archive.WithProtected(archive.ProtectedPaths(protected)))
+				archive.WithProtected(protected))
 			before, err := m.records(ctx, c.name)
 			if err != nil {
 				return "", err

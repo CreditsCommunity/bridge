@@ -343,16 +343,30 @@ contract PauseTest is VaultTestBase {
 
     // ------------------------------------------------------------ extra cases
 
-    function test_Pause_pausedClaimHonoursReservedHead() public {
+    function test_Pause_pausedClaimIgnoresTheReservedHead() public {
         // normal mode: fill the window, queue a 500 claim behind the cap
         _paid(_wl(frank, 2_000 * USDC));
         _queued(_wl(frank, 500 * USDC));
         vm.warp(T0 + 24 hours);
         _pause(1);
-        // window empty, head of 500 reserved: 999 fits (999 + 500 <= 2,000), 600 more does not
+        // window empty; the head of 500 cannot be paid while paused and reserves nothing (D2): 999 + 600 fit the cap
         _paid(_wl(frank, 999 * USDC));
-        _expectRefused(frank, 600 * USDC, true, IUsdcVault.PausedClaimRefused.selector);
-        _paid(_wl(frank, 501 * USDC));
+        _paid(_wl(frank, 600 * USDC));
+        // the daily cap itself still holds: 999 + 600 + 402 > 2,000
+        _expectRefused(frank, 402 * USDC, true, IUsdcVault.PausedClaimRefused.selector);
+        _paid(_wl(frank, 401 * USDC));
+    }
+
+    /// @dev A queued claim of the whole daily cap does not stop small claims for the time of the pause (D2), and
+    ///      after the unpause it reserves again.
+    function test_Pause_queuedClaimOfTheDailyCapDoesNotStopSmallClaims() public {
+        _paid(_wl(frank, 100 * USDC));
+        _queued(_wl(frank, 2_000 * USDC));
+        _pause(1);
+        vm.warp(T0 + 30 days);
+        _paid(_wl(frank, 5 * USDC));
+        vault.h_setPaused(false);
+        _queued(_wl(frank, 5 * USDC));
     }
 
     function test_Pause_pausedClaimAlreadyClaimed() public {

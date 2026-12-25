@@ -352,7 +352,11 @@ func (w *World) claim(c eip712.Claim, sigs [][65]byte) error {
 		}
 		majority := whitelisted > 0 && wl >= whitelisted/2+1
 		overUndelayed := !majority && s.undelayed.total(now)+amount > vaultDelayThreshold
-		overCap := s.window.total(now)+amount+s.reservedHead(now) > s.dailyCap
+		reserve := s.reservedHead(now)
+		if paused { // the queue cannot be paid while paused: its head reserves nothing against a small claim (D2)
+			reserve = 0
+		}
+		overCap := s.window.total(now)+amount+reserve > s.dailyCap
 		if paused && (overUndelayed || overCap) {
 			vthrow("PausedClaimRefused")
 		}

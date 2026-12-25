@@ -372,7 +372,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         // H3: no whitelist majority above the undelayed allowance
         bool overUndelayed = !wlMajority && _undelayedWindow.total(block.timestamp) + c.amount > DELAY_THRESHOLD;
         // M4/F10: over the rolling daily cap, or would eat the oldest unlocked claim's room
-        (uint256 reserve,) = _reservedHead();
+        // while paused the queue cannot be paid, so its head reserves nothing against a small claim (D2, F1-2)
+        uint256 reserve;
+        if (!isPaused) (reserve,) = _reservedHead();
         bool overCap = _window.total(block.timestamp) + c.amount + reserve > dailyCap;
         if (isPaused && (overUndelayed || overCap)) revert PausedClaimRefused();
         claimed[c.withdrawalId] = true;

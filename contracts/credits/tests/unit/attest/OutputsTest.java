@@ -179,6 +179,35 @@ final class OutputsTest {
         Check.eq(CsUsdcAttest.Enc.of(want.acc), CsUsdcAttest.Enc.of(c.acc));
     }
 
+    /**
+     * The order of Attest's lazy step (Outer.begin): the ended epochs close before the day's expected is added. With two
+     * ended epochs still open after an idle time, the other order finds no place for the epoch of now and loses that day's
+     * expected (review F2, note).
+     */
+    static void testEndedEpochsCloseBeforeTheDaysExpected() {
+        long week = CsUsdcAttest.Outputs.EPOCH_MS;
+        byte[][] nodes = nodes(2);
+        String k = CsUsdcAttest.Enc.encode(nodes[0]);
+        for (int order = 0; order < 2; order++) {
+            CsUsdcAttest.Outputs out = new CsUsdcAttest.Outputs();
+            CsUsdcAttest.Chan c = new CsUsdcAttest.Chan("participation.attest");
+            out.expectDay(TODAY, T0, T0, nodes, budget());                      // epoch 0
+            out.expectDay(TODAY + 7, T0 + week + 1, T0, nodes, budget());       // epoch 1, in its first 10 minutes: both open
+            Check.eq(2, out.open.size());
+            long now = T0 + 3 * week + 1;                                       // nobody called for two weeks
+            if (order == 0) {
+                out.close(now, T0, nodes, c, BRIDGE, budget());
+                out.expectDay(TODAY + 21, now, T0, nodes, budget());
+                Check.eq(2L, out.open.get(3L).get(k)[1]);
+            } else {
+                out.expectDay(TODAY + 21, now, T0, nodes, budget());
+                out.close(now, T0, nodes, c, BRIDGE, budget());
+                Check.isTrue(out.open.get(3L) == null, "the old order: the day's expected is lost");
+            }
+            Check.eq(2L, c.count);
+        }
+    }
+
     static void testParticipationEpochsWalletsAndClosedAreBounded() {
         CsUsdcAttest.Outputs out = new CsUsdcAttest.Outputs();
         CsUsdcAttest.Chan c = new CsUsdcAttest.Chan("participation.attest");

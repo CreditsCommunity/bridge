@@ -162,7 +162,7 @@ public class CsUsdcRewards extends SmartContract {
         long[] r = mirror.apply(c, now);
         boolean first = statusWin.first(c.u64(0));
         for (int s = 0; s < Mirror.MAX; s++) {
-            if ((r[1] >>> s & 1) != 0) {
+            if (((r[1] | r[2]) >>> s & 1) != 0) {              // the record left the mirror, or it is a new life of its wallet
                 acct.free(s);
             }
         }

@@ -498,7 +498,7 @@ func (m *rewardsModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 		m.end("participation."+strings.ToLower(cert.Target(num(f, 1)).String())).add(f.Key(), f.StructHash(c.w.bridge))
 		return "applied"
 	case cert.RelayerStatus:
-		return m.mirror.relayStatus(c, &m.base, &m.statusWin, f, sigs, m.free, nil)
+		return m.mirror.relayStatus(c, &m.base, &m.statusWin, f, sigs, m.free, m.free)
 	}
 	throw("state", "type")
 	return ""

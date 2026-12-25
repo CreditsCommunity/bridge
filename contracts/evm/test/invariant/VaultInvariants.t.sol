@@ -21,7 +21,7 @@ abstract contract VaultInvariantsBase is Test {
         vault = h.v();
         usdc = h.token();
         targetContract(address(h));
-        bytes4[] memory sel = new bytes4[](18);
+        bytes4[] memory sel = new bytes4[](21);
         sel[0] = VaultHandler.deposit.selector;
         sel[1] = VaultHandler.burn.selector;
         sel[2] = VaultHandler.claim.selector;
@@ -40,6 +40,9 @@ abstract contract VaultInvariantsBase is Test {
         sel[15] = VaultHandler.migrate.selector;
         sel[16] = VaultHandler.blacklist.selector;
         sel[17] = VaultHandler.setWhitelist.selector;
+        sel[18] = VaultHandler.bigClaim.selector;
+        sel[19] = VaultHandler.walk.selector;
+        sel[20] = VaultHandler.hoursOn.selector;
         targetSelector(FuzzSelector(address(h), sel));
     }
 
@@ -141,6 +144,13 @@ abstract contract VaultInvariantsBase is Test {
         assertFalse(h.violationPaused(), h.violationNote());
     }
 
+    /// @dev H3: a claim above DELAY_THRESHOLD that no majority of the whitelist signed is paid no sooner than 24 hours
+    ///      after it, and the claims paid at once without one stay within the threshold a day.
+    function invariant_delayedClaimsWait() public view {
+        assertFalse(h.violationDelay(), h.violationNote());
+        assertLe(vault.undelayedWindowTotal(), vault.DELAY_THRESHOLD(), "H3: undelayed total");
+    }
+
     /// @dev The head passes only entries that are paid or set aside, and never the tail (spec 6.3).
     function invariant_queueHeadPassesOnlyPaidOrSetAside() public view {
         uint256 head = vault.queueHead();
@@ -164,6 +174,7 @@ abstract contract VaultInvariantsBase is Test {
         invariant_I17_capRules();
         invariant_I20_gasPool();
         invariant_pausedPaysOnlySmallClaims();
+        invariant_delayedClaimsWait();
     }
 }
 
@@ -177,7 +188,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
 
     // ------------------------------------------------------------- handler coverage
 
-    bytes32[18] internal ACTIONS = [
+    bytes32[21] internal ACTIONS = [
         bytes32("deposit"),
         "burn",
         "claim",
@@ -195,10 +206,13 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "gasParams",
         "migrate",
         "blacklist",
-        "setWhitelist"
+        "setWhitelist",
+        "bigClaim",
+        "walk",
+        "hoursOn"
     ];
 
-    bytes32[17] internal EVENTS = [
+    bytes32[20] internal EVENTS = [
         bytes32("claimOutcomePaid"),
         "claimOutcomeQueued",
         "Claimed",
@@ -215,7 +229,10 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "founderRemovalFinalized",
         "whitelistFallbackSet",
         "executeQueuedFrom",
-        "setAsidePaid"
+        "setAsidePaid",
+        "delayedClaim",
+        "walkOnLockedHead",
+        "delayedPaid"
     ];
 
     mapping(bytes32 => uint256) internal _calls;
@@ -227,25 +244,25 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         return _claimErrs[sel];
     }
 
-    /// @dev Not an invariant: drives 32 sequences (start modes 0, 1, 2 in turn: open, end of life with the good target, with the partial target) of 128 pseudo-random handler calls (the campaign's shape), checks
+    /// @dev Not an invariant: drives 32 sequences (start modes 0, 1, 2 in turn: open, end of life with the good target, with the partial target) of 160 pseudo-random handler calls (the campaign's shape), checks
     ///      the invariants after each call, and requires every action and every payout path to have succeeded at
     ///      least once, so that a handler whose calls all fail cannot pass silently. Logs the counts.
     function test_handlerCoverage() public {
-        vm.pauseGasMetering(); // 3,072 calls exceed the block gas limit of a test
+        vm.pauseGasMetering(); // 5,120 calls exceed the block gas limit of a test
         for (uint256 run = 0; run < 32; run++) {
             h = new VaultHandler(uint8(run % 3));
             vault = h.v();
             usdc = h.token();
-            for (uint256 i = 0; i < 128; i++) {
+            for (uint256 i = 0; i < 160; i++) {
                 uint256 s = uint256(keccak256(abi.encode(run, i)));
-                _drive(s % 18, uint256(keccak256(abi.encode(s, 1))), uint256(keccak256(abi.encode(s, 2))));
+                _drive(s % 21, uint256(keccak256(abi.encode(s, 1))), uint256(keccak256(abi.encode(s, 2))));
                 _checkAll();
             }
-            for (uint256 k = 0; k < 18; k++) {
+            for (uint256 k = 0; k < 21; k++) {
                 _calls[ACTIONS[k]] += h.calls(ACTIONS[k]);
                 _oks[ACTIONS[k]] += h.oks(ACTIONS[k]);
             }
-            for (uint256 k = 0; k < 17; k++) {
+            for (uint256 k = 0; k < 20; k++) {
                 _events[EVENTS[k]] += h.events_(EVENTS[k]);
             }
             _events["claimNothingBurned"] += h.events_("claimNothingBurned");
@@ -257,7 +274,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
             ] += h.claimErrors(IUsdcVault.InsufficientUserFunds.selector);
         }
         console.log("action          calls  ok");
-        for (uint256 k = 0; k < 18; k++) {
+        for (uint256 k = 0; k < 21; k++) {
             console.log(
                 string.concat(
                     _name(ACTIONS[k]), " ", vm.toString(_calls[ACTIONS[k]]), " ", vm.toString(_oks[ACTIONS[k]])
@@ -276,7 +293,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
             _errs(IUsdcVault.InsufficientUserFunds.selector)
         );
         console.log("events / outcomes");
-        for (uint256 k = 0; k < 17; k++) {
+        for (uint256 k = 0; k < 20; k++) {
             console.log(string.concat(_name(EVENTS[k]), " ", vm.toString(_events[EVENTS[k]])));
             assertGt(_events[EVENTS[k]], 0, _name(EVENTS[k]));
         }
@@ -300,7 +317,10 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         else if (k == 14) h.gasParams(a);
         else if (k == 15) h.migrate(a);
         else if (k == 16) h.blacklist(a);
-        else h.setWhitelist(a);
+        else if (k == 17) h.setWhitelist(a);
+        else if (k == 18) h.bigClaim(a, b);
+        else if (k == 19) h.walk(a);
+        else h.hoursOn(a);
     }
 
     function _name(bytes32 b) internal pure returns (string memory) {

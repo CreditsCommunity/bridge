@@ -3,6 +3,7 @@ package relayer_test
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,8 +25,7 @@ func (l laneRig) burnAndDeposit(t *testing.T) (burn, deposit uint64) {
 	must(t, err)
 	deposit = l.g.W.Deposit(user(1), 100_000_000, 0)
 	l.g.jump(t, 30*time.Second)
-	l.slow(t) // the archive takes the burn up
-	l.g.jump(t, 30*time.Second)
+	l.archived(t)
 	return burn, deposit
 }
 
@@ -34,6 +34,30 @@ func (l laneRig) has(t *testing.T, ty cert.Type, id uint64) bool {
 	rec, ok, err := l.x.st.Cert(ty, strconv.FormatUint(id, 10))
 	must(t, err)
 	return ok && rec.Sig != ([65]byte{})
+}
+
+// said logs what the lane's relayer said of its steps, when the test failed.
+func (l laneRig) said(t *testing.T) {
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		for _, line := range strings.Split(l.x.logs.String(), "\n") {
+			if strings.Contains(line, "urn") || strings.Contains(line, "Archive") || strings.Contains(line, "not signed") {
+				t.Log(line)
+			}
+		}
+	})
+}
+
+// archived has the archive take up what was just burned, under a verdict whose head is above it, and lets it get deep.
+func (l laneRig) archived(t *testing.T) {
+	t.Helper()
+	l.guard(t)
+	l.slow(t)
+	l.g.jump(t, 30*time.Second)
+	l.guard(t)
+	l.slow(t)
 }
 
 // hangGuard starts a run of the guard whose watchdog does not return; end lets the guard give it up.
@@ -54,6 +78,7 @@ func (l laneRig) hangGuard(t *testing.T) (end func()) {
 func TestTheLaneGoesOnDuringAGuardRun(t *testing.T) {
 	t.Parallel()
 	l := newLaneOf(t, 3, nil)
+	l.said(t)
 	burn, deposit := l.burnAndDeposit(t)
 	l.guard(t)
 	end := l.hangGuard(t)
@@ -69,6 +94,7 @@ func TestTheLaneGoesOnDuringAGuardRun(t *testing.T) {
 func TestIncompleteWatchdogLetsOnlyTheBurnThrough(t *testing.T) {
 	t.Parallel()
 	l := newLaneOf(t, 3, nil)
+	l.said(t)
 	burn, deposit := l.burnAndDeposit(t)
 	l.broken.Store(true)
 	l.guard(t)
@@ -350,6 +376,7 @@ func TestTheFirstFailureDropsTheVerdict(t *testing.T) {
 func TestTheLaneVouchesForNothingAboveTheVerdictsHead(t *testing.T) {
 	t.Parallel()
 	l := newLaneOf(t, 3, nil)
+	l.said(t)
 	l.funded(t)
 	l.guard(t)
 	burn, err := l.g.W.BurnForEvm(user(1), 10_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a1"))
@@ -360,8 +387,8 @@ func TestTheLaneVouchesForNothingAboveTheVerdictsHead(t *testing.T) {
 	if l.has(t, cert.Burn, burn) {
 		t.Fatal("signed a burn above the verdict's head")
 	}
+	l.archived(t)
 	l.guard(t)
-	l.slow(t)
 	l.lane(t)
 	if !l.has(t, cert.Burn, burn) {
 		t.Fatal("not signed under the next verdict", l.x.r.Alarms())

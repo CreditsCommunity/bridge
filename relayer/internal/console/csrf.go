@@ -54,11 +54,19 @@ func isNonce(s string) bool {
 	return err == nil && len(b) == 16
 }
 
-// signer is the secret of x that signed this request, once: nil for none, a used nonce or an idle secret.
-func (s *Server) signer(x *session, r *http.Request, body []byte) []byte {
+// A request that a tab of the session signed, and that is refused all the same.
+const (
+	refusedIdle   = "this tab has not been used for 30 minutes, or has signed too many requests: sign in again"
+	refusedReplay = "this request was taken before"
+)
+
+// signer is the secret of x that signed this request, once: a nil key for none. refused says why a request that a
+// tab did sign is not taken (an idle secret, which is ended, or a used nonce): the key is returned all the same, to
+// sign the refusal, so that the tab knows the answer for the console's and not for another program's.
+func (s *Server) signer(x *session, r *http.Request, body []byte) (key []byte, refused string) {
 	nonce, got := r.Header.Get(nonceHeader), r.Header.Get(proofHeader)
 	if !isNonce(nonce) {
-		return nil
+		return nil, ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -69,15 +77,15 @@ func (s *Server) signer(x *session, r *http.Request, body []byte) []byte {
 		now := s.clk.Now()
 		if idle := now.Sub(t.used); idle >= idleLife || idle < -failureWindow || len(t.nonces) >= maxNonces {
 			x.tabs = slices.Delete(x.tabs, i, i+1)
-			return nil
+			return t.key, refusedIdle
 		}
 		if t.nonces[nonce] {
-			return nil
+			return t.key, refusedReplay
 		}
 		t.nonces[nonce], t.used = true, now
-		return t.key
+		return t.key, ""
 	}
-	return nil
+	return nil, ""
 }
 
 // proofs signs a page for each tab of x: the tab that asked finds its own. It does not count as the tab's use.

@@ -1551,8 +1551,13 @@ ssh -o ExitOnForwardFailure=yes -L 8547:127.0.0.1:8547 server   # and open http:
 Sign in with the content of the token file. **Never expose the console**: no port forwarding on the server, no
 reverse proxy, no `0.0.0.0`. It speaks plain HTTP, which only the SSH tunnel protects.
 
-If the tunnel dropped, do not reload the page: close the tab, restore the tunnel and open a new one (a reload is
-loaded from whatever holds the port, and that can read the tab's secret). Close the console's tabs when the tunnel ends, and do not type the token if `ssh` reported that the port was taken, or
+The tab that signed in keeps its secret in the page's memory only, and never loads another document: the menu's
+pages are put in place of what is shown, each after the console has proved that the answer is its own. So a reload
+(F5), a typed address or a bookmark opens a page with no secret, which shows the state and asks you to sign in
+again before it prepares anything; whatever answers on the port then finds nothing of the tab's. While the
+connection is lost the page says so and takes its menu away until the console answers again: restore the tunnel and
+wait, or open a new tab and sign in. Close the console's tabs when the tunnel ends, and do not type the token if
+`ssh` reported that the port was taken, or
 while the relayer raises `console-down`: another program may be answering on the port. Over plain HTTP it can show a
 false sign-in page, which the console cannot prevent. After a doubt, make a new token file.
 
@@ -1564,8 +1569,12 @@ false sign-in page, which the console cannot prevent. After a doubt, make a new 
 - What needs a file or a key on the server (`keygen`, `bond`, `apply`, `lock-bond`, `genesis-sign`) stays on the
   command line.
 - What the pages show is read at most every 30 seconds (the channels: every 5 minutes), and again after an operation.
-  The dashboard updates itself only while the console proves that it is the one answering; on an answer that is not its own the
-  page drops the tab's secret and stops. The token is typed on the sign-in page only.
+  The dashboard updates itself only while the console proves that it is the one answering; on an answer without that
+  proof the page drops the tab's secret, takes away its links and stops. It then says "This answer is not signed by
+  the console this tab signed in to": the relayer was restarted or your sign-in has ended (12 hours), or another
+  program answers on the port. The page cannot tell which, so in each case close the tab, check that the relayer runs
+  and that the tunnel is up, and sign in from a new tab. A tab that was only idle for 30 minutes is told so by the
+  console itself, and gets a link to the sign-in page. The token is typed on the sign-in page only.
 - **Pending** (applications, proposals, decisions, claims) is read with paid calls, so no page reads it by itself:
   "Read again (paid)" does, at most once in 10 minutes, and the pages show its age. After an operation it is marked old.
 - The paid reads of the operator, from the console and `ctl` together, are at most 100 of the day's
@@ -1575,7 +1584,7 @@ false sign-in page, which the console cannot prevent. After a doubt, make a new 
 - Cookies are not bound to a port: a program serving another port of `127.0.0.1` on your computer may receive the
   console's cookie, with which it can read the pages but change nothing and cause no paid read. To change something a
   tab needs the secret it got when you signed in, which it uses to sign its requests and never sends again; a new tab,
-  or a reopened browser, shows the pages and links to the sign-in page before it prepares anything.
+  a reloaded page or a reopened browser shows the pages and links to the sign-in page before it prepares anything.
 - On a shared computer other local programs can reach the tunnel's port: sign out when done.
 - If the console cannot start, the relayer runs all the same, with the alarm `console-down`.
 

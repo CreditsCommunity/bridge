@@ -36,9 +36,9 @@ func (a *altered) ControlEnv() *loops.Env {
 	return e
 }
 
-func (g *rig) altered() (*control.Service, *altered) {
+func (g *rig) altered() (operator, *altered) {
 	a := &altered{Relayer: g.Nodes[0].r}
-	return control.NewService(a, control.Options{}), a
+	return operator{control.NewService(a, control.Options{}), g.Nodes[0]}, a
 }
 
 type deadSource struct{ evm.Source }

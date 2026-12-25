@@ -171,10 +171,12 @@ type Relayer struct {
 	filesRead, restored bool
 	// leftOut are the own lists of epochs not taken back yet; took says that a certificate was taken into the store
 	// since Restore last ran. The steps set it too.
-	leftOut   []ownCert
-	took      atomic.Bool
-	cycleHead int64
-	steps     []*task
+	leftOut []ownCert
+	// unpublished are the withdrawals whose claim file is still to be written again (recover.go).
+	unpublished []uint64
+	took        atomic.Bool
+	cycleHead   int64
+	steps       []*task
 	// resume is the step a cycle that ran out of budget starts from.
 	resume int
 	// now are the values of the running cycle.
@@ -184,11 +186,9 @@ type Relayer struct {
 	closed    bool
 	status    chan struct{} // closed when the status being written is
 
-	// maySign is read by the pipeline's signer.
-	maySign   atomic.Bool
+	// gate holds the verdict and is the only way to a signature (gate.go).
+	gate      gate
 	watchOnly atomic.Bool
-	// verdictOK is read by the steps that run on past their cycle.
-	verdictOK atomic.Bool
 	// attempted is when the restart checks were last tried; postScan is the reading of Registry's posts that they
 	// go on with.
 	attempted time.Time
@@ -248,24 +248,14 @@ type task struct {
 	panicked bool
 	// cuts counts the runs in a row that the step's deadline ended
 	cuts int
+	// id is the verdict the run under way began with, 0 for none.
+	id uint64
 }
 
 type outcome struct {
 	err      error
 	alarms   []string
 	panicked bool
-}
-
-// signer keeps the pipeline from signing while this relayer must sign nothing.
-type signer struct{ r *Relayer }
-
-func (s signer) Address() common.Address { return s.r.d.Signer.Address() }
-
-func (s signer) SignDigest(d [32]byte) ([65]byte, error) {
-	if !s.r.maySign.Load() || s.r.watchOnly.Load() {
-		return [65]byte{}, errors.New("relayer: signing is stopped")
-	}
-	return s.r.d.Signer.SignDigest(d)
 }
 
 // records is the archive as one Env reads it: a Get that the archive's lock holds is left at ctx's end, and no
@@ -342,7 +332,7 @@ func New(d Deps) (*Relayer, error) {
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.pauseReads = loops.NewPauseReads(r.base)
 	r.pauseSends = &loops.PauseSends{}
-	r.maySign.Store(true)
+	r.gate.now = monotonic(d.Clock)
 	r.watchOnly.Store(true) // until a record of this node wallet is read
 
 	bridge := key32(d.Cfg.Contracts.Registry)
@@ -423,17 +413,19 @@ func (r *Relayer) claimCalls() func(context.Context, common.Hash) ([]loops.Claim
 func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 	d := r.d
 	var relayerID uint64
-	return &loops.Env{
+	e := &loops.Env{
 		Self: loops.SelfInfo{NodeWallet: d.NodeWallet, Signer: d.Signer.Address(), RelayerID: relayerID},
 		Ten:  ten, Chain: d.Chain, Polygon: d.Polygon, Vault: d.Vault, Submitter: d.Submitter, Pipe: r.pipe,
 		Watch: credits.NewWatch(d.Chain, d.Store, d.Cfg.Credits.Confirmations, d.Cfg.ProofDepth(), d.Clock.Now),
-		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
+		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Pauser: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
 		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
 		Sends: r.pauseSends, DeployWarned: &r.deployWarned, Genesis: &r.genesis,
 		IndexUnread: r.indexUnread,
 	}
+	e.Signer = envSigner{r: r, e: e}
+	return e
 }
 
 // stepOf is a task of a step function with an Env of its own.
@@ -461,6 +453,7 @@ func (r *Relayer) wire() {
 	// the watchdog never waits for the pipeline: its status is written by this package
 	r.watchdog = r.guardStep("Watchdog", loops.WatchdogStep)
 	r.watchdog.env.Pipe = nil
+	r.watchdog.env.OnFailure = r.gate.drop
 	r.watchdog.wait, r.watchdog.limit = guardWait, guardWait
 
 	r.escalate = r.guardStep("EscalateFull", loops.EscalateFull)
@@ -586,8 +579,21 @@ func (r *Relayer) wire() {
 // Call it under Locked.
 func (r *Relayer) ControlEnv() *loops.Env {
 	e := r.newEnv("ctl", r.d.Ten)
-	e.Adopt(r.now)
+	r.adopt(e)
 	return e
+}
+
+// adopt takes into e the values of the running cycle and the signer of their verdict, and returns the verdict's id.
+func (r *Relayer) adopt(e *loops.Env) (id uint64) {
+	e.Adopt(r.now)
+	if v, ok := r.gate.last(); ok {
+		id = v.id
+	}
+	// nil stays nil: a watch-only relayer signs nothing
+	if e.Signer != nil {
+		e.Signer = envSigner{r, e, id}
+	}
+	return id
 }
 
 // Wallet is the hold of the node wallet, nil when there is none.
@@ -617,8 +623,22 @@ func (r *Relayer) noteHold() int64 {
 // Replayer replays contracts, nil without an executor.
 func (r *Relayer) Replayer() *archive.Replayer { return r.d.Replayer }
 
-// Verdict is whether the watchdog of the last cycle passed.
-func (r *Relayer) Verdict() bool { return r.verdictOK.Load() }
+// GuardRun is one run of the guard alone: the values, the watchdog, the verdict and the pause.
+func (r *Relayer) GuardRun(ctx context.Context) error {
+	r.cycle.Lock()
+	defer r.cycle.Unlock()
+	if r.closed {
+		return errors.New("relayer: closed")
+	}
+	r.publishStatus(r.guard(ctx))
+	return ctx.Err()
+}
+
+// Verdict is whether there is a verdict now and its watchdog passed.
+func (r *Relayer) Verdict() bool {
+	v, ok := r.gate.last()
+	return ok && v.ok
+}
 
 // Pipeline is the relayer's signature pipeline.
 func (r *Relayer) Pipeline() *pipeline.Pipeline { return r.pipe }
@@ -740,6 +760,8 @@ func (r *Relayer) ended(t *task, o outcome) {
 		r.log.Info("the step stopped at its time budget and goes on in its next run", "step", t.name)
 	case errors.Is(o.err, archive.ErrReplaying), errors.Is(o.err, archive.ErrUnverified):
 		r.log.Info("waiting for the archive", "step", t.name, "error", o.err)
+	case errors.Is(o.err, ErrRefused):
+		r.log.Info("not signed: the step goes on with the next verdict", "step", t.name, "error", o.err)
 	case errors.Is(o.err, credits.ErrHeld):
 		r.log.Info("not sent: the node wallet is held", "step", t.name, "error", o.err)
 	default:
@@ -763,6 +785,7 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 	done := make(chan outcome, 1)
 	t.done, t.started = done, r.d.Clock.Now()
 	sctx, cancel := context.WithTimeout(r.base, t.limit)
+	sctx = withStamp(sctx, t.id, t.env)
 	stopWith := context.AfterFunc(ctx, cancel)
 	go func() {
 		var o outcome
@@ -824,8 +847,9 @@ func (r *Relayer) run(ctx context.Context, t *task) (ok bool) {
 		return true
 	}
 	t.held, t.last = false, now
+	t.id = 0
 	if t.env != nil {
-		t.env.Adopt(r.now)
+		t.id = r.adopt(t.env)
 	}
 	return r.do(ctx, t)
 }
@@ -866,7 +890,6 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 		if err := r.attempt(ctx); err != nil {
 			r.log.Error("restart checks not passed, nothing is signed", "error", err)
 		}
-		r.maySign.Store(verdict.watched)
 		verdict.signing = verdict.watched && r.recovered && !r.watchOnly.Load()
 	}
 	if r.recovered && ctx.Err() == nil {
@@ -887,16 +910,17 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// verdict is what the start of a cycle found.
-type verdict struct {
+// guarded is what the start of a cycle found.
+type guarded struct {
 	refreshed, watched, signing bool
 	watchdog                    string // ok, failing, unknown
 	waits                       []loops.Wait
 }
 
 // guard is the start of a cycle: the values, the watchdog and the pause.
-func (r *Relayer) guard(ctx context.Context) verdict {
-	v := verdict{watchdog: "unknown"}
+func (r *Relayer) guard(ctx context.Context) guarded {
+	v := guarded{watchdog: "unknown"}
+	began := r.gate.now()
 	blank := &loops.Env{Self: r.now.Self}
 	blank.Self.MemberIndex = nil
 	r.now.Adopt(blank)
@@ -908,6 +932,12 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 			r.now.Adopt(r.refresh.env)
 		}
 	}
+	if v.refreshed {
+		r.revokeIfBack(r.now.Health)
+	} else {
+		r.gate.revoke("the values were not read")
+	}
+	since := r.gate.revocations()
 	r.mu.Lock()
 	r.depth = r.now.Health
 	r.keyBehind = r.now.FormerKeyAt()
@@ -918,14 +948,19 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 	}
 
 	if r.firstWave {
+		// the bootstrap steps sign under it; nothing that needs a watchdog is signed
+		if v.refreshed {
+			r.publish(began, since, false)
+		}
 		return v // no watchdog and no pause: there is no Token and no vault
 	}
 	watchOnly := r.watchOnly.Load()
 	if !r.collect(r.watchdog) {
 		w := r.watchdog.env
-		w.Signer, w.Submitter, w.Ten.Token = r.d.Signer, r.d.Submitter, r.d.GuardTen.Token
+		w.Signer, w.Pauser = envSigner{r: r, e: w}, r.d.Signer
+		w.Submitter, w.Ten.Token = r.d.Submitter, r.d.GuardTen.Token
 		if watchOnly {
-			w.Signer, w.Submitter = nil, nil
+			w.Signer, w.Pauser, w.Submitter = nil, nil, nil
 			if r.d.GuardTen.Token != nil { // wrapped, a nil Token would look like one
 				w.Ten.Token = readOnlyToken{r.d.GuardTen.Token}
 			}
@@ -942,9 +977,15 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 			}
 		}
 	}
-	r.verdictOK.Store(v.watched && v.watchdog == "ok")
-	// a watchdog that did not finish: nothing is signed until it passes again
-	r.maySign.Store(v.watched)
+	// a watchdog that did not finish leaves no verdict: nothing is signed until one does
+	switch {
+	case watchOnly:
+		r.gate.revoke("not a member")
+	case !v.watched:
+		r.gate.revoke("the watchdog did not finish")
+	case v.refreshed:
+		r.publish(began, since, r.now.WatchdogOK)
+	}
 	v.signing = v.watched && r.recovered && !watchOnly
 	if watchOnly {
 		r.recovered = false // to be made again once there is a record
@@ -960,10 +1001,13 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 	return v
 }
 
+// publish makes the values of the running cycle the verdict.
+func (r *Relayer) publish(began time.Duration, since uint64, ok bool) {
+	r.gate.publish(&verdict{began: began, env: r.now.Snapshot(), ok: ok}, since)
+}
+
 // loops runs the steps, from the one the last cycle's budget left out.
-func (r *Relayer) loops(ctx context.Context, v verdict) {
-	// the first wave has no watchdog: its bootstrap step signs without a verdict, and no other step is scheduled
-	signing := v.signing || r.firstWave && r.recovered
+func (r *Relayer) loops(ctx context.Context, v guarded) {
 	start, from := r.d.Clock.Now(), r.resume
 	r.resume = 0
 	for n := range len(r.steps) {
@@ -976,7 +1020,7 @@ func (r *Relayer) loops(ctx context.Context, v verdict) {
 		switch {
 		case !archiving && (r.watchOnly.Load() || !v.refreshed):
 			continue
-		case t.signs && !signing || t.vault && r.d.Vault == nil || t.queue && !r.recovered:
+		case t.signs && !r.signing(v) || t.vault && r.d.Vault == nil || t.queue && !r.recovered:
 			continue
 		}
 		if n > 0 && r.d.Clock.Now().Sub(start) > cycleBudget {
@@ -984,9 +1028,26 @@ func (r *Relayer) loops(ctx context.Context, v verdict) {
 			r.log.Warn("the cycle's budget is spent; the next one starts here", "step", t.name)
 			return
 		}
+		// a verdict that ran out during the steps before: the guard runs again, or nothing after them would ever be
+		// signed (stress S3-4)
+		if _, live := r.gate.current(); t.signs && !live {
+			if _, standing := r.gate.last(); standing {
+				v = r.guard(ctx)
+			}
+		}
 		r.freshHead(ctx)
 		r.run(ctx, t)
 	}
+}
+
+// signing says that the steps that sign may run now.
+func (r *Relayer) signing(v guarded) bool {
+	// the first wave has no watchdog: its bootstrap step signs without its verdict, and no other step is scheduled
+	if !v.signing && !(r.firstWave && r.recovered) {
+		return false
+	}
+	_, standing := r.gate.last() // how old it may be to sign under is the gate's to judge
+	return standing
 }
 
 // freshHead reads the node's head again when the cycle's reading is older than headAge (stress S3-4): the steps of
@@ -1001,6 +1062,7 @@ func (r *Relayer) freshHead(ctx context.Context) {
 		return
 	}
 	r.now.AdoptHead(r.head.env)
+	r.revokeIfBack(r.now.Health)
 	r.mu.Lock()
 	r.depth = r.now.Health
 	r.mu.Unlock()
@@ -1071,7 +1133,7 @@ func (r *Relayer) gather() []string {
 }
 
 // publishStatus writes status.json: names and numbers only, no secret and no path of this machine.
-func (r *Relayer) publishStatus(v verdict) {
+func (r *Relayer) publishStatus(v guarded) {
 	alarms := r.gather()
 	if r.status != nil {
 		select {
@@ -1210,6 +1272,7 @@ func (r *Relayer) Close() {
 		return
 	}
 	r.closed = true
+	r.gate.revoke("closed")
 	r.stop()
 	deadline := time.After(closeWait)
 	for _, t := range r.all() {

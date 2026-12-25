@@ -395,7 +395,7 @@ func notSigned(why string) error { return fmt.Errorf("%w: %s", ErrPauseNotSigned
 // ErrPauseNotSigned when there is none to send. For a critical failure a read of the vault's state that does not answer means "go ahead";
 // only the finalized block and the nonce, without which there is nothing to sign, do not.
 func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, error) {
-	if e.Submitter == nil || e.Vault == nil || e.Signer == nil {
+	if e.Submitter == nil || e.Vault == nil || e.pauser() == nil {
 		return nil, notSigned("no vault, submitter or signer is configured")
 	}
 	if e.Finalized == nil {
@@ -452,7 +452,7 @@ func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, err
 		if hash, digest, err = e.hashMessage(m); err != nil {
 			return nil, err
 		}
-		if sig, err = e.Signer.SignDigest(digest); err != nil {
+		if sig, err = e.pauser().SignDigest(digest); err != nil {
 			return nil, fmt.Errorf("loops: %w", err)
 		}
 		deadline = m.Deadline

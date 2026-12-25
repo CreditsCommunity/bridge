@@ -107,6 +107,18 @@ type Signer interface {
 	SignDigest(digest [32]byte) ([65]byte, error)
 }
 
+// Binder is a Signer that signs only in the name of the step whose context asks, and for a certificate of type t.
+type Binder interface {
+	Bind(ctx context.Context, t cert.Type) Signer
+}
+
+func (p *Pipeline) signer(ctx context.Context, t cert.Type) Signer {
+	if b, ok := p.d.Signer.(Binder); ok {
+		return b.Bind(ctx, t)
+	}
+	return p.d.Signer
+}
+
 // Depth says whether a block is deep enough to rely on, and which block was last uncertain; credits.Health is one.
 type Depth interface {
 	SafeToSign(seq int64) bool
@@ -373,7 +385,7 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 	digest := cert.Digest(p.d.ChainID, f, p.d.Bridge, p.d.Vault)
 	sig, own := rec.Sig, p.self
 	if sig == ([65]byte{}) {
-		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
+		if sig, err = p.signer(ctx, f.Type).SignDigest(digest); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
 		if err := p.d.Store.SetCertSig(f.Type, k.key, hash, sig); err != nil {
@@ -387,7 +399,7 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 	} else if err != nil || a != p.self {
 		// signed with a former key of this relayer: the same fact is signed again
 		was, known := a, err == nil
-		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
+		if sig, err = p.signer(ctx, f.Type).SignDigest(digest); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
 		if err := p.postAgain(k); err != nil {

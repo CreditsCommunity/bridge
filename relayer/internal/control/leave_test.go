@@ -189,7 +189,7 @@ func TestLeaveOfARelayerThatHasRunNoCycle(t *testing.T) {
 				x.r.Close()
 				must(t, x.st.Close())
 				x.start(t)
-				g.S = control.NewService(x.r, control.Options{})
+				g.S = newOperator(x)
 			}
 			restart()
 			p := g.prepare(t, control.Op{Kind: "leave"})

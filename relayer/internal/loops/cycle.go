@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"maps"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -151,6 +154,38 @@ func address(s string) (common.Address, error) {
 func (e *Env) AdoptVerdict(w *Env) {
 	e.WatchdogOK, e.Invariant, e.guard, e.openSuspicion = w.WatchdogOK, w.Invariant, w.guard, w.openSuspicion
 	e.Waits = w.Waits
+}
+
+// Snapshot is a copy of the values and the verdict of e that shares nothing e's next run writes.
+func (e *Env) Snapshot() *Env {
+	c := &Env{Self: e.Self, Clock: e.Clock}
+	c.Adopt(e)
+	c.Self.MemberIndex = maps.Clone(e.Self.MemberIndex)
+	c.Waits, c.guard.failing = slices.Clone(e.Waits), slices.Clone(e.guard.failing)
+	if s := e.guard.slashes; s != nil {
+		c.guard.slashes = &matchedSlashes{next: s.next, unmatched: maps.Clone(s.unmatched)}
+	}
+	c.View.Copies = maps.Clone(e.View.Copies)
+	for t, set := range c.View.Copies {
+		set.Members = slices.Clone(set.Members)
+		c.View.Copies[t] = set
+	}
+	if m := e.View.MintMismatch; m != nil {
+		x := *m
+		c.View.MintMismatch = &x
+	}
+	if l := e.View.BlockDepositLimit; l != nil {
+		x := *l
+		c.View.BlockDepositLimit = &x
+	}
+	if g := e.View.Genesis; g != nil {
+		x := *g
+		c.View.Genesis = &x
+	}
+	if e.Finalized != nil {
+		c.Finalized = types.CopyHeader(e.Finalized)
+	}
+	return c
 }
 
 // NoVerdict is that of a watchdog that did not finish: a failed one, with a suspicion open.

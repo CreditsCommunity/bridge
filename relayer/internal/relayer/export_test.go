@@ -14,3 +14,12 @@ func (r *Relayer) Background(name string) bool {
 	}
 	return false
 }
+
+// OnSign runs f before each signature that goes through the gate, outside its lock.
+func (r *Relayer) OnSign(f func()) {
+	if f == nil {
+		r.gate.before.Store(nil)
+		return
+	}
+	r.gate.before.Store(&f)
+}

@@ -65,7 +65,7 @@ func TestApplicationVotesShown(t *testing.T) {
 	if r := g.do(t, vote); r.Refusal != nil {
 		t.Fatalf("%+v", r)
 	}
-	second := control.NewService(g.Nodes[1].r, control.Options{})
+	second := newOperator(g.Nodes[1])
 	p, err := second.Prepare(ctx, vote)
 	must(t, err)
 	says(p, "(relayers 1 of 2 needed, all together 1 of 2 needed, 0 no)")

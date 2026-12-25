@@ -553,6 +553,9 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	// one pause a cycle: again only when a later failure is critical and none before it was
 	paused, critical := false, false
 	found, incomplete := r.run(ctx, func(f []Failure) error {
+		if e.OnFailure != nil {
+			e.OnFailure()
+		}
 		// kept first: a crash in the pause must not lose that signing is stopped
 		err := e.Store.SetFlag(watchdogFlag, true)
 		worse := slices.ContainsFunc(f, func(x Failure) bool { return x.Critical })

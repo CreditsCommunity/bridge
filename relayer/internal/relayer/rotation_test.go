@@ -368,6 +368,7 @@ func TestPendingCertificateIsSignedAgainAfterARotation(t *testing.T) {
 	}
 	x.use(t, key)
 	for range 2 {
+		must(t, x.r.GuardRun(ctx)) // restart checks come after the guard's first run, and sign under its verdict
 		must(t, x.r.Recover(ctx))
 		quiet(t, x)
 		rec, _, err := x.st.Cert(cert.Mint, keysOf[0])

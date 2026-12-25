@@ -671,7 +671,7 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 	priceText := fl.String("conservative-price", "", "USDC for one CS")
 	t0Text := fl.String("t0", "", "t0 in ms, as another founder's genesis-sign showed it (default: that of the "+
 		"genesis the other founders published, else the current hour)")
-	yes := fl.Bool("yes", false, "sign without asking")
+	yes := fl.Bool("yes", false, "sign without asking; only with -t0")
 	byHand := fl.Bool(loops.ByHandFlag, false, "with a new or lost store whose public URL cannot be read, sign all "+
 		"the same: this may make a second, different genesis signature")
 	namedText := fl.String(namedGenesis, "", "sign the genesis of this hash although another founder published another one")
@@ -717,6 +717,12 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 		return errors.New("-conservative-price: a positive USDC amount is needed")
 	}
 	var t0 uint64
+	// with nobody to stop it, a t0 taken from the clock: another founder's may be of the hour before or after
+	if *yes && *t0Text == "" {
+		return errors.New("-yes needs -t0: two founders who sign on the two sides of an hour would sign two geneses " +
+			"that differ in t0 alone, and a genesis is signed once. The founders agree on one t0 (a full hour, in ms) " +
+			"and each gives it with -t0")
+	}
 	if *t0Text != "" {
 		if t0, err = strconv.ParseUint(*t0Text, 10, 63); err != nil || t0 == 0 {
 			return errors.New("-t0: not a time in ms")

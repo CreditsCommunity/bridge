@@ -75,6 +75,53 @@ func (r *Relayer) attempt(ctx context.Context) error {
 	return r.recover(ctx)
 }
 
+// errNoEpochEnd is of a list of an epoch that cannot be taken back yet: the genesis time is not known, so neither is
+// the end of its epoch, before which Rewards refuses it.
+var errNoEpochEnd = errors.New("the genesis time is not at hand yet, so the end of its epoch is not known")
+
+// ownCert names a published certificate of this relayer that was left out (review night M-6).
+type ownCert struct {
+	t   cert.Type
+	key string
+}
+
+// requeue, after the restart checks, takes back the lists of epochs that readFiles left out, now that the genesis may
+// be at hand, and queues what was taken into the store since the last Restore, here or at a first signature (review
+// night M-6, M-7). Nothing else is signed for a subject left out: a first signature reads the own file first, and taking
+// it fails for the same reason.
+func (r *Relayer) requeue(ctx context.Context) {
+	if len(r.leftOut) == 0 && !r.took.Load() || r.d.Clock.Now().Sub(r.attempted).Abs() < recoverRetry {
+		return
+	}
+	r.attempted = r.d.Clock.Now()
+	left := r.leftOut
+	r.leftOut = nil
+	for i, c := range left {
+		f, ok, err := r.d.Pub.GetCert(c.t, c.key)
+		if err == nil && ok {
+			s, bad := r.seenCert(f, c.t, c.key)
+			err = r.read(c.t.Name()+" "+c.key, s, bad)
+		}
+		if errors.Is(err, errNoEpochEnd) { // one genesis for all of them
+			r.leftOut = append(r.leftOut, left[i:]...)
+			break
+		}
+		if err != nil {
+			r.log.Warn("a published list is not taken back", "type", c.t.Name(), "key", c.key, "error", err)
+			r.leftOut = append(r.leftOut, c)
+		}
+	}
+	if !r.took.Swap(false) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, recoverLimit)
+	defer cancel()
+	if err := r.pipe.Restore(ctx); err != nil && !onlyFull(err) {
+		r.took.Store(true) // queued at the next try
+		r.log.Warn("what was taken into the store is not queued yet", "error", err)
+	}
+}
+
 // recover is one attempt. Each part that asks a node or a server has recoverLimit of its own. The parts that only
 // read this machine (the store, the published files) have no limit but the relayer's stop: their length grows with the
 // certificates ever signed, and under one limit for all they left none to the parts after them, at every attempt
@@ -107,6 +154,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 		return fmt.Errorf("relayer: %w", err)
 	}
 	if !r.filesRead {
+		r.leftOut = nil
 		if err := r.readFiles(whole); err != nil {
 			return fmt.Errorf("relayer: %w", err)
 		}
@@ -132,8 +180,14 @@ func (r *Relayer) recover(ctx context.Context) error {
 	// the pause for a removed burn does not wait for the posts
 	e := r.newEnv("recover", r.d.GuardTen)
 	e.Rotated = len(r.former) > 0
-	if err := e.Refresh(ctx); err != nil {
-		r.log.Warn("restart: values not read", "error", err)
+	errValues := e.Refresh(ctx)
+	if errValues != nil {
+		r.log.Warn("restart: values not read", "error", errValues)
+	} else {
+		// Restore asks it, and the first attempt comes before any cycle's guard has set it
+		r.mu.Lock()
+		r.keyBehind = e.FormerKeyAt()
+		r.mu.Unlock()
 	}
 	if missing, unread := loops.WithoutKey(ctx, e, e.Self.Signer); len(missing) > 0 {
 		r.log.Warn(strings.Join(missing, ", ")+" do not hold this signing key yet: they take none of its signatures "+
@@ -151,6 +205,12 @@ func (r *Relayer) recover(ctx context.Context) error {
 	}
 
 	if !r.restored {
+		// which copies hold a former key is in the values: without them Restore would withdraw its signatures
+		// (review night N-2)
+		if errValues != nil && len(r.former) > 0 {
+			return fmt.Errorf("relayer: values, needed after a rotation: %w", errValues)
+		}
+		r.took.Store(false) // it queues all that is in the store
 		if err := r.pipe.Restore(whole); err != nil && !onlyFull(err) {
 			return fmt.Errorf("relayer: %w", err)
 		}
@@ -432,7 +492,11 @@ func (r *Relayer) takeCert(fact cert.Fact, hash [32]byte, sig [65]byte) error {
 			return err
 		}
 	}
-	return r.d.Store.SetCertSig(t, key, hash, sig)
+	if err := r.d.Store.SetCertSig(t, key, hash, sig); err != nil {
+		return err
+	}
+	r.took.Store(true)
+	return nil
 }
 
 // epochEnd is the time before which Rewards refuses fact: the end of its epoch for a Payees or a Participation, 0 for
@@ -450,7 +514,7 @@ func (r *Relayer) epochEnd(fact cert.Fact) (int64, error) {
 	defer cancel()
 	t0, ok := r.newEnv("recover", r.d.GuardTen).GenesisT0(ctx)
 	if !ok {
-		return 0, errors.New("the genesis time is not at hand yet, so the end of its epoch is not known")
+		return 0, errNoEpochEnd
 	}
 	return period.EpochEndMs(epoch, t0), nil
 }
@@ -516,7 +580,12 @@ func (r *Relayer) readFiles(ctx context.Context) error {
 				continue
 			}
 			s, bad := r.seenCert(f, t, key)
-			if err := r.read(t.Name()+" "+key, s, bad); err != nil {
+			switch err := r.read(t.Name()+" "+key, s, bad); {
+			case errors.Is(err, errNoEpochEnd):
+				// this one alone: the restart checks do not wait for the genesis (review night M-6)
+				r.log.Warn("a published list is left out until the genesis is at hand", "type", t.Name(), "key", key)
+				r.leftOut = append(r.leftOut, ownCert{t, key})
+			case err != nil:
 				return err
 			}
 		}

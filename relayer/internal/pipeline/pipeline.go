@@ -234,6 +234,7 @@ type Pipeline struct {
 	// reads are the values the running SubmitStep read for ready; nil outside a step.
 	reads       map[string]keptRead
 	resume      pair
+	resumeFront pair // the same among the superseding ones, read before the rest
 	behindSince int64
 }
 
@@ -383,16 +384,7 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		own, p.former = a, true
 	} else if err != nil || a != p.self {
 		// signed with a former key of this relayer: the same fact is signed again
-		if e := p.q[k]; e != nil {
-			if err == nil {
-				delete(e.sigs, a)
-			}
-			defer func() {
-				if sig != ([65]byte{}) {
-					e.sigs[p.self] = sig
-				}
-			}()
-		}
+		was, known := a, err == nil
 		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
@@ -401,6 +393,13 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		}
 		if err := p.d.Store.ReplaceCertSigner(f.Type, k.key, hash, digest, sig); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
+		}
+		// only now that the new signature is stored: after a refused signing the old one stays
+		if e := p.q[k]; e != nil {
+			if known {
+				delete(e.sigs, was)
+			}
+			e.sigs[p.self] = sig
 		}
 	}
 	if err := p.publish(f, hash, digest, sig); err != nil {
@@ -437,6 +436,7 @@ func (p *Pipeline) resignFormer(ctx context.Context) error {
 		}
 		if err := p.sign(ctx, e.Item); err != nil {
 			errs = append(errs, err)
+			p.former = true // tried again in the next cycle
 		}
 	}
 	return errors.Join(errs...)
@@ -625,7 +625,7 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 		wasOpen[seq] = true
 	}
 	next := restoredMark{Through: mark.Through}
-	advancing, complete := true, false
+	advancing, complete, allDecided := true, false, true
 	var errs []error
 	var seq uint64
 	for !complete {
@@ -643,6 +643,8 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 			ok, err := p.restore(ctx, sc.CertRecord, seq <= mark.Through && !wasOpen[seq])
 			if err != nil {
 				errs = append(errs, err)
+				_, noted := p.decided[sc.Key]
+				allDecided = allDecided && (sc.Type != cert.Decision || noted)
 			}
 			switch {
 			case seq <= mark.Through:
@@ -664,7 +666,7 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 			next.Open = append(next.Open, old)
 		}
 	}
-	if complete {
+	if complete && allDecided {
 		p.decidedRead = true
 	}
 	if data, err := json.Marshal(next); err != nil {
@@ -810,7 +812,6 @@ func (p *Pipeline) delivered(k id) bool {
 	return err == nil && !slices.ContainsFunc(open, func(t cert.Target) bool { return ten.Target(t) != nil })
 }
 
-// Pending are the queued certificates not yet delivered, in first-seen order.
 // hotFor is how long a certificate counts as fresh work after it was signed.
 const hotFor = 2 * time.Minute
 
@@ -829,6 +830,7 @@ func (p *Pipeline) Hot() bool {
 	return false
 }
 
+// Pending are the queued certificates not yet delivered, in first-seen order.
 func (p *Pipeline) Pending() []PendingCert {
 	p.mu.Lock()
 	defer p.mu.Unlock()

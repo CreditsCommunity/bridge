@@ -56,10 +56,10 @@ const (
 	// Neither touches the relayer's own work.
 	AlarmConsoleDown  = "console-down"
 	AlarmConsolePanic = "console-panic"
+	// AlarmStepCut: a step was ended by its deadline three runs in a row; the log names it. It may never get through.
+	AlarmStepCut = "step-cut"
 	// AlarmRestartUnchecked: Registry's posts are not read yet, nothing is signed; without it the own claim index may
 	// still be unread, which AlarmOwnIndexUnread says. AlarmOwnURLUnchecked: own_url_unreachable.
-	// AlarmStepCut: a step was ended by its deadline three runs in a row; the log names it. It may never get through.
-	AlarmStepCut          = "step-cut"
 	AlarmRestartUnchecked = "restart-unchecked"
 	AlarmOwnURLUnchecked  = "own-url-unchecked"
 	AlarmOwnIndexUnread   = "own-index-unread"
@@ -169,8 +169,12 @@ type Relayer struct {
 	head *task
 	// filesRead and restored: the parts of the restart checks that read only this machine are made (recover.go)
 	filesRead, restored bool
-	cycleHead           int64
-	steps               []*task
+	// leftOut are the own lists of epochs not taken back yet; took says that a certificate was taken into the store
+	// since Restore last ran. The steps set it too.
+	leftOut   []ownCert
+	took      atomic.Bool
+	cycleHead int64
+	steps     []*task
 	// resume is the step a cycle that ran out of budget starts from.
 	resume int
 	// now are the values of the running cycle.
@@ -207,7 +211,7 @@ type Relayer struct {
 	mu      sync.Mutex
 	members map[common.Address]string
 	depth   credits.Health
-	// formerKey are the copies that hold this relayer with another key than the running one (under mu)
+	// keyBehind are the copies that hold this relayer with another key than the running one (under mu)
 	keyBehind   map[cert.Target]bool
 	pipeAlarms  []string
 	progress    []archive.ReplayProgress
@@ -864,6 +868,9 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 		}
 		r.maySign.Store(verdict.watched)
 		verdict.signing = verdict.watched && r.recovered && !r.watchOnly.Load()
+	}
+	if r.recovered && ctx.Err() == nil {
+		r.requeue(ctx)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()

@@ -51,6 +51,9 @@ contract VaultHandler is VaultTestBase {
     }
 
     W[] internal _ws;
+    uint256[] internal _delayedAt; // queue indices of the claims that wait 24 hours (spec 6.3, H3)
+    mapping(uint256 => uint256) internal _delayedSince; // index => ghost time of acceptance
+    mapping(uint256 => bool) internal _delayedDone;
     address[4] internal _users;
     mapping(address => uint256) internal _pkByAddr;
     mapping(address => uint256) internal _rByAddr;
@@ -88,6 +91,7 @@ contract VaultHandler is VaultTestBase {
     bool public violationPayout; // I3: a payout of an unknown, already paid or different withdrawal
     bool public violationPaused; // a payout while paused other than a small kind 0 claim outside the full level
     bool public violationDeposit; // a deposit accepted while closed or above the effective cap
+    bool public violationDelay; // a delayed entry paid before its 24 hours
     bool public violationRefund; // a refund to a non-eligible sender or above the limits in force
     string public violationNote;
 
@@ -206,6 +210,7 @@ contract VaultHandler is VaultTestBase {
         _ctxQueuedPaidId = 0;
         _;
         _processLogs();
+        _checkDelayed();
         _checkRefundExpected();
         _checkCaps();
     }
@@ -317,6 +322,65 @@ contract VaultHandler is VaultTestBase {
         }
     }
 
+    /// @notice A burn above DELAY_THRESHOLD and its claim, which no majority of the whitelist signed: it waits 24 hours.
+    function bigClaim(uint256 seed, uint256 mask) external step("bigClaim") {
+        uint256 limit = vault.dailyCap() < modelSupply ? vault.dailyCap() : modelSupply;
+        uint256 min = vault.DELAY_THRESHOLD() + 1;
+        if (limit < min) return;
+        uint256 amount = _bound(seed, min, limit);
+        address user = _users[(seed >> 128) % 4];
+        Claim memory c;
+        c.withdrawalId = uint64(_ws.length);
+        c.amount = amount;
+        c.to = user;
+        modelSupply -= amount;
+        unpaidNet += amount;
+        _ws.push(W(amount, 0, user, address(0), false, false, 0, false));
+        W storage w = _ws[_ws.length - 1];
+        try vault.claim(c, _sigsBy(VaultHashes.hash(c), _pick(mask, vault.threshold(), false))) returns (
+            IUsdcVault.ClaimOutcome o
+        ) {
+            _ok("bigClaim");
+            w.submitted = true;
+            w.claimTo = user;
+            w.acceptedAt = now_;
+            if (o != IUsdcVault.ClaimOutcome.Queued) return;
+            uint256 i = vault.queueTail() - 1;
+            if (vault.queued(i).delayed) {
+                _delayedAt.push(i);
+                _delayedSince[i] = now_;
+                events_["delayedClaim"]++;
+            }
+        } catch {}
+    }
+
+    /// @notice A walk with no time in between, by anybody: from the head or from a delayed entry.
+    function walk(uint256 seed) external step("walk") {
+        uint256 head = vault.queueHead();
+        if (head < vault.queueTail()) {
+            uint256 u = vault.queued(head).unlockTime;
+            if (u > now_ && u != type(uint64).max) events_["walkOnLockedHead"]++;
+        }
+        uint256 from = _delayedAt.length > 0 && seed % 2 == 0 ? _delayedAt[(seed >> 8) % _delayedAt.length] : head;
+        try vault.executeQueuedFrom(from, 1 + (seed >> 64) % 32) {
+            _ok("walk");
+        } catch {}
+    }
+
+    /// @dev After every call: when a delayed entry is first seen paid, its 24 hours have passed.
+    function _checkDelayed() internal {
+        for (uint256 k = 0; k < _delayedAt.length; k++) {
+            uint256 i = _delayedAt[k];
+            if (_delayedDone[i] || !vault.queued(i).paid) continue;
+            _delayedDone[i] = true;
+            events_["delayedPaid"]++;
+            if (now_ < _delayedSince[i] + 24 hours) {
+                violationDelay = true;
+                _violate("delayed entry paid before its 24 hours");
+            }
+        }
+    }
+
     /// @notice A walk from the head; then, one time in two, a call from an index somebody names: an entry set aside when
     ///         there is one, or index 0 with the whole queue to examine, which tries every entry set aside behind the head.
     function executeQueued(uint256 count) external step("executeQueued") {
@@ -354,6 +418,13 @@ contract VaultHandler is VaultTestBase {
         now_ += (secs >> 128) % 8 == 0 ? _bound(secs, 30 days, 31 days) : _bound(secs, 1, 3 days);
         vm.warp(now_);
         _ok("warp");
+    }
+
+    /// @notice Hours, not days: the time around the end of a delay.
+    function hoursOn(uint256 secs) external step("hoursOn") {
+        now_ += _bound(secs, 1, 13 hours);
+        vm.warp(now_);
+        _ok("hoursOn");
     }
 
     /// @notice Blacklists a user for `transfer` (as Circle can), or clears every blacklist.

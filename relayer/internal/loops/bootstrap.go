@@ -1301,11 +1301,18 @@ func (e *Env) fetchGenesis(ctx context.Context) {
 			urls = append(urls, url)
 		}
 	}
+	taken := false
 	for _, file := range e.peerGenesis(ctx, urls) {
 		if file == nil || !e.takeGenesisFile(*file) {
 			continue
 		}
-		found()
+		taken = true
+		found() // the values are Registry's, whoever serves them
+		// Kept only with the signature of the signer it names, which may be another than the member that serves it: a
+		// file kept and served on. Any other would be this relayer's own file at its next start, under any name.
+		if !e.signedAsNamed(*file) {
+			continue
+		}
 		if e.Pub != nil {
 			if err := e.Pub.PutCert(*file); err != nil {
 				e.log().Warn("genesis: the file a member gave is not kept in publish.dir", "error", err)
@@ -1314,11 +1321,25 @@ func (e *Env) fetchGenesis(ctx context.Context) {
 		e.log().Info("genesis: its file was fetched from a member")
 		return
 	}
+	if taken {
+		return
+	}
 	h.mu.Lock()
 	h.tried = true
 	h.mu.Unlock()
 	e.alarm(AlarmGenesisMissing, "critical", false, "details", "Registry holds a genesis and none of the members "+
 		"asked gave its file: no BandDay and nothing of the rewards is signed", "asked", len(urls))
+}
+
+// signedAsNamed says that file's signature over its genesis is by the signer it names.
+func (e *Env) signedAsNamed(file publish.CertFile) bool {
+	f, err := cert.Parse(cert.Genesis, file.Fields, file.Payload)
+	sig, hexErr := hexutil.Decode(file.Signature)
+	if err != nil || hexErr != nil || len(sig) != 65 || !common.IsHexAddress(file.Signer) {
+		return false
+	}
+	who, err := eip712.Recover(cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e)), [65]byte(sig))
+	return err == nil && who == common.HexToAddress(file.Signer)
 }
 
 // peerGenesis asks every url at once; nil where there was no file in time.

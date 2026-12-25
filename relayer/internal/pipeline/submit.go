@@ -188,10 +188,11 @@ type pair struct {
 // stop the others.
 //
 // The order is Order's, in two parts (stress S3-3). First the signer sets, the strict channels and the superseding
-// ones: what goes one at a time is read again as soon as the one before it is in, for at most half of the step, so
-// that a withdrawal never waits behind the rest. Then the rest, each sent as soon as it is chosen, while the reading
-// goes on. A step that is cut by its time has sent what it chose, and the next one starts the rest where this one
-// stopped: no part of a long queue waits for ever behind another.
+// ones, so that a withdrawal never waits behind the rest: they are read for at most half of the step's reading time.
+// Then the rest, for at most half of it too, each sent as soon as it is chosen. What goes one at a time is read again
+// as soon as the one before it is in, while there is time. A step that is cut by its time has sent what it chose, and
+// the next one starts the rest, and the superseding ones, where this one stopped: no part of a long queue waits for
+// ever behind another.
 func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -199,7 +200,7 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	for i, k := range p.ids {
 		items[i] = p.q[k].Item
 	}
-	var front, rest []pair
+	var front, superseding, rest []pair
 	for _, it := range Order(items) {
 		k := id{it.Fact.Type, it.Fact.Key()}
 		if p.withheld(k.t) {
@@ -210,9 +211,12 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 			if k.t == cert.SignerSet && p.d.Faults.Has(faults.DropCopy) && p.d.Faults.Arg(faults.DropCopy) == t.String() {
 				continue
 			}
-			if group < 3 {
+			switch {
+			case group < 2:
 				front = append(front, pair{k, t})
-			} else {
+			case group == 2:
+				superseding = append(superseding, pair{k, t})
+			default:
 				rest = append(rest, pair{k, t})
 			}
 		}
@@ -220,17 +224,23 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	if i := slices.Index(rest, p.resume); i > 0 {
 		rest = append(slices.Clone(rest[i:]), rest[:i]...)
 	}
-	// reading ends before the step does; the rest has at most half of the reading
-	read, restEnd, cancel := ctx, ctx, func() {}
+	front = append(front, p.fromPlace(superseding, p.resumeFront)...)
+	// reading ends before the step does; the front and the rest have each at most half of it
+	read, cancel := ctx, func() {}
+	var half time.Duration
 	if end, ok := ctx.Deadline(); ok {
 		left := time.Until(end)
-		readEnd := end.Add(-min(submitReserve, left/3))
-		var cancelRest context.CancelFunc
-		read, cancel = context.WithDeadline(ctx, readEnd)
-		restEnd, cancelRest = context.WithDeadline(read, readEnd.Add(-time.Until(readEnd)/2))
-		defer cancelRest()
+		read, cancel = context.WithDeadline(ctx, end.Add(-min(submitReserve, left/3)))
+		readEnd, _ := read.Deadline()
+		half = time.Until(readEnd) / 2
 	}
 	defer cancel()
+	part := func() (context.Context, context.CancelFunc) {
+		if _, ok := ctx.Deadline(); !ok {
+			return read, func() {}
+		}
+		return context.WithTimeout(read, half)
+	}
 
 	run := &submitRun{p: p, ctx: ctx, parallel: p.d.MaxInFlight > 1, setGoes: map[cert.Target]bool{}}
 	if run.parallel {
@@ -243,7 +253,11 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	// Then the lines go on, one certificate after the other for as long as each one is taken and there is time: a
 	// strict channel takes one id a transaction, and the relayer whose turn it is (turns go by runs of ids, turnRun)
 	// sends the next as soon as the one before it is applied, not a cycle later.
-	later, _, _ := run.pass(read, front, true)
+	frontEnd, cancelFront := part()
+	defer cancelFront()
+	later, _, frontCut := run.pass(frontEnd, front, true)
+	restEnd, cancelRest := part()
+	defer cancelRest()
 	_, _, cut := run.pass(restEnd, rest, false)
 	run.finish()
 	for queue := later; len(queue) > 0 && read.Err() == nil; {
@@ -254,21 +268,59 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 		}
 		queue = next
 	}
-	switch {
-	case cut == nil:
-		p.resume, p.behindSince = pair{}, 0
-	default:
+	p.resume, p.resumeFront = pair{}, pair{}
+	if frontCut != nil && slices.Contains(superseding, *frontCut) {
+		p.resumeFront = *frontCut
+	}
+	if cut != nil {
 		p.resume = *cut
+	}
+	at := cut
+	if frontCut != nil {
+		at = frontCut
+	}
+	switch {
+	case at == nil:
+		p.behindSince = 0
+	default:
 		if p.behindSince == 0 {
 			p.behindSince = p.nowMs()
 		}
 		p.log.Info("the queue is longer than a submit step reads: the next one goes on from here",
-			"type", cut.k.t.Name(), "key", cut.k.key, "target", cut.t.String(), "queued", len(front)+len(rest))
+			"type", at.k.t.Name(), "key", at.k.key, "target", at.t.String(), "queued", len(front)+len(rest))
 	}
 	if err := ctx.Err(); err != nil {
 		run.errs = append(run.errs, err)
 	}
 	return errors.Join(append(run.errs, p.prune())...)
+}
+
+// fromPlace is q read from at, where the last step was cut, and then what is before it. A line keeps its order: a
+// certificate whose line has one before at stays behind it. p.mu is held.
+func (p *Pipeline) fromPlace(q []pair, at pair) []pair {
+	i := slices.Index(q, at)
+	if i <= 0 {
+		return q
+	}
+	channel := func(x pair) string {
+		if l := line(p.q[x.k].Fact); l != "" {
+			return l + " " + x.t.String()
+		}
+		return ""
+	}
+	before := map[string]bool{}
+	for _, x := range q[:i] {
+		before[channel(x)] = true
+	}
+	var from, behind []pair
+	for _, x := range q[i:] {
+		if c := channel(x); c != "" && before[c] {
+			behind = append(behind, x)
+		} else {
+			from = append(from, x)
+		}
+	}
+	return slices.Concat(from, q[:i], behind)
 }
 
 // submitRun is one SubmitStep: the relays under way and what they gave.

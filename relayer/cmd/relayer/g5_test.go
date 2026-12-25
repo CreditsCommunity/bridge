@@ -138,7 +138,7 @@ func TestGenesisSignWithTheOwnURLUnreadable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, w, 0)
 			spoil(r)
-			args := append(genesisArgs(w), "-yes")
+			args := append(genesisArgs(w), "-yes", "-t0", thisHour(w))
 			refused(t, r, args, "public URL", byHand, "second, different genesis")
 			if _, ok := r.published(t); ok {
 				t.Fatal("published")
@@ -171,9 +171,9 @@ func TestGenesisSignOfAnOrdinaryStoreAsksNothing(t *testing.T) {
 		must(t, s.store.Close())
 	}
 	lost(true)
-	refused(t, r, append(genesisArgs(w), "-yes"), "public URL", byHand)
+	refused(t, r, append(genesisArgs(w), "-yes", "-t0", thisHour(w)), "public URL", byHand)
 	lost(false)
-	_, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	_, err = r.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", thisHour(w))...)
 	must(t, err)
 }
 

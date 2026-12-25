@@ -704,9 +704,16 @@ func (e *Env) payeesAlarm(b payeesBook, now, t0 int64, cur uint64) {
 	start := rwEpochStart(cur, t0)
 	if age := now - start; age >= rwPayeesGraceMs {
 		var missing []string
+		// since when each wallet is in the set, as far as Rewards' history is read; unreadable, nobody is left out
+		var joined map[string]int64
+		if st, err := loadStored(e.Store.Report, rwInputsRewards); err == nil {
+			joined = st.Now.Joined
+		}
 		for _, m := range e.View.Copies[cert.TargetRewards].Members {
-			k := strconv.FormatUint(cur, 10) + ":" + base58.Encode(m.NodeWallet[:])
-			if _, ok := b.Lists[cur][k]; !ok {
+			wallet := base58.Encode(m.NodeWallet[:])
+			k := strconv.FormatUint(cur, 10) + ":" + wallet
+			// one that joined after the first day has no list and can get none (review night M-8)
+			if _, ok := b.Lists[cur][k]; !ok && joined[wallet] < start+rwPayeesMs {
 				missing = append(missing, k)
 			}
 		}

@@ -329,3 +329,55 @@ func TestMintOrderOfABatchEvicted(t *testing.T) {
 		}
 	}
 }
+
+// Reports of a batch without its answer are not left out: the mints match Mint's counters without them, and signing
+// would take from the relayers what they reported.
+func TestReportsOfABatchWithoutTheirAnswerAreNotGuessed(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 7)
+	ids := c.newDeposits(t, 2)
+	c.mintMany(t, c.mintSigned(ids, 0, 1, 2, 3, 4), "applied", "applied")
+	_, err := c.W.Mint(0).ReportMany(ctx, c.mintSigned(ids, 5, 6))
+	must(t, err)
+	c.closeEpoch0(t, ids[0])
+	e := c.Envs[0]
+	e.L.Chain = silentReports{e.L.Chain}
+	if p := c.rederived(t); p != "" || alarmed(e, loops.AlarmParticipationDiffers) {
+		t.Fatalf("signed %q, alarms %v", p, e.L.Alarms) // nor is Mint said to differ from a history half read
+	}
+}
+
+// silentReports gives the reportMany calls without their answers.
+type silentReports struct{ credits.Chain }
+
+func (c silentReports) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	rows, err := c.Chain.ContractTxs(ctx, contract, offset, limit)
+	rows = slices.Clone(rows)
+	for i := range rows {
+		if strings.HasPrefix(rows[i].Return, "ok ") && strings.Contains(rows[i].Return, "\n") {
+			rows[i].Return = ""
+		}
+	}
+	return rows, err
+}
+
+// A batch above the deep rows is counted as waiting: while Mint takes one after another, the epoch before them is
+// signed all the same.
+func TestBatchAboveTheDeepRowsDoesNotHoldAnEpochBack(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 7)
+	ids := c.newDeposits(t, 1)
+	c.mintMany(t, c.mintSigned(ids, seven...), "applied")
+	c.closeEpoch0(t, ids[0])
+	e := c.Envs[0]
+	for range 60 {
+		// there is always one on the chain and not deep
+		c.mintMany(t, c.mintSigned(c.newDeposits(t, 2), seven...), "applied", "applied")
+		c.W.AdvanceCreditsBlocks(2)
+		e.run(t, participate)
+		if _, ok := c.signed(t, 0, cert.Participation, "0:9"); ok {
+			return
+		}
+	}
+	t.Fatal("not signed", e.L.Alarms)
+}

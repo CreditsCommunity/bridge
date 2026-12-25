@@ -610,6 +610,11 @@ func TestParkedPendingCall(t *testing.T) {
 	f := e.served(t, 0, 4, 6)
 	wantRow(t, f, 4)
 	wantRow(t, f, 6)
+	// one not deep yet is followed at once, beside one that names a leaf otherwise than we hold it
+	e.L.Chain = neverApplied(chain, 0, 8, smallWallet(99), 1)
+	c.takeBack(t, 0, 7, 4, 6)
+	e.parkedStep(t)
+	e.served(t, 0, 4, 6, 7)
 }
 
 // formerList is a Token that shows list for bucket 0.

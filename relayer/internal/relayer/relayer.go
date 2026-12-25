@@ -277,8 +277,8 @@ type records struct {
 }
 
 // ParkedRows implements loops.ParkedReplay.
-func (x records) ParkedRows(ctx context.Context, bucket uint64) ([]contracts.ParkedRow, error) {
-	return x.a.ParkedRows(ctx, bucket)
+func (x records) ParkedRows(ctx context.Context, buckets []uint64) (map[uint64][]contracts.ParkedRow, error) {
+	return x.a.ParkedRows(ctx, buckets)
 }
 
 // AwaitsSnapshot implements loops.SnapshotWaiter.

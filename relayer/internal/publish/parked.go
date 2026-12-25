@@ -60,7 +60,8 @@ func ParkedUnits(s string) (uint64, bool) {
 	return v, err == nil && v > 0
 }
 
-func (f ParkedFile) check() error {
+// Check is the form a published list has.
+func (f ParkedFile) Check() error {
 	if len(f.Rows) != ParkedRows || f.Taken == nil || !hexOf(f.Root, 32) || !number(strconv.FormatUint(f.Bucket, 10)) {
 		return errors.New("bucket, rows, taken or root")
 	}
@@ -102,7 +103,7 @@ func parkedName(name string) bool {
 
 // PutParked publishes the list of a bucket.
 func (p *Publisher) PutParked(f ParkedFile) error {
-	if err := f.check(); err != nil {
+	if err := f.Check(); err != nil {
 		return invalid(err)
 	}
 	return p.put(f, "parked", id(f.Bucket))
@@ -176,6 +177,6 @@ func (p *Peers) Parked(ctx context.Context, base string, bucket uint64) (ParkedF
 		if f.Bucket != bucket {
 			return errOther
 		}
-		return f.check()
+		return f.Check()
 	}, "parked", id(bucket))
 }

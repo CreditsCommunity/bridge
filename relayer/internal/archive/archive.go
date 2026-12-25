@@ -234,8 +234,7 @@ type Archive struct {
 	jobs    map[cert.Target]*job
 	pending map[recordKey]replayedRecord
 	wanted  map[Source]time.Time // since when a source waits for a replay that has not given its records
-	// parked are the rows of the buckets replayed and not taken yet by ParkedRows
-	parked map[uint64][]contracts.ParkedRow
+	parked  parkedRead           // ParkedRows
 
 	alarmMu sync.Mutex
 	alarms  []alarm
@@ -256,8 +255,7 @@ func New(st StoreAPI, pub *publish.Publisher, peers publish.PeerFetcher, ten fun
 		o.Now = time.Now
 	}
 	a := &Archive{st: st, pub: pub, peers: peers, ten: ten, o: o, replayer: o.Replayer, jobs: map[cert.Target]*job{},
-		pending: map[recordKey]replayedRecord{}, wanted: map[Source]time.Time{},
-		parked: map[uint64][]contracts.ParkedRow{}}
+		pending: map[recordKey]replayedRecord{}, wanted: map[Source]time.Time{}}
 	a.ctx, a.stop = context.WithCancel(context.Background())
 	if r := o.Replayer; r != nil {
 		r.store, r.snapshots, r.targets, r.alarm = st, a.snapshot, o.Contracts, a.raise

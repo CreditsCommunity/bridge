@@ -134,6 +134,9 @@ func (a *Archive) Progress() []ReplayProgress {
 			out = append(out, ReplayProgress{contractNames[t], j.src, j.done.Load(), j.since})
 		}
 	}
+	if p := &a.parked; p.running {
+		out = append(out, ReplayProgress{contractNames[targets[Parked]], Parked, p.done.Load(), p.since})
+	}
 	slices.SortFunc(out, func(x, y ReplayProgress) int { return x.Since.Compare(y.Since) })
 	return out
 }
@@ -193,6 +196,7 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 	if _, waiting := a.wanted[src]; !waiting {
 		a.wanted[src] = j.since
 	}
+	a.preemptParked()
 	a.wg.Add(1)
 	go a.replay(j)
 	return ErrReplaying
@@ -200,10 +204,6 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 
 func (a *Archive) replay(j *job) {
 	defer a.wg.Done()
-	if j.src == Parked {
-		a.replayParked(j)
-		return
-	}
 	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, &j.done)
 	var hashes map[int64][]byte
 	if err == nil {

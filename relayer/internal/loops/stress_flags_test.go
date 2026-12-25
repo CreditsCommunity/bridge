@@ -123,3 +123,55 @@ func TestStressStatusStepGetsThroughFormerWalletsOnASlowNode(t *testing.T) {
 	}
 	t.Fatalf("forty runs, each cut: %d of %d former wallets were ever read", count(), former)
 }
+
+// manyBinds is Registry with 64 records of 3 keys each on a node that takes a while for each Bind; it notes the records
+// asked for and shows no Bind.
+type manyBinds struct {
+	contracts.Registry
+	each  time.Duration
+	mu    *sync.Mutex
+	asked map[uint64]bool
+}
+
+func (s manyBinds) Relayers(context.Context) ([]contracts.Relayer, error) {
+	out := make([]contracts.Relayer, 64)
+	for i := range out {
+		out[i] = contracts.Relayer{ID: uint64(i + 1), NodeWallet: [32]byte{0: 0xfd, 1: byte(i)}, Keys: 3}
+	}
+	return out, nil
+}
+
+func (s manyBinds) Bind(ctx context.Context, id uint64, k int) (contracts.BindRec, bool, error) {
+	select {
+	case <-ctx.Done():
+		return contracts.BindRec{}, false, ctx.Err()
+	case <-time.After(s.each):
+	}
+	s.mu.Lock()
+	s.asked[id] = true
+	s.mu.Unlock()
+	return contracts.BindRec{}, false, nil
+}
+
+// Review F3-7: BindRelayStep began at the first record at every pass and kept no place: on a slow node the records with
+// the highest ids were never reached.
+func TestStressBindRelayStepReachesEveryRecordOnASlowNode(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	asked := map[uint64]bool{}
+	var mu sync.Mutex
+	e.L.Ten.Registry = manyBinds{e.L.Ten.Registry, 2 * time.Millisecond, &mu, asked}
+	for range 20 {
+		short, cancel := context.WithTimeout(ctx, loops.StepLimit/200) // 50 of 192 reads at most
+		_ = loops.BindRelayStep(short, e.L)
+		cancel()
+		mu.Lock()
+		n := len(asked)
+		mu.Unlock()
+		if n == 64 {
+			return
+		}
+	}
+	t.Fatalf("twenty runs, each cut: %d of 64 records were ever reached", len(asked))
+}

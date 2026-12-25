@@ -231,6 +231,8 @@ type Env struct {
 	burnsReread, claimsReread uint64
 	// mintReadMs is when MintHistoryStep last read.
 	mintReadMs int64
+	// bindFrom is the id of the Registry record BindRelayStep goes on from after a pass that was cut (review F3-7).
+	bindFrom uint64
 	// submitFrom is the update kind the next step of the submitter starts at.
 	submitFrom int
 	// why the vault is being paused, and this relayer's place in the order of each chain's pauses, for the log.

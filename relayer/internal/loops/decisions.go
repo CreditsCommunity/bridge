@@ -67,6 +67,8 @@ type govItem struct {
 	// Subject is kind|key|value of a proposal read with getProposal; it never changes.
 	Subject string `json:",omitempty"`
 	Done    bool   `json:",omitempty"`
+	// Reread: Rec was dropped once because getProposal did not agree with it, and read again (review F3-6).
+	Reread bool `json:",omitempty"`
 }
 
 type govBook struct {
@@ -330,6 +332,14 @@ func (e *Env) checkProposal(ctx context.Context, it *govItem, f cert.Fact) (bool
 	sameValue := p.Value == d.Value || p.HasList && strings.HasPrefix(d.Value, p.Value+"|")
 	if p.ID != d.ProposalID || p.Status != "executed" || p.Kind != decisionKindName(d.Kind) || p.Key != d.Key ||
 		!sameValue || p.Seq != d.Seq || p.ExecutedAtMs != int64(d.ExecutedAt) {
+		// the record was read at the head, perhaps in a block that was replaced since: it is read once more, now that
+		// its time is deep, before the two getters are said to contradict each other (review F3-6)
+		if !it.Reread {
+			it.Rec, it.Checked, it.Reread = nil, false, true
+			e.log().Warn("decision: getProposal does not show the record kept, it is read again", "proposalId",
+				d.ProposalID)
+			return false, nil
+		}
 		e.alarm(AlarmDecisionContradiction, "critical", true, "proposalId", d.ProposalID, "status", p.Status,
 			"kind", p.Kind, "key", p.Key, "value", p.Value)
 		return false, nil

@@ -388,3 +388,30 @@ func (a asAsked) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawa
 	w, err = a.right(ctx, w)
 	return w, ok, err
 }
+
+// Review F3-8: the watchdog and the operator's commands each rewrote the whole incidents report. The watchdog now
+// writes what it saw to a report of its own and never the one that holds the acceptances.
+func TestTheWatchdogDoesNotRewriteTheAcceptances(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 5)
+	first, second := c.burn(t, 10*usd), c.burn(t, 10*usd)
+	c.falseRecord(t, first)
+	e := c.Envs[4]
+	c.judged(t, e)
+	c.turn(t, e)
+	accept(t, e, "burn-record-differs", first)
+	before, _, err := e.Store.Report("incidents")
+	must(t, err)
+	c.falseRecord(t, second)
+	c.judged(t, e)
+	i, err := loops.FindIncident(e.L, "burn-record-differs", second)
+	must(t, err)
+	if i.FirstSeenMs == 0 {
+		t.Fatalf("the second finding is not dated: %+v", i)
+	}
+	after, _, err := e.Store.Report("incidents")
+	must(t, err)
+	if string(before) != string(after) {
+		t.Fatalf("the watchdog rewrote the report of the acceptances:\n%s\n%s", before, after)
+	}
+}

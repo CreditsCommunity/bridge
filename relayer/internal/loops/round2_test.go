@@ -765,3 +765,36 @@ func TestPauseKeptWhileTheVaultIsPausedInFull(t *testing.T) {
 		t.Fatal("the third relayer did not renew after the expiry", len(offered), full, c.W.LastRefusal())
 	}
 }
+
+// youngGov shows, the first time a decision is asked for, the record of a block that is replaced afterwards: the same
+// decision a second later.
+type youngGov struct {
+	contracts.Gov
+	asked map[uint64]bool
+}
+
+func (g youngGov) Decision(ctx context.Context, id uint64) (contracts.DecisionRec, bool, error) {
+	d, ok, err := g.Gov.Decision(ctx, id)
+	if ok && err == nil && !g.asked[id] {
+		g.asked[id] = true
+		d.ExecutedAt += 1000
+	}
+	return d, ok, err
+}
+
+// Review F3-6: a decision read while its block was the head was kept for good. When that block was replaced, the
+// relayer never signed the decision and raised decision-contradiction, critical, for 60 days.
+func TestADecisionReadInAReplacedBlockIsReadAgain(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.jump(t, time.Minute)
+	e := c.Envs[0]
+	e.L.Ten.Gov = youngGov{e.L.Ten.Gov, map[uint64]bool{}}
+	id := c.govern(t, "param", "swapFee", "0.002")
+	for range 4 {
+		c.decide(t)
+	}
+	if !e.signedDecision(t, id) || e.alarm(loops.AlarmDecisionContradiction) {
+		t.Fatalf("signed %v, alarms %v", e.signedDecision(t, id), e.L.Alarms)
+	}
+}

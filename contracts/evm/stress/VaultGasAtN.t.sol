@@ -14,6 +14,13 @@ contract VaultGasAtN is VaultTestBase {
     uint64 internal nextId;
     uint256 internal constant BLOCK_GAS = 45_000_000;
 
+    /// @dev Storage read as in a new transaction. The figures leave out the 21,000 of a transaction and its calldata.
+    function _cool() internal {
+        (bool ok,) = address(vm).call(abi.encodeWithSignature("cool(address)", address(vault)));
+        (bool ok2,) = address(vm).call(abi.encodeWithSignature("cool(address)", address(usdc)));
+        require(ok && ok2, "cool");
+    }
+
     function _rangeBy(uint256 a, uint256 b) internal pure returns (uint256[] memory v) {
         v = new uint256[](b - a + 1);
         for (uint256 i = 0; i < v.length; i++) {
@@ -36,6 +43,7 @@ contract VaultGasAtN is VaultTestBase {
         uint256 t = vault.threshold();
         Claim memory c = Claim(nextId++, 0, alice, 100 * 1e6, bytes32(0), address(0));
         bytes[] memory sigs = _sigs(VaultHashes.hash(c), _rangeBy(1, t));
+        _cool();
         uint256 g0 = gasleft();
         vault.claim(c, sigs);
         g = g0 - gasleft();
@@ -53,6 +61,7 @@ contract VaultGasAtN is VaultTestBase {
         }
         SignerSet memory s = _mkSetKeys(pks, rs, _pksOfNone(), false);
         bytes[] memory sigs = _sigs(VaultHashes.hash(s), _rangeBy(1, maj));
+        _cool();
         uint256 g0 = gasleft();
         vault.updateSigners(s, sigs);
         g = g0 - gasleft();
@@ -89,10 +98,13 @@ contract VaultGasAtN is VaultTestBase {
         uint256 queuedN;
         for (uint256 i = 0; i < 50; i++) {
             Claim memory c = Claim(nextId++, 0, alice, 1 * 1e6, bytes32(0), address(0));
-            if (vault.claim(c, _sigs(VaultHashes.hash(c), _rangeBy(1, t))) == IUsdcVault.ClaimOutcome.Queued) queuedN++;
+            if (vault.claim(c, _sigs(VaultHashes.hash(c), _rangeBy(1, t))) == IUsdcVault.ClaimOutcome.Queued) {
+                queuedN++;
+            }
         }
         vault.h_setCaps(1_000_000 * 1e6, 200_000 * 1e6);
         console.log("queued entries", queuedN);
+        _cool();
         uint256 g0 = gasleft();
         uint256 paid = vault.executeQueued(50);
         uint256 g = g0 - gasleft();

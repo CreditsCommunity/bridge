@@ -3,14 +3,16 @@
     STRESS_SEEDS=0-9 STRESS_STEPS=120 python3 -m pytest .../stress/test_random.py ...
 
 After each step: I1 (userUsdc = supply + unclaimed withdrawals + in flight), I2, I5 (supply = balances + funds), I23, I4 (CS received =
-CS emitted + CS owed), no withdrawal claimed twice, no refusal that is not one of the contracts' own (a raw Java exception is a fault).
+CS emitted + CS owed), the bridge fee of every order and burn against certs.mint_order / bridge_fee at the rate in force, no withdrawal claimed twice, no refusal that is not one of the contracts' own (a raw Java exception is a fault).
 At the end the faults of the relayers stop: every channel must align and a deposit, a buy and a burn must go through."""
 import json
 import os
 import random
 import re
 from decimal import Decimal
+from fractions import Fraction
 
+import certs
 import contract as cm
 import pytest
 from relay import invariants
@@ -18,6 +20,10 @@ from relay.world import World
 
 U = 10 ** 6
 EVM = "0x" + "22" * 20
+REFUSED = "0x" + "bb" * 20                                 # USDC refuses this recipient until `finish`: the vault sets the payout aside
+# the fee is max(0.05, 0.5 %): the two meet at 10; the smallest withdrawal and deposit are 5; one unit on each side
+EDGES = [5_000_000, 5_000_001, 9_999_999, 10_000_000, 10_000_001, 10_000_199, 10_000_200, 20_000_000, 50_000_000, 50_050_000]
+RATES = ["0", "0.005", "0.01"]
 
 
 def seeds():
@@ -47,6 +53,12 @@ class Walk:
         self.paid = {}
         self.trail = []
         self.refused = {}
+        self.orders = 0                                    # the deposits whose order was compared with the reference
+        self.conversions = 0
+        self.rate = Fraction(5, 1000)
+        self.mint_rates = {self.rate}
+        self.burned = 0
+        self.governed = []
         for name in self.w.b.contracts:
             self._count(name)
 
@@ -82,7 +94,7 @@ class Walk:
 
     def s_deposit(self):
         room = self.w.vault.cap - self.w.vault.user_usdc
-        a = self.r.choice([5, 5, 7, 20, 100, 499, 1000, 3000]) * U + self.r.randint(0, 999_999)
+        a = self.r.choice(EDGES) if self.r.random() < .4 else self.r.choice([20, 100, 499, 1000, 3000]) * U + self.r.randint(0, 999_999)
         if a > room:
             return "no room"
         to = self.who() if self.r.random() < .85 else self.w.b.key(self.r.choice(list(self.w.b.contracts)))
@@ -111,9 +123,55 @@ class Walk:
                                     cm.D(self.r.choice(["0", "0.05", "0.06", "0.01"])))["ok"]
 
     def s_burn(self):
-        k = self.who()
-        to = self.r.choice([EVM, EVM, "0x" + "0" * 40, "nonsense"])
-        return self.w["Token"].call(k, "burnForEvm", cm.D(str(self.amount(self.w.balance(k)))), cm.S(to))["ok"]
+        rich = [k for k in self.wallets if self.w.balance(k) >= 5]
+        k = self.r.choice(rich) if rich and self.r.random() < .9 else self.who()
+        have = int(self.w.balance(k) * U)
+        near = [e for e in EDGES if e <= have]
+        a = self.r.choice(near) if near and self.r.random() < .6 else int(self.amount(self.w.balance(k)) * U)
+        to = self.r.choice([EVM, EVM, EVM, REFUSED, "0x" + "0" * 40, "nonsense"])
+        t = self.w["Token"]
+        rate = Fraction(Decimal(t.get("getParams").split("|")[4]))
+        n = int(t.get("getNextWithdrawalId"))
+        r = t.call(k, "burnForEvm", cm.D(str(Decimal(a) / U)), cm.S(to))
+        if r["ok"]:
+            net = int(t.get("getBurn", cm.L(n)).split("|")[4])
+            assert net == a - certs.bridge_fee(a, rate=rate), f"burn of {a} at rate {rate}: net {net}"
+            assert net >= U, f"a withdrawal of {a} leaves {net}"
+            self.burned += 1
+        return f"{a} {r['ok']}"
+
+    def s_rate(self):
+        """The members vote the fee's rate: 0, 0.5 % or 1 %; a raise waits seven days in Mint and in Token."""
+        v = self.r.choice([x for x in RATES if Fraction(x) != self.rate])
+        s = self.w.sim
+        s.silent, s.withhold = set(), set()
+        self.unpause()
+        self.mint_rates.add(Fraction(v))
+        self.w.govern("param", "bridgeFeeRate", v)
+        self.w.advance(days=8)
+        for c, i in (("Token", 4), ("Mint", 6)):
+            assert Fraction(self.w[c].get("getParams").split("|")[i]) == Fraction(v), f"{c} did not take the rate {v}"
+        self.check_orders()                                # the orders made on the way: the old rate or the new one
+        self.rate = Fraction(v)
+        self.mint_rates = {self.rate}
+        self.governed.append(v)
+        return v
+
+    def check_orders(self):
+        """Mint's order of each deposit is the reference split at the rate in force (either one while a change is under way)."""
+        while self.orders < self.w.vault.next_deposit_id:
+            did = self.orders
+            t = self.w["Mint"].get("getOrder", cm.L(did))
+            if not t:
+                return
+            d = self.w.vault.deposits[did]
+            got = [int(v) for v in certs.parse_fields("MintOrder", t)[2:5]]
+            ours = {self.w.b.key(n): n for n in self.w.b.contracts}
+            to = ours.get(d["to"])
+            want = [list(certs.mint_order(d["amount"], {"bridgeFeeRate": x}, to_is_genesis=to is not None)) for x in self.mint_rates]
+            assert sum(got) == d["amount"] and got in want, f"deposit {did} of {d['amount']} to {to}: order {got}, reference {want}"
+            self.conversions += got[2] > 0
+            self.orders += 1
 
     def s_transfer(self):
         k = self.who()
@@ -132,7 +190,8 @@ class Walk:
 
     def s_claim(self):
         n = int(self.w["Custody"].get("getNextWithdrawalId"))
-        open_ = [i for i in range(n) if i not in self.w.vault.claims and self.w["Custody"].get("getWithdrawal", cm.L(i))]
+        open_ = [i for i in range(n) if i not in self.w.vault.claims and self.w["Custody"].get("getWithdrawal", cm.L(i))
+                 and self.w["Custody"].get("getWithdrawal", cm.L(i)).split("|")[3] != REFUSED]
         if not open_:
             return "none"
         return self.w.vault.claim(self.r.choice(open_))["id"]
@@ -186,8 +245,8 @@ class Walk:
     def s_pump(self):
         return len(self.w.sim.pump())
 
-    STEPS = ((s_deposit, 14), (s_ask, 12), (s_cancel, 4), (s_buy, 14), (s_burn, 10), (s_transfer, 10), (s_allowance, 4), (s_cs, 6),
-             (s_claim, 7), (s_time, 8), (s_long_time, 1), (s_pause, 3), (s_faults, 6), (s_noise, 4), (s_pump, 25))
+    STEPS = ((s_deposit, 14), (s_ask, 12), (s_cancel, 4), (s_buy, 14), (s_burn, 16), (s_transfer, 10), (s_allowance, 4), (s_cs, 6),
+             (s_claim, 9), (s_rate, 2), (s_time, 8), (s_long_time, 1), (s_pause, 3), (s_faults, 6), (s_noise, 4), (s_pump, 25))
 
     def step(self):
         f = self.r.choices([f for f, _ in self.STEPS], [n for _, n in self.STEPS])[0]
@@ -198,6 +257,7 @@ class Walk:
     # ---- the invariants ------------------------------------------------------------------------------------------------
     def check(self, settled=False):
         self.w.check(settled=settled)
+        self.check_orders()
         escrow, claims, dust, pots = (Decimal(v) for v in self.w["Exchange"].get("getAccounts").split("|"))
         assert self.cs_in - self.cs_out == escrow + claims + dust + pots, \
             f"I4: received {self.cs_in} - emitted {self.cs_out} != {escrow} + {claims} + {dust} + {pots}"
@@ -208,6 +268,13 @@ class Walk:
         s.silent, s.withhold, s.reorder, s.duplicate = set(), set(), False, False
         self.unpause()
         self.w.advance(days=4, step_days=1)
+        self.check(settled=True)
+        # what a green walk must have done: without it the seed proves nothing about that path
+        assert self.burned and self.orders, f"an empty walk: {self.burned} burns, {self.orders} orders"
+        for i in range(int(self.w["Custody"].get("getNextWithdrawalId"))):             # USDC takes the refused recipient again
+            t = self.w["Custody"].get("getWithdrawal", cm.L(i))
+            if t and i not in self.w.vault.claims and t.split("|")[3] == REFUSED:
+                self.w.vault.claim(i)
         self.check(settled=True)
         k = cm.key("rnd-last")
         self.w.b.wallets.add(cm.b58(k))
@@ -233,6 +300,7 @@ class Walk:
 def test_random_walk(deploy, clock, report, seed):
     x = Walk(deploy, clock, seed)
     try:
+        x.trail.append(f"rate at the start: {x.s_rate() if seed % 3 else 'the launch value'}")
         for _ in range(STEPS):
             x.step()
         x.finish()
@@ -242,7 +310,7 @@ def test_random_walk(deploy, clock, report, seed):
         print("last pump:", [y for y in x.w.sim.log[-30:]])
         raise
     report("random-walk", seed=seed, steps=STEPS, deposits=x.w.vault.next_deposit_id, claims=len(x.w.vault.claims),
-           debits=x.w["Exchange"].get("getNextDebitId"), burns=x.w["Token"].get("getNextWithdrawalId"), refused=x.refused)
+           debits=x.w["Exchange"].get("getNextDebitId"), burns=x.burned, orders=x.orders, conversions=x.conversions, rates=x.governed, refused=x.refused)
 
 
 def test_the_walk_sees_a_broken_ledger(deploy, clock):
@@ -257,4 +325,12 @@ def test_the_walk_sees_a_broken_ledger(deploy, clock):
     x.check()
     x.cs_out += Decimal("0.001")
     with pytest.raises(AssertionError, match="I4"):
+        x.check()
+    x.cs_out -= Decimal("0.001")
+    x.w.vault.deposit(x.wallets[0], "10.0002")
+    x.w.sim.withhold, x.w.sim.silent = set(), set()
+    x.unpause()
+    x.mint_rates = {Fraction(49, 10_000)}                  # a reference that is 0.01 % off
+    with pytest.raises(AssertionError, match="reference"):
+        x.w.sim.pump()
         x.check()

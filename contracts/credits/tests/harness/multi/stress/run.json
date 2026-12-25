@@ -1,44 +1,12 @@
 {
  "harness": [
   {
-   "name": "token-holders",
+   "name": "beyond",
    "executor": "official",
-   "path": "test_token_holders.py",
+   "path": "test_beyond.py",
    "args": "",
    "seeds": "0",
    "steps": "0"
-  },
-  {
-   "name": "token-holders",
-   "executor": "community",
-   "path": "test_token_holders.py",
-   "args": "",
-   "seeds": "0",
-   "steps": "0"
-  },
-  {
-   "name": "exchange-slots",
-   "executor": "official",
-   "path": "test_exchange_slots.py",
-   "args": "",
-   "seeds": "0",
-   "steps": "0"
-  },
-  {
-   "name": "random-a",
-   "executor": "official",
-   "path": "test_random.py",
-   "args": "",
-   "seeds": "0-3",
-   "steps": "80"
-  },
-  {
-   "name": "random-b",
-   "executor": "community",
-   "path": "test_random.py",
-   "args": "",
-   "seeds": "4-7",
-   "steps": "80"
   },
   {
    "name": "token-oom",
@@ -49,9 +17,33 @@
    "steps": "0"
   },
   {
-   "name": "spam",
+   "name": "random-c",
    "executor": "official",
-   "path": "test_spam.py",
+   "path": "test_random.py",
+   "args": "",
+   "seeds": "0-3",
+   "steps": "100"
+  },
+  {
+   "name": "random-d",
+   "executor": "community",
+   "path": "test_random.py",
+   "args": "",
+   "seeds": "4-7",
+   "steps": "100"
+  },
+  {
+   "name": "token-oom",
+   "executor": "community",
+   "path": "test_token_oom.py",
+   "args": "",
+   "seeds": "0",
+   "steps": "0"
+  },
+  {
+   "name": "beyond",
+   "executor": "community",
+   "path": "test_beyond.py",
    "args": "",
    "seeds": "0",
    "steps": "0"
@@ -62,28 +54,38 @@
    "name": "vault-queue",
    "dir": "stress",
    "args": "",
-   "seed": "1",
-   "fuzz": 256,
-   "runs": 16,
-   "depth": 16
+   "seed": "20261225",
+   "fuzz": "1000",
+   "runs": "100",
+   "depth": "100"
+  },
+  {
+   "name": "vault-mutants",
+   "dir": "test",
+   "args": "--match-path 'test/invariant/*' --no-match-test test_",
+   "seed": "20261225",
+   "fuzz": "256",
+   "runs": "300",
+   "depth": "300",
+   "mutants": true
   },
   {
    "name": "vault-invariants",
    "dir": "test",
    "args": "--match-path 'test/invariant/*' --no-match-test test_",
-   "seed": "20261224",
-   "fuzz": 256,
-   "runs": 3000,
-   "depth": 500
+   "seed": "20261225",
+   "fuzz": "256",
+   "runs": "3000",
+   "depth": "500"
   },
   {
    "name": "vault-fuzz",
    "dir": "test",
    "args": "--match-test testFuzz",
-   "seed": "20261224",
-   "fuzz": 200000,
-   "runs": 1,
-   "depth": 1
+   "seed": "20261225",
+   "fuzz": "200000",
+   "runs": "10",
+   "depth": "10"
   }
  ]
 }

@@ -1,18 +1,12 @@
-"""S1-4: a Token state grown past HOLDER_CAP by mint orders and debits (both exempt, spec 3.3 item 16), on the official
-executor at the mainnet heap (-Xmx768m). Two separate failure modes, measured apart:
+"""S1-4: a Token state grown past HOLDER_CAP by mint orders and debits (both exempt, spec 3.3 item 16), at the heap of a node
+(-Xmx768m, STRESS_XMX). One call on a fresh executor, then many calls in one process as a node makes them: at which size does a call
+fail, does the process answer again by itself, and does a restart help while the state stays that large?
 
-  * the node waits `executor_receive_timeout` = 4,000 ms for the executor; a single call on a FRESH
-    executor stays near 700 ms even at 1,000,000 holders (40 MB), so the timeout is NOT the binding limit on a fresh process;
-  * an OutOfMemoryError is reachable, but only under accumulated heap (many large states in one executor process, as a
-    real node serving other contracts has): it is reproduced here by replaying growing states in one process, and it
-    resets the executor connection (what run 51608763195 saw at 700,000). It is load-dependent, not a clean per-count line.
-
-The community executor stayed well under the timeout to 3,000,000 in that run: the two diverge."""
+The first version of the second test (commits 9b592b8 to d1d791e) never grew the state: its "no failure to 800,000" was void."""
 import statistics
 import time
 
 import contract as cm
-import pytest
 import tenv
 from splice import splice, table
 
@@ -46,8 +40,7 @@ def transfer_ms(t, k=3):
     return out
 
 
-@pytest.mark.skipif("config.getoption('--executor') != 'official'", reason="the -Xmx768m limit is the official executor's")
-def test_the_four_second_timeout_cliff(deploy, clock, report, ex):
+def test_one_call_on_a_fresh_executor(deploy, clock, report, ex):
     """A fresh executor per count (no accumulated heap): the median of 3 transfers, until it passes the 4 s the node waits."""
     worst = 0
     for n in (500_000, 700_000, 1_000_000):
@@ -65,31 +58,54 @@ def test_the_four_second_timeout_cliff(deploy, clock, report, ex):
     assert worst < NODE_TIMEOUT_MS, f"a fresh executor crossed the node timeout ({worst} ms): revisit S1-4"
 
 
-@pytest.mark.skipif("config.getoption('--executor') != 'official'", reason="the -Xmx768m limit is the official executor's")
-def test_oom_is_reachable_under_accumulated_heap(deploy, clock, report, ex):
-    """One executor process, growing states without a restart. Light load (one call per size to 800,000) does NOT OOM
-    here; the OutOfMemoryError of run 51608763195 needed the heavier token-holders sweep (4 calls x 2 labels per size,
-    up to 40 MB). What this pins: the official executor recovers after a restart, so the fault is the resident heap of a
-    long-lived process under load, not a per-count brick. `failed_at` is null under this light load."""
-    ex.restart()
-    t = fresh_token(deploy, clock)
-    base = t.c.contract.state
-    failed_at = None
-    for n in (100_000, 200_000, 300_000, 400_000, 500_000, 600_000, 650_000, 700_000, 750_000, 800_000):
-        t.c.contract.state = base                 # grown() reads the funded base, not the state a prior call left
-        try:
-            r = t.c.call(WHALE, "transfer", cm.S(cm.b58(cm.key("s-h-0"))), cm.D("1"))
-        except Exception as e:                                                   # noqa: BLE001
-            r = {"ok": False, "error": f"{type(e).__name__}: {e}"[:80]}
-        report("oom-accumulated", holders=n, ok=r["ok"], error=(r.get("error") or "")[:80])
-        pass
-        if not r["ok"]:
-            failed_at = n
-            break
-    report("oom-accumulated-failed-at", holders=failed_at)
-    # recovery: a fresh executor and a small state work again
-    ex.restart()
-    t2 = fresh_token(deploy, clock)
-    recovered = t2.c.call(WHALE, "transfer", cm.S(cm.b58(cm.key("s-h-0"))), cm.D("1"))["ok"]
-    report("oom-recovery", recovered_after_restart=recovered)
-    assert recovered, "the executor does not recover after a restart"
+CALLS = 40
+
+
+def attempt(t, st):
+    """One transfer at state st: (answered, milliseconds, error). A transport error is a failure of the executor, as for the node."""
+    t.c.contract.state = st
+    t0 = time.perf_counter()
+    try:
+        r = t.c.call(WHALE, "transfer", cm.S(cm.b58(cm.key("s-h-0"))), cm.D("1"))
+        ok, err = r["ok"], "" if r["ok"] else r["error"]
+    except Exception as e:                                                               # noqa: BLE001 - the measure
+        ok, err = False, f"{type(e).__name__}: {e}"
+    return ok, round((time.perf_counter() - t0) * 1000), err[:120]
+
+
+def test_many_calls_in_one_process(deploy, clock, report, ex):
+    """A fresh process per size, then CALLS transfers at that size. At the first size where a call fails: five calls on the small
+    state in the same process (does it answer again?), then a restart and the large state again (is the restart a cure?)."""
+    first = None
+    for n in (100_000, 200_000, 300_000, 400_000, 500_000, 600_000, 700_000, 1_000_000, 1_500_000):
+        ex.restart()
+        t = fresh_token(deploy, clock)
+        small = t.c.contract.state
+        big = grown(t, n)
+        assert len(big) > n * ENTRY                                   # the state is as large as it says
+        runs = []
+        for _ in range(CALLS):
+            runs.append(attempt(t, big))
+            if not runs[-1][0]:
+                break
+        bad = [r for r in runs if not r[0]]
+        slow = sum(ms > NODE_TIMEOUT_MS for ok, ms, _ in runs if ok)
+        report("oom-many-calls", holders=n, state=len(big), calls=len(runs), max_ms=max(r[1] for r in runs), over_4s=slow,
+               failed=bad[0][2] if bad else "")
+        if not bad:
+            continue
+        first = n
+        after = [attempt(t, small) for _ in range(5)]
+        report("oom-same-process-small-state", holders=n, process_alive=ex.proc.poll() is None, answers=after)
+        again = [attempt(t, big) for _ in range(3)]
+        report("oom-same-process-large-state", holders=n, answers=again)
+        ex.restart()
+        t = fresh_token(deploy, clock)
+        assert attempt(t, t.c.contract.state)[0], "a restarted executor does not answer on the small state"
+        big, k = grown(t, n), 0
+        while k < CALLS and attempt(t, big)[0]:
+            k += 1
+        report("oom-after-restart", holders=n, large_state_calls_before_a_failure=k, of=CALLS)
+        break
+    report("oom-first-size-that-fails", holders=first)
+    assert first is None or first > 22_000

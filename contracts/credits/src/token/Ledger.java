@@ -9,7 +9,8 @@
      * Holder policy (D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than MAX_HOLDERS
      * entries exist (`limit`); a balance left below 0.01 goes to the dust and its entry (with its allowances) is
      * removed; transferFrom never leaves its owner 0 < rest < 0.01 (`amount`); a new allowance needs an owner with a
-     * balance, at most 20 per owner and 512 in all. credit (a mint order) and pay (an applied debit) are exempt
+     * balance, at most 20 per owner and 512 in all. From KEEP_FROM (40,000) holders on a wallet keeps at least 1 csUSDC
+     * or nothing (S1-4: kept, pay). credit (a mint order) and pay (an applied debit) are exempt
      * from the holder rules (N1): a payout below 0.01 to a wallet with no entry goes to the dust like any balance left
      * below 0.01 (Task 18, the holder policy's consequence).
      *
@@ -65,6 +66,8 @@
         static final int MAX_ALLOWANCES = 512;
         static final long ONE = 1_000_000L;
         static final long DUST_BELOW = 10_000L;
+        /** From this many holders on a wallet keeps at least 1 csUSDC or nothing (S1-4, see kept and pay). */
+        static final int KEEP_FROM = 40_000;
         /** A balance, the supply and every sum of them stay below 2^62 units. */
         static final long BOUND = 1L << 62;
         static final byte[] EXCHANGE = new byte[32];
@@ -181,6 +184,17 @@
             Recs.putLong(bal, i * BAL + 32, u);
         }
 
+        /**
+         * S1-4: from KEEP_FROM holders on, a send or a burn may not leave its wallet a rest of 0.01 csUSDC or more and
+         * less than 1 (`amount`): the wallet sends everything or keeps 1 csUSDC, so an entry beyond KEEP_FROM is never
+         * held for a cent.
+         */
+        private void kept(long rest) {
+            if (rest >= DUST_BELOW && rest < ONE && holders() >= KEEP_FROM) {
+                throw Err.err("amount", "send everything or keep 1 csUSDC");
+            }
+        }
+
         /** The balance of f, at least u (`amount`). */
         private long debitable(byte[] f, long u) {
             long b = Math.max(0, of(f));
@@ -201,6 +215,7 @@
             if (Arrays.equals(f, t)) {
                 return;
             }
+            kept(rest);
             long b = of(t);
             if (b < 0) {
                 if (u < ONE) {
@@ -277,8 +292,15 @@
             pay(t, u);
         }
 
-        /** Adds u to t's balance, supply unchanged (an applied debit; credit): exempt from the holder rules. */
+        /**
+         * Adds u to t's balance, supply unchanged (an applied debit; credit): exempt from the holder rules. From
+         * KEEP_FROM holders on, less than 1 csUSDC for a wallet without an entry goes to the buybackFund (S1-4).
+         */
         void pay(byte[] t, long u) {
+            if (u < ONE && of(t) < 0 && holders() >= KEEP_FROM && !Arrays.equals(t, EXCHANGE)) {
+                fund += u;
+                return;
+            }
             put(t, add(Math.max(0, of(t)), u));
         }
 
@@ -288,7 +310,9 @@
          */
         void burn(byte[] f, long u, long fee) {
             arg(f);
-            put(f, debitable(f, u) - u);
+            long rest = debitable(f, u) - u;
+            kept(rest);
+            put(f, rest);
             fund += fee;
             supply -= u - fee;
         }

@@ -1,6 +1,7 @@
 """Token beyond its holder cap. HOLDER_CAP (22,000) binds `transfer` only: a mint order and a debit always create their holder
 (spec §3.3 item 16, "the cost degrades gracefully, 20 ms per MB"). How far does it degrade, and what does a holder cost?"""
 import time
+from decimal import Decimal
 
 import certs
 import contract as cm
@@ -67,6 +68,73 @@ def test_state_of_token_against_its_holders(deploy, clock, report):
         last_ok = n
     report("token-holders-last-ok", holders=last_ok)
     assert last_ok >= 100_000
+
+
+KEEP_FROM = 40_000
+TWO, BURNER = cm.key("s-two"), cm.key("s-burner")
+KEEP = "amount: send everything or keep 1 csUSDC"
+
+
+@pytest.mark.parametrize("n", [KEEP_FROM - 1, KEEP_FROM, KEEP_FROM + 1])
+def test_from_40000_holders_a_wallet_keeps_one_csusdc_or_nothing(deploy, clock, report, n):
+    """S1-4: from 40,000 holders on, a send or a burn that would leave between 0.01 and 1 csUSDC is refused, and a mint order or a
+    debit of less than 1 csUSDC to a wallet without an entry goes to the buyback fund. At 39,999 nothing of this. After each call
+    the supply is what was minted less what was burnt, and it is the balances, the dust and the fund."""
+    t = tenv.setup(deploy, clock)
+    t.fund(WHALE, "900000")
+    k = t.c.ok(WHALE, "toExchange", cm.D("26"), cm.D("0"))                   # a credit for the debit below
+    whole = int(t.balance(WHALE) * 10 ** 6)
+    rows = [bal(cm.key(f"s-h-{i}"), CENT) for i in range(n - 3)] + [bal(TWO, 2_000_000), bal(BURNER, 5_500_000)]
+    rows.append(bal(WHALE, whole - sum(int.from_bytes(r[32:], "big") for r in rows)))
+    ex = bal(bytes(32), int(t.accounts()["exchange"] * 10 ** 6))             # the EXCHANGE account is in the table, not a holder
+    st = splice(t.c.contract.state, table([ex, bal(WHALE, whole)]), table(rows + [ex]))
+    on = n >= KEEP_FROM
+    did, fresh = t.next_id, cm.key("s-fresh")
+
+    def start():
+        t.c.contract.state = st
+        a = t.accounts()
+        assert int(t.c.get("getState").split("|")[4]) == n
+        return a
+
+    def after(a, holders, supply=0, fund=0, exchange=0):
+        b = t.accounts()
+        assert int(t.c.get("getState").split("|")[4]) == holders
+        assert b["supply"] - a["supply"] == Decimal(supply) and b["fund"] - a["fund"] == Decimal(fund)
+        assert b["exchange"] - a["exchange"] == Decimal(exchange) and b["dust"] == a["dust"]
+
+    # a mint order of 0.5 csUSDC to a new wallet: minted in both cases, to the fund when the rule is on
+    a = start()
+    assert t.order(did, fresh, 500_000) == "applied"
+    after(a, n if on else n + 1, supply="0.5", fund="0.5" if on else 0)
+    assert t.balance(fresh) == (0 if on else Decimal("0.5"))
+    # a mint order of 1 csUSDC always opens its entry
+    a = start()
+    assert t.order(did, fresh, 1_000_000) == "applied"
+    after(a, n + 1, supply=1)
+    # a debit of 0.5 csUSDC to a maker without an entry: out of EXCHANGE, to the fund when the rule is on
+    a = start()
+    assert t.debits([(0, k, 1, fresh, 500_000)]) == "applied"
+    after(a, n if on else n + 1, fund="0.5" if on else 0, exchange="-0.5")
+    # a transfer that would leave 0.5 csUSDC
+    a = start()
+    r = t.c.call(TWO, "transfer", cm.S(cm.b58(WHALE)), cm.D("1.5"))
+    assert r["ok"] != on and (not on or cm.error_message(r["error"]) == KEEP)
+    after(a, n)
+    # one that leaves 1 csUSDC, then one that sends the rest: both pass
+    a = start()
+    t.transfer(TWO, WHALE, "1")
+    t.transfer(TWO, WHALE, "1")
+    after(a, n - 1)
+    # a burn that would leave 0.5 csUSDC (burnForEvm of 5 from 5.5); one of everything passes
+    a = start()
+    r = t.c.call(BURNER, "burnForEvm", cm.D("5"), cm.S("0x" + "ab" * 20))
+    assert r["ok"] != on and (not on or cm.error_message(r["error"]) == KEEP)
+    after(a, n, supply=0 if on else "-4.95", fund=0 if on else "0.05")
+    a = start()
+    t.c.ok(BURNER, "burnForEvm", cm.D("5.5"), cm.S("0x" + "ab" * 20))
+    after(a, n - 1, supply="-5.45", fund="0.05")
+    report("keep-one", holders=n, rule=on)
 
 
 def test_a_holder_slot_costs_a_cent_not_a_coin(deploy, clock, report):

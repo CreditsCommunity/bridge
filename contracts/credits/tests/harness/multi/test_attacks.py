@@ -566,7 +566,7 @@ def test_void_shortfall_named_only(deploy, clock):
     w.sim.pump()
     assert int(w["Token"].get("getDebits").split("|")[0]) > 2                           # the range applied and the channel runs on
     assert w.balance(SELLER) == Decimal("1.000000")                                     # debit 0, not named: whole
-    assert w.balance(s2) == Decimal("0.997000")                                         # debit 1: its amount less the written-off unit
+    assert w.balance(s2) == Decimal("0.988009")                                         # debit 1: its amount (100 less the 0.5 % fee, 2 % of it converted, less the swap fee and SELLER's 1) less the written-off unit
     sf = w["Token"].get("getShortfalls").split("|")
     assert sf[0] == "1" and Decimal(sf[4]) == Decimal("0.000001"), sf
     assert lag(w, "debits") == "aligned"

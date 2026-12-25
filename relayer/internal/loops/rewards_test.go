@@ -157,12 +157,26 @@ func (c *cluster) mint(t *testing.T, amount units.CsUSDC) uint64 {
 	}
 	c.W.Advance(61 * time.Second)
 	for _, e := range c.Envs {
+		// the mint carries only the threshold, so that the tests have a member left to report
+		full := e.Ten.Mint
+		e.Ten.Mint = thresholdMint{full, len(c.Envs)/2 + 1}
 		must(t, e.Pipe.SubmitStep(ctx))
+		e.Ten.Mint = full
 	}
 	if !c.W.Minted(id) {
 		t.Fatal("not minted")
 	}
 	return id
+}
+
+// thresholdMint sends a mint with its first n signatures.
+type thresholdMint struct {
+	mintAPI
+	n int
+}
+
+func (m thresholdMint) Mint(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
+	return m.mintAPI.Mint(ctx, f, sigs[:min(m.n, len(sigs))])
 }
 
 func TestParticipationAfterEpochEndRederived(t *testing.T) {

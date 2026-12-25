@@ -265,6 +265,7 @@ func TestReportedMintSignatureIsOfThePresentKey(t *testing.T) {
 	e.cycle(t)
 	s := c.W.Sign(c.W.MintFact(id), 1, 2)
 	must(t, c.W.Mint(1).Mint(ctx, s.Fact, s.Sigs))
+	c.W.AdvanceCreditsBlocks(deepBlocks) // a mint is reported once it is deep
 	key := c.restartWith(t, 0)
 	var sigs [][65]byte
 	e.L.Ten.Mint = reported{mintAPI: e.L.Ten.Mint, sigs: &sigs}

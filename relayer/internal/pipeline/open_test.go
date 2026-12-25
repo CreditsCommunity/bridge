@@ -7,6 +7,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +39,7 @@ func openKeys(t *testing.T, n *node, ty cert.Type) (out []string) {
 	return out
 }
 
-// countedPeers counts the single files asked of each peer; change may alter or refuse a peer's open.json.
+// countedPeers counts the single files asked of each other peer (relayer 0's own are its check of its URL); change may alter or refuse a peer's open.json.
 type countedPeers struct {
 	publish.PeerFetcher
 	mu     *sync.Mutex
@@ -47,9 +48,11 @@ type countedPeers struct {
 }
 
 func (c countedPeers) Cert(ctx context.Context, base string, t cert.Type, key string) (publish.CertFile, error) {
-	c.mu.Lock()
-	c.asked[base] = append(c.asked[base], key)
-	c.mu.Unlock()
+	if base != url(0) {
+		c.mu.Lock()
+		c.asked[base] = append(c.asked[base], key)
+		c.mu.Unlock()
+	}
 	return c.PeerFetcher.Cert(ctx, base, t, key)
 }
 
@@ -155,16 +158,20 @@ func TestCollectFromOpenFiles(t *testing.T) {
 	facts := r.burns(4)
 	n := r.nodes[0]
 	peers := n.counted()
+	// 2, 3 and 4 have signed nothing: each has a file, without these
+	for _, i := range []int{2, 3, 4} {
+		must(t, r.nodes[i].pub.PutOpen(cert.Burn, nil))
+	}
 	for _, f := range facts {
-		r.sign(burnItem(f), 0, 1, 2)
+		r.sign(burnItem(f), 0, 1)
 	}
 	n.collect()
 	for _, f := range facts {
-		if got := n.p.Signatures(cert.Burn, f.Key(), f.StructHash(r.w.Bridge()), r.members()); got != 3 {
+		if got := n.p.Signatures(cert.Burn, f.Key(), f.StructHash(r.w.Bridge()), r.members()); got != 2 {
 			t.Fatal(f.Key(), got)
 		}
 	}
-	// those of 3 and 4 are missing from their files: not asked one by one before 30 s
+	// those of 2, 3 and 4 are missing from their files: not asked one by one before 30 s
 	if peers.count() != 0 {
 		t.Fatal("single files asked", peers.asked)
 	}
@@ -183,12 +190,17 @@ func TestHostileOpenFile(t *testing.T) {
 	facts := r.burns(3)
 	n := r.nodes[0]
 	peers := n.counted()
+	other, err := keys.GenerateECKey(filepath.Join(t.TempDir(), "key"))
+	must(t, err)
+	signed, err := other.SignDigest(cert.Digest(r.w.ChainID(), facts[0], r.w.Bridge(), r.w.VaultAddress()))
+	must(t, err)
+	stranger := hexutil.Encode(signed[:])
 	peers.change = func(base string, l []publish.OpenSig) ([]publish.OpenSig, error) {
 		if base != url(1) {
 			return nil, publish.ErrPeer
 		}
 		l = slices.Clone(l)
-		l[0].Sig = "0x" + strings.Repeat("11", 64) + "1b"
+		l[0].Sig = stranger // of its own fact, by nobody's key
 		l[1].Hash = hexutil.Encode(bytes.Repeat([]byte{1}, 32))
 		return append(l, publish.OpenSig{Key: "99", Hash: l[2].Hash, Sig: l[2].Sig}), nil
 	}
@@ -288,4 +300,26 @@ func (r *rig) members() (out []cert.Member) {
 		out = append(out, cert.Member{Signer: id.Signer.Address(), NodeWallet: id.NodeWallet})
 	}
 	return out
+}
+
+// A full open.json has left its oldest out: what is not in it is asked for at once.
+func TestFullOpenFile(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	f := r.burns(1)[0]
+	n := r.nodes[0]
+	peers := n.counted()
+	peers.change = func(string, []publish.OpenSig) (l []publish.OpenSig, _ error) {
+		for i := range 256 {
+			l = append(l, publish.OpenSig{Key: strconv.Itoa(1000 + i)})
+		}
+		return l, nil
+	}
+	n.peers = peers
+	n.build()
+	r.sign(burnItem(f), 0, 1, 2)
+	n.collect()
+	if got := n.p.Signatures(cert.Burn, f.Key(), f.StructHash(r.w.Bridge()), r.members()); got != 3 || peers.count() != 2 {
+		t.Fatal(got, peers.asked)
+	}
 }

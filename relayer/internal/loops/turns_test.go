@@ -177,7 +177,8 @@ func TestSecondInTurnDelivers(t *testing.T) {
 	if q.made != 0 {
 		t.Fatal("sent before its turn", q.made)
 	}
-	x.ticks(t, q, 12*time.Second, order[1], order[2])
+	// it sends one turn after the first look, and the call takes its 10 s
+	x.ticks(t, q, 24*time.Second, order[1], order[2])
 	if q.made != 1 || x.claimed(t, ws) != 0 {
 		t.Fatal(q.made, x.claimed(t, ws))
 	}

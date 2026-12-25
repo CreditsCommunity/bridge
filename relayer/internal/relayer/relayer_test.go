@@ -3,6 +3,7 @@ package relayer_test
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -257,7 +259,21 @@ func signatures(t *testing.T, g *rig) map[string]string {
 	t.Helper()
 	out := map[string]string{}
 	for i, x := range g.Nodes {
-		for p, data := range files(t, x.tree()) {
+		all := files(t, x.tree())
+		for p, data := range all {
+			// open.json is a list that changes: each of its signatures is that of the single file
+			if strings.HasPrefix(p, "certs/") && strings.HasSuffix(p, "/open.json") {
+				var list struct{ Sigs []publish.OpenSig }
+				if err := json.Unmarshal([]byte(data), &list); err != nil {
+					t.Fatal(p, err)
+				}
+				for _, s := range list.Sigs {
+					if one := all[strings.TrimSuffix(p, "open.json")+s.Key+".json"]; !strings.Contains(one, s.Sig) {
+						t.Errorf("%d/%s holds another signature for %s than its file", i, p, s.Key)
+					}
+				}
+				continue
+			}
 			if strings.HasPrefix(p, "certs/") || strings.HasPrefix(p, "claims/") && p != "claims/index.json" {
 				out[strconv.Itoa(i)+"/"+p] = data
 			}

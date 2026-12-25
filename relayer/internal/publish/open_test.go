@@ -80,7 +80,8 @@ func TestOpenFileRefusesBadEntries(t *testing.T) {
 	}
 }
 
-// A peer's file is not trusted: one bad entry costs only itself, 300 entries count as the newest 256.
+// A peer's file is not trusted: one bad entry costs only itself; of more than 256 the newest count; a file past a
+// peer's limit (300 entries, 2 MB) counts nothing.
 func TestPeerOpenFile(t *testing.T) {
 	ctx := context.Background()
 	entry := func(key string) string { return `{"key":"` + key + `","hash":"` + testH + `","sig":"` + testSig + `"}` }
@@ -100,10 +101,13 @@ func TestPeerOpenFile(t *testing.T) {
 	for i := range 300 {
 		many = append(many, entry(strconv.Itoa(i)))
 	}
-	got, err = p.Open(ctx, serve(`{"type":"Burn","sigs":[`+strings.Join(many, ",")+`]}`), cert.Burn)
+	got, err = p.Open(ctx, serve(`{"type":"Burn","sigs":[`+strings.Join(many[:280], ",")+`]}`), cert.Burn)
 	must(t, err)
-	if len(got) != 256 || got[0].Key != "44" {
+	if len(got) != 256 || got[0].Key != "24" {
 		t.Fatal(len(got))
+	}
+	if _, err := p.Open(ctx, serve(`{"type":"Burn","sigs":[`+strings.Join(many, ",")+`]}`), cert.Burn); !errors.Is(err, ErrTooLarge) {
+		t.Fatal(err)
 	}
 	if _, err := p.Open(ctx, serve(`{"type":"Burn","sigs":[`+strings.Repeat(" ", 2<<20)+`]}`), cert.Burn); !errors.Is(err, ErrTooLarge) {
 		t.Fatal(err)

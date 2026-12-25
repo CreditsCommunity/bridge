@@ -63,6 +63,23 @@ on:
         description: The first seed of the stress test
         type: string
         default: '1'
+      e2e_stress:
+        description: Run one stress suite of the end-to-end harness, and nothing else
+        type: choice
+        options: ['', stress-load, stress-attack, stress-soak, stress-outage, network-stress]
+        default: ''
+      e2e_stress_args:
+        description: Its settings (relayer/e2e/scenarios/stress.go), e.g. n=20+100,seed=1,minutes=300
+        type: string
+        default: ''
+      e2e_stress_relayers:
+        description: Its relayers (not for network-stress)
+        type: string
+        default: '7'
+      e2e_stress_turn:
+        description: Its relayers' submit_turn (15s is the default of operators)
+        type: string
+        default: '5s'
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -71,7 +88,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
   cancel-in-progress: true
 
 permissions:
@@ -84,7 +101,7 @@ env:
 jobs:
   unit:
     name: Unit (Thrift generation, go vet, go test)
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -110,7 +127,7 @@ jobs:
   # keeps them out of `unit`. The last group takes whatever the others do not, so no new test is left out.
   sim-acceptance:
     name: Acceptance on the simulated chains (${{ matrix.group }})
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -159,7 +176,7 @@ jobs:
 
   claim-page:
     name: Claim page (node --test, vendored ethers)
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -177,7 +194,7 @@ jobs:
 
   tx-vectors:
     name: Credits transaction vectors (regenerate and diff)
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -205,7 +222,7 @@ jobs:
 
   vault-abi:
     name: Vault ABI (regenerate and diff)
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -225,7 +242,7 @@ jobs:
   # the relayer against the real vault on a local Anvil (plan Task 37): no public RPC, fixed test keys
   anvil:
     name: Vault round trips, pause gas and call traces on Anvil
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -260,7 +277,7 @@ jobs:
   # relayer's Credits client against the harness node; one executor (plan Task 38)
   harness-node:
     name: Harness node, RPC proxy (executor, Anvil)
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -336,7 +353,7 @@ jobs:
   # an OS user of its own (plan Task 38, relayer/e2e); everything local, fixed test keys
   e2e-smoke:
     name: End-to-end smoke (3 relayers, one executor, ${{ matrix.build }} build)
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -511,7 +528,7 @@ jobs:
   # keep the run's job within its time
   e2e-network-node:
     name: Node of the private network (build and cache)
-    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.e2e, 'network')
+    if: github.event_name == 'workflow_dispatch' && (startsWith(inputs.e2e, 'network') || inputs.e2e_stress == 'network-stress')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -533,9 +550,11 @@ jobs:
       fail-fast: false
       matrix:
         # the restart test stops the last node, once, in the suite network; network-smoke runs alone, first
-        suite: ${{ fromJSON(inputs.e2e == 'network-smoke' && '["network-smoke"]' || '["network","network-faults","network-false-claim","network-coalition"]') }}
+        suite: ${{ fromJSON(inputs.e2e_stress == 'network-stress' && '["network-stress"]' || inputs.e2e == 'network-smoke' && '["network-smoke"]' || '["network","network-faults","network-false-claim","network-coalition"]') }}
     env:
       E2E_NET_SUITE: ${{ matrix.suite }}
+      E2E_STRESS: ${{ inputs.e2e_stress_args }}
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       E2E_REPO: ${{ github.workspace }}
@@ -805,6 +824,97 @@ jobs:
             /tmp/e2e-work/logs
             /tmp/e2e-work/e2e.json
             /tmp/e2e-work/load.json
+          retention-days: 7
+
+  # the stress suites, on demand: one bridge, one job (relayer/e2e/scenarios/stress.go)
+  e2e-stress:
+    name: End-to-end ${{ inputs.e2e_stress }} (${{ inputs.e2e_stress_relayers }} relayers, ${{ inputs.e2e_stress_args }})
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.e2e_stress, 'stress-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_RELAYERS: ${{ inputs.e2e_stress_relayers }}
+      E2E_STRESS: ${{ inputs.e2e_stress_args }}
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          E2E_USERS=$(seq -s, -f 'relayer%g' 1 "$E2E_RELAYERS")
+          echo "E2E_USERS=$E2E_USERS" >> "$GITHUB_ENV"
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      # vmstat says whether the runner, and not the bridge, is what gave
+      - name: Suite
+        timeout-minutes: 345
+        env:
+          SUITE: ${{ inputs.e2e_stress }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/machine"
+          nproc && free -m
+          vmstat -t 30 > "$RUNNER_TEMP/machine/vmstat.log" &
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_relayers }}-${{ github.run_id }}
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+            ${{ runner.temp }}/machine
           retention-days: 7
 
   fixtures:

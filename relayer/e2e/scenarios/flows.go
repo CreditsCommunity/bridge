@@ -47,7 +47,7 @@ func votesFlows(e *harness.Env) []Scenario {
 		Scenario{"decision-and-outcome", func(ctx context.Context) (string, error) { return g.execute(ctx, e) }},
 		Scenario{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, len(e.Relayers)-1) }},
 		Scenario{"false-claim", func(ctx context.Context) (string, error) {
-			return falseClaim(ctx, e, len(e.Relayers)-2)
+			return falseClaim(ctx, e, len(e.Relayers)-2, 10*time.Minute)
 		}},
 		Scenario{"books", func(ctx context.Context) (string, error) { return books(ctx, e, len(e.Relayers)-2) }},
 		Scenario{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "votes") }},
@@ -230,7 +230,8 @@ func (g *governance) execute(ctx context.Context, e *harness.Env) (string, error
 }
 
 // falseClaim has relayer i sign a false claim: the others prove it, and it is slashed.
-func falseClaim(ctx context.Context, e *harness.Env, i int) (string, error) {
+// A prover reads 64 claim files a minute of all peers together: with many withdrawals it needs longer than within.
+func falseClaim(ctx context.Context, e *harness.Env, i int, within time.Duration) (string, error) {
 	if err := e.StopRelayer(i); err != nil {
 		return "", err
 	}
@@ -244,7 +245,7 @@ func falseClaim(ctx context.Context, e *harness.Env, i int) (string, error) {
 			return "", err
 		}
 	}
-	err := e.Wait(ctx, 10*time.Minute, "the false signer to be slashed", func() (bool, error) {
+	err := e.Wait(ctx, within, "the false signer to be slashed", func() (bool, error) {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
 		return ok && b.SlashID >= 0, err
 	})

@@ -72,6 +72,14 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return coalitionCredit(env), nil
 	case "attacks-debits":
 		return coalitionDebits(env), nil
+	case "stress-load", "network-stress":
+		return stressLoad(env), nil
+	case "stress-attack":
+		return stressAttack(env), nil
+	case "stress-soak":
+		return stressSoak(env), nil
+	case "stress-outage":
+		return stressOutage(env), nil
 	case "network":
 		return networkSuite(env), nil
 	case "network-faults":
@@ -83,7 +91,7 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 	case "network-smoke":
 		return networkSmoke(env), nil
 	}
-	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, votes, epoch, release, operator, faults, faults-chain, recovery and load", name)
+	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, votes, epoch, release, operator, faults, faults-chain, recovery, load, attacks*, stress-* and network*", name)
 }
 
 // Run runs the scenarios in order; those after a failed one are not run, since they would stand on a state that is not

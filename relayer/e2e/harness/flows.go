@@ -127,6 +127,25 @@ func (e *Env) Published() (map[cert.Type]map[string]cert.Fact, error) {
 	return out, nil
 }
 
+// Signed is, for each relayer, the keys of each type it has published a signature of.
+func (e *Env) Signed() ([]map[cert.Type][]string, error) {
+	var out []map[cert.Type][]string
+	for i, f := range e.founders {
+		mine := map[cert.Type][]string{}
+		for t := cert.SignerSet; t <= cert.MintOrder; t++ {
+			files, err := filepath.Glob(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name(), "*.json"))
+			if err != nil {
+				return nil, fmt.Errorf("relayer %d: %w", i+1, err)
+			}
+			for _, path := range files {
+				mine[t] = append(mine[t], strings.TrimSuffix(filepath.Base(path), ".json"))
+			}
+		}
+		out = append(out, mine)
+	}
+	return out, nil
+}
+
 // readFact is the certificate of a published file.
 func readFact(t cert.Type, path string) (cert.Fact, error) {
 	raw, err := os.ReadFile(path)

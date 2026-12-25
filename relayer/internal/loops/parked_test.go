@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/merkle"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -474,4 +476,202 @@ func TestPathFromTheStoredList(t *testing.T) {
 			t.Fatal(i, f.Root)
 		}
 	}
+}
+
+// ---- take-backs the history shows badly, calls not settled, what a peer says of a taken leaf -----------------------
+
+// editedChain is a history as edit leaves it, newest first.
+type editedChain struct {
+	credits.Chain
+	edit func([]credits.ContractTx) []credits.ContractTx
+}
+
+func (c editedChain) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	rows, err := c.Chain.ContractTxs(ctx, contract, offset, limit)
+	if err != nil {
+		return nil, err
+	}
+	return c.edit(slices.Clone(rows)), nil
+}
+
+// reworded gives the unpark calls with their parameters as change leaves them.
+func reworded(c credits.Chain, change func(p []*general.Variant)) credits.Chain {
+	return editedChain{c, func(rows []credits.ContractTx) []credits.ContractTx {
+		for i := range rows {
+			if rows[i].Method == "unpark" {
+				rows[i].Params = slices.Clone(rows[i].Params)
+				change(rows[i].Params)
+			}
+		}
+		return rows
+	}}
+}
+
+// neverApplied adds, as the newest row, an unpark still pending that names leaf index of bucket with w and a.
+func neverApplied(c credits.Chain, bucket uint64, index int, w [32]byte, a units.CsUSDC) credits.Chain {
+	return editedChain{c, func(rows []credits.ContractTx) []credits.ContractTx {
+		if len(rows) == 0 {
+			return rows
+		}
+		params := []*general.Variant{credits.VString(base58.Encode(w[:])), credits.VLong(int64(bucket)),
+			credits.VInt(int32(index)), credits.VDecimal(a.String()), credits.VString(""), credits.VString("")}
+		row := credits.ContractTx{ID: credits.TxID{Seq: rows[0].ID.Seq + 1}, Kind: credits.KindCall, Method: "unpark",
+			Params: params, State: credits.StatePending}
+		return append([]credits.ContractTx{row}, rows...)
+	}}
+}
+
+// old is a cluster where every relayer holds the list of bucket 0, which Token shows no more.
+func old(t *testing.T) *cluster {
+	t.Helper()
+	c := parkingCluster(t, 300)
+	for n := range 5 {
+		c.park(t, n)
+		for _, e := range c.Envs {
+			e.parkedStep(t)
+		}
+	}
+	return c
+}
+
+func wantRow(t *testing.T, f publish.ParkedFile, i int) {
+	t.Helper()
+	w := smallWallet(i)
+	if f.Rows[i].Wallet != base58.Encode(w[:]) || f.Rows[i].Amount != smallAmount(i).String() {
+		t.Fatal(i, f.Rows[i])
+	}
+}
+
+// A call that succeeded has proved its leaf, however its amount or its owner were written: bucket and index take it.
+func TestParkedTakeBackWrittenInAnyForm(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(p []*general.Variant){
+		"a long amount": func(p []*general.Variant) { p[3] = credits.VDecimal(*p[3].VBigDecimal + strings.Repeat("0", 200)) },
+		"no amount":     func(p []*general.Variant) { p[3] = credits.VString("?") },
+		"no owner":      func(p []*general.Variant) { p[0] = credits.VString("?") },
+	} {
+		c := old(t)
+		e := c.Envs[0]
+		e.L.Chain = reworded(e.L.Chain, change)
+		c.takeBack(t, 0, 4)
+		deepen(c.W)
+		for range 3 {
+			e.parkedStep(t)
+		}
+		f := e.served(t, 0, 4)
+		wantRow(t, f, 4) // the row held stays
+		if alarmed(e, loops.AlarmParkedListDiffers) {
+			t.Fatal(name, e.L.Alarms)
+		}
+	}
+}
+
+// A successful unpark whose bucket cannot be read leaves the bucket to another relayer's list, asked at once.
+func TestParkedTakeBackOfAnUnknownBucketIsSettledByAPeer(t *testing.T) {
+	t.Parallel()
+	c := old(t)
+	e := c.Envs[0]
+	e.members()
+	e.L.Chain = reworded(e.L.Chain, func(p []*general.Variant) { p[1] = credits.VString("0") })
+	c.takeBack(t, 0, 4)
+	deepen(c.W)
+	c.Envs[1].parkedStep(t)
+	c.Envs[2].parkedStep(t)
+	for range 3 {
+		e.parkedStep(t)
+	}
+	e.served(t, 0, 4)
+}
+
+// A call still pending neither hides what the settled ones say nor writes over a row.
+func TestParkedPendingCall(t *testing.T) {
+	t.Parallel()
+	c := old(t)
+	e := c.Envs[0]
+	chain := e.L.Chain
+	// it names a leaf as we hold it, and is never applied
+	e.L.Chain = neverApplied(chain, 0, 5, smallWallet(5), smallAmount(5))
+	c.takeBack(t, 0, 4)
+	deepen(c.W)
+	e.parkedStep(t)
+	e.served(t, 0, 4)
+	// it names the leaf already taken, with another wallet
+	e.L.Chain = neverApplied(chain, 0, 4, smallWallet(99), 1)
+	c.takeBack(t, 0, 6, 4)
+	deepen(c.W)
+	e.parkedStep(t)
+	f := e.served(t, 0, 4, 6)
+	wantRow(t, f, 4)
+	wantRow(t, f, 6)
+}
+
+// formerList is a Token that shows list for bucket 0.
+type formerList struct {
+	contracts.Token
+	list contracts.ParkedList
+}
+
+func (f formerList) Parked(ctx context.Context, b uint64) (contracts.ParkedList, bool, error) {
+	if b == 0 {
+		return f.list, true, nil
+	}
+	return f.Token.Parked(ctx, b)
+}
+
+// A take-back that a replaced block undid leaves the list: the settled history alone explains the root.
+func TestParkedTakeOfAReplacedBlock(t *testing.T) {
+	t.Parallel()
+	c := old(t)
+	e := c.Envs[0]
+	before, _, err := e.Ten.Token.Parked(ctx, 0)
+	must(t, err)
+	chain := e.L.Chain
+	c.takeBack(t, 0, 4)
+	e.parkedStep(t) // not deep: served as Token is
+	e.served(t, 0, 4)
+	e.L.Ten.Token = formerList{e.Ten.Token, before}
+	e.L.Chain = hidden(chain)
+	e.parkedStep(t)
+	f, ok, err := e.Pub.GetParked(0)
+	must(t, err)
+	if !ok || len(f.Taken) != 0 || f.Root != hexutil.Encode(before.Root[:]) {
+		t.Fatal(ok, f.Taken, f.Root)
+	}
+}
+
+// What a peer says of a taken leaf, which no root covers, is not served unless we know it.
+func TestParkedPeerRowsOfTakenLeaves(t *testing.T) {
+	t.Parallel()
+	c := missed(t)
+	e := c.Envs[0]
+	e.members()
+	e.L.Chain = hidden(e.L.Chain)
+	lie := func(f *publish.ParkedFile) {
+		w := smallWallet(1000)
+		f.Rows[9] = publish.ParkedRow{Wallet: base58.Encode(w[:]), Amount: "0.500000"}
+	}
+	e.L.Peers = alteredPeers{clusterPeers{c: c}, map[string]func(*publish.ParkedFile){"1": lie, "2": lie}}
+	e.parkedStep(t)
+	f := e.served(t, 0, 9, 10)
+	if f.Rows[9] != (publish.ParkedRow{}) || f.Rows[10] != (publish.ParkedRow{}) {
+		t.Fatal(f.Rows[9], f.Rows[10])
+	}
+}
+
+// An answer of a bad form is the peer's failure, not ours, and the next peer is asked.
+func TestParkedPeerAnswerOfABadForm(t *testing.T) {
+	t.Parallel()
+	c := missed(t)
+	e := c.Envs[0]
+	e.members()
+	beyond := func(f *publish.ParkedFile) { f.Taken = append(f.Taken, 300) }
+	peers := alteredPeers{clusterPeers{c: c}, map[string]func(*publish.ParkedFile){"1": beyond, "2": beyond}}
+	e.L.Peers = peers
+	e.parkedStep(t) // no error
+	if _, ok, _ := e.Pub.GetParked(0); ok {
+		t.Fatal("served")
+	}
+	delete(peers.alter, "2")
+	e.parkedStep(t)
+	e.served(t, 0, 9, 10)
 }

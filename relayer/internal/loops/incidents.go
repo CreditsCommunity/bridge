@@ -23,7 +23,11 @@ const AlarmIncidentAccepted = "incident-accepted"
 
 const (
 	incidentsReport = "incidents"
-	maxReason       = 500
+	// incidentsSeenReport is when each finding was first seen. Only the watchdog writes it, and only the operator's
+	// commands write incidentsReport: a watchdog step that outlived its cycle and a command could each save the whole
+	// of one report over the other's change, and an acceptance taken back could return (review F3-8).
+	incidentsSeenReport = "incidents/seen"
+	maxReason           = 500
 )
 
 // acceptedCheck is a check whose findings stay on chain for good: its findings in the ledger.
@@ -147,6 +151,14 @@ func loadIncidents(s StoreAPI) (incidentState, error) {
 	if err != nil {
 		out = incidentState{} // none stands on what cannot be read
 	}
+	// what the watchdog saw first has a report of its own (review F3-8); a store from before it has it beside the
+	// acceptances
+	if raw, ok, rerr := s.Report(incidentsSeenReport); rerr == nil && ok {
+		seen := map[string]int64{}
+		if json.Unmarshal(raw, &seen) == nil {
+			out.Seen = seen
+		}
+	}
 	if out.Accepted == nil {
 		out.Accepted = map[string]acceptance{}
 	}
@@ -229,8 +241,7 @@ func (r *wdRun) noteIncidents() error {
 	if maps.Equal(seen, s.Seen) {
 		return nil
 	}
-	s.Seen = seen
-	return r.e.saveReport(incidentsReport, s)
+	return r.e.saveReport(incidentsSeenReport, seen)
 }
 
 // Incident is one listed finding, and its acceptance.

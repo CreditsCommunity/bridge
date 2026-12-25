@@ -1359,3 +1359,25 @@ func TestQueuedClaimWithoutRecord(t *testing.T) {
 	e.L.Vault = strangeQueue{e.L.Vault}
 	c.pausedFor(t, e, "queue")
 }
+
+// Review F3-5: the hour of watchdog-blind is counted on this relayer's clock. Counted in the node's time, a node that
+// is down or whose head stands still never reached it: the watchdog was blind in silence for as long as the outage.
+func TestBlindIsCountedWhileTheNodeStandsStill(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	e.L.Ten.Token = noSupply{e.L.Ten.Token}
+	own := &clock.Fake{T: c.W.Clock.Now()} // the world's clock is the node's time
+	e.L.Clock = own
+	c.judged(t, e)
+	if !e.alarm(loops.AlarmWatchdogUnreadable) || e.alarm(loops.AlarmWatchdogBlind) {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+	// an hour passes here, and the node makes no block
+	own.Advance(time.Hour)
+	_ = e.L.Refresh(ctx)
+	_ = loops.WatchdogStep(ctx, e.L)
+	if !e.alarm(loops.AlarmWatchdogBlind) {
+		t.Fatalf("an hour without a completed check and no watchdog-blind: %v", e.L.Alarms)
+	}
+}

@@ -714,6 +714,12 @@ func BindRelayStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
+	// a pass that is cut goes on from the record it stopped at: from the first one at every pass, the Binds of the
+	// records with the highest ids were never relayed on a slow node (review F3-7)
+	if i := slices.IndexFunc(relayers, func(r contracts.Relayer) bool { return r.ID >= e.bindFrom }); i > 0 {
+		relayers = append(slices.Clone(relayers[i:]), relayers[:i]...)
+	}
+	e.bindFrom = 0
 	var errs []error
 	for _, r := range relayers {
 		for k := min(r.Keys, maxRecordKeys) - 1; k >= 0; k-- {
@@ -721,6 +727,7 @@ func BindRelayStep(ctx context.Context, e *Env) error {
 				errs = append(errs, err)
 			}
 			if ctx.Err() != nil {
+				e.bindFrom = r.ID
 				return errors.Join(append(errs, ctx.Err())...)
 			}
 		}

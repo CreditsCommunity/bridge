@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -220,10 +221,9 @@ type Env struct {
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 
-	// genesis is the genesis Registry holds, once found; genesisTriedMs is when the files were last asked for it.
-	genesis        *cert.GenesisValues
-	genesisHash    [32]byte
-	genesisTriedMs int64
+	// Genesis is the genesis Registry holds as this relayer knows it, shared by the Envs of a relayer: Refresh reads
+	// its hash, GenesisStep fetches its file and every step needs its T0 (stress S2-4). nil: this Env's own.
+	Genesis *GenesisHold
 
 	// ClaimCalls are the calls of the vault's claim made inside transaction tx, from a trace (traced), else tx's raw
 	// input, which only hints at them. nil: neither is read.
@@ -236,6 +236,8 @@ type Env struct {
 	burnsReread, claimsReread uint64
 	// mintReadMs is when MintHistoryStep last read.
 	mintReadMs int64
+	// bindFrom is the id of the Registry record BindRelayStep goes on from after a pass that was cut (review F3-7).
+	bindFrom uint64
 	// submitFrom is the update kind the next step of the submitter starts at.
 	submitFrom int
 	// why the vault is being paused, and this relayer's place in the order of each chain's pauses, for the log.
@@ -316,6 +318,16 @@ func (e *Env) Refresh(ctx context.Context) error {
 	view.NowMs = health.HeadTimeMs
 	view.Genesis = e.genesisValues(ctx)
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
+	if former := e.FormerKeyAt(); len(former) > 0 {
+		names := make([]string, 0, len(former))
+		for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+			if former[t] {
+				names = append(names, t.String())
+			}
+		}
+		e.alarm(AlarmKeyNotHeld, "critical", len(former) == len(view.Copies), "contracts", strings.Join(names, ","),
+			"key", e.Self.Signer.Hex())
+	}
 	e.headReadAt = read
 	e.noteEpisode(view.TokenPause, view.NowMs)
 	if len(open) > 0 {
@@ -325,6 +337,27 @@ func (e *Env) Refresh(ctx context.Context) error {
 		e.alarm(AlarmMintMismatch, "depositId", view.MintMismatch.DepositID)
 	}
 	return nil
+}
+
+// AlarmKeyNotHeld stands while a contract's copy of the set holds this relayer with another key than the running one
+// (review F3-3): a restart with a new key before the set that carries it has reached that copy. What this relayer
+// signs now does not count there. Critical while no copy holds the running key.
+const AlarmKeyNotHeld = "signer-key-not-held"
+
+// FormerKeyAt are the copies of this cycle that hold this relayer's node wallet with another key than the running one.
+func (e *Env) FormerKeyAt() map[cert.Target]bool {
+	var out map[cert.Target]bool
+	for t, set := range e.View.Copies {
+		if slices.ContainsFunc(set.Members, func(m cert.Member) bool {
+			return m.NodeWallet == e.Self.NodeWallet && m.Signer != e.Self.Signer
+		}) {
+			if out == nil {
+				out = map[cert.Target]bool{}
+			}
+			out[t] = true
+		}
+	}
+	return out
 }
 
 func (e *Env) readView(ctx context.Context) (v CycleView, index map[cert.Target]int, err error) {

@@ -258,6 +258,9 @@ func (p *Pipeline) Collect(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.postsRead = false
+	if err := p.resignFormer(ctx); err != nil {
+		p.log.Warn("signing again with the running key", "error", err)
+	}
 	cs := p.newCopies()
 	members := map[id]map[common.Address]bool{}
 	var want []id

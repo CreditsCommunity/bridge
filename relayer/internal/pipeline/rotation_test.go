@@ -78,3 +78,42 @@ func TestRestoreAfterARotation(t *testing.T) {
 		t.Errorf("signed again: %d", n.signer.n)
 	}
 }
+
+// Review F3-3: a relayer restarted with a new key before any contract holds it. The signature it made with the former
+// key is the one the copies count: it stays in the store and in the file until a target holds the new key, and is
+// replaced then, without another start.
+func TestFormerKeySignatureStaysUntilATargetHoldsTheNewKey(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	f := r.burns(1)[0]
+	n := r.nodes[0]
+	r.sign(burnItem(f), 0)
+	old := r.w.Identities[0].Signer.Address()
+	key, err := keys.GenerateECKey(filepath.Join(t.TempDir(), "key"))
+	must(t, err)
+	n.signer = &countingSigner{Signer: key}
+	behind := true
+	n.formerKey = func([]cert.Target) bool { return behind }
+	n.open()
+	must(t, n.p.Restore(ctx))
+	signer := func() common.Address {
+		t.Helper()
+		file, _, err := n.pub.GetCert(cert.Burn, f.Key())
+		must(t, err)
+		return r.signerOf(f, file.Signature)
+	}
+	if a := signer(); a != old || n.signer.n != 0 {
+		t.Fatalf("no contract holds the new key: the file is signed by %s (former key %s), %d new signatures", a, old,
+			n.signer.n)
+	}
+	n.collect()
+	if a := signer(); a != old {
+		t.Fatalf("replaced at a later cycle while the copies are still behind: %s", a)
+	}
+	behind = false
+	n.collect()
+	if a := signer(); a != key.Address() || n.signer.n != 1 {
+		t.Fatalf("a target holds the new key: the file is signed by %s, want %s; %d new signatures", a, key.Address(),
+			n.signer.n)
+	}
+}

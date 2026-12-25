@@ -687,6 +687,25 @@ by T members (the harness signs the second with test keys), the full pause, and 
 end it. A report's scenario with `"skipped": true` was not run or had nothing to check: it has not passed. The `faults`
 suite adds an `iptables` rule (through `sudo -n`) to make two relayers' URLs unreachable.
 
+### Stress suites
+
+`gh workflow run relayer.yml -f e2e_stress=SUITE -f e2e_stress_args=ARGS -f e2e_stress_relayers=N` runs one stress suite
+and nothing else (`E2E_STRESS=ARGS E2E_RELAYERS=N e2e/run.sh WORK_DIR SUITE` elsewhere). What it measured is in the
+report's `facts`, also when it fails; `E2E_SUBMIT_TURN` (input `e2e_stress_turn`) is the relayers' `submit_turn`, 5 s as
+in the other suites or `15s` as operators have it; the same `seed` makes the same users, amounts, order and faults, not the same timing.
+
+| Suite | What it does | Settings |
+|---|---|---|
+| `stress-load` | for each n: n deposits seen together by relayers that start; then n deposits while all earlier users buy CS with a part and burn the rest, at once | `n=20+100+300` |
+| `stress-attack` | the same mixed wave under spam, a lying Polygon source, false signers and a silent one, a wrong mint with its pause, a slash; wants 7 relayers | `n`, `spammers` |
+| `stress-soak` | wave after wave with relayers killed and stopped, the node frozen and the Polygon sources away; the clock moves `jump` hours every third wave | `n`, `minutes`, `jump` |
+| `stress-outage` | `burns` withdrawals asked of one user while no relayer runs (Token keeps the last 512 requests) | `n`, `burns` |
+| `network-stress` | `stress-load` on five real nodes, seven relayers | `n` |
+
+After each wave every deposit has to be minted, credited and delivered, every withdrawal recorded and paid, every credit
+settled, each exactly once and with the amounts the contracts themselves record; no fee is a number of the suites.
+`break=1` has half the relayers sign no Burn: `stress-load` must then fail with the withdrawals it misses.
+
 ### On a private network of real nodes
 
 `gh workflow run relayer.yml -f e2e=network-smoke` runs the smallest suite alone (genesis and one deposit).
@@ -1252,6 +1271,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `vault-update-stale` | An approved vault action, or a signed update, has waited more than an hour. `relayer ctl pending` shows it: check the members that have not signed, the submitter's POL (`pol-low`) and `vault-action-held` / `vault-action-unusable`. |
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
+| `step-cut` | A loop was ended by its time limit three runs in a row; the log names it (`step=`). Loops that read much keep their place and go on in the next run, so this means that one run is too short for a single part of the work: the node answers very slowly, or a record is very large. Check the node; report it if it stays. |
 | `traces-unavailable` | Fewer than two Polygon RPCs give `debug_traceTransaction` (one, with `polygon.trust_one_trace_source`). A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
 | `trace-disagree` | Two RPCs trace one transaction differently; neither is believed. Check them. |
 | `trace-too-large` | A trace is too large to read; the log names the transaction. After 3 readings it is read once an hour. |
@@ -1264,6 +1284,12 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `version-unadmitted` | The running build's hash is not one Registry admits: Attest, Tally and Registry refuse what it sends with its version (its signatures still count, and nothing is paused). Update the build, or have this version admitted (`admitVersion`). `relayer ctl status` shows the running build beside the version Registry holds of you. |
 | `console-down`, `console-panic` | The web console is configured and does not serve (port taken, token file missing or readable by others), or one of its requests crashed. The relayer goes on; read the log, fix it and restart. |
+| `genesis-missing` | Registry holds a genesis and its file is neither here nor at any member that was asked: without its T0 this relayer signs no `BandDay` and nothing of the rewards (Participation, Payees, Close, Payout). The members are asked again every 10 minutes and the file, once fetched, is kept in `publish.dir` and served on. If it stays, copy `certs/Genesis/0.json` of a member's `publish.dir` into yours: it is taken in the next cycle. |
+| `head-stale` | A cycle took so long that the node's head was read again before a step (it holds for 60 s), and that reading failed or says the node is not in sync: what needs a block at depth (`Burn`, the Exchange certificates, withdrawals, the archive) is not signed in this cycle. Check the Credits node. A slow cycle whose second reading is good raises nothing. |
+| `submit-behind` | For ten minutes no submit step has read the queue of certificates to its end: there are more than one step reads, or the node answers slowly. Nothing is skipped: withdrawals and signer sets are read first in every step, and the rest goes on where the last step stopped. Check the node and `relayer ctl pending`. |
+| `signer-key-not-held` | A contract's copy of the signer set (the log names them) holds this relayer with another key than the one it runs with: it was restarted with a new key before the set that carries that key reached the copy. What it signs with the running key does not count there; critical while no copy holds the running key. The signatures it made with the former key for certificates still open are left in place until a target of theirs holds the new key, so the set that carries it can still complete. Wait for that set, or restart with the former key file until it has arrived. `ctl status` says the same. |
+| `rewards-history-behind` | Rewards' history has not been read to its end for more than an hour of this relayer's clock (a first start, a lost store, a slow node): it derives no payout and takes no payees from it meanwhile. A pass that is cut keeps what it read and goes on at the next step; if the alarm stays, look at the node. |
+| `payees-unsigned` | Past the first hour of an epoch a member of Rewards' copy has no list of payees derived here (the log names the members and why: the delegations are not read; critical in the last 6 hours of the day in which they can be read), or a list derived more than an hour ago is not signed, because this relayer may not sign now (the watchdog has not passed, the restart checks). The lists are read in the epoch's first day whatever the watchdog says and are signed as soon as signing is allowed, until the end of the next epoch. A member whose list does not reach `T` signatures is paid its whole share at its `csReturn`: its delegators get nothing for that epoch. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
@@ -1273,7 +1299,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
 | `bootstrap-waiting` | In `Bootstrap`: the founders of `relayer.founders` are not all applied and qualified, or a stranger is qualified, or the list is empty; `activateBootstrap` is not sent. See "Setup commands, bootstrap and genesis". |
 | `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `payees-differ`, `framed-member`, `vault-view-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
-| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent (`getPause`'s have a count of their own and are never refused). Check the node's history, the executor and `replay.classes`. |
+| `archive-gap`, `replay-late`, `replay-failed`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent (`getPause`'s have a count of their own and are never refused). Check the node's history, the executor and `replay.classes`. `replay-failed` gives in the log why a replay ended, an executor that does not start among the causes (Java, the executor's jars, the kernel): the records it was to give, such as withdrawals that have left Token's 512, wait until it runs. |
 ## Several transactions at once, turns and the wallet hold
 
 **One allocator.** Every transaction of the node wallet (certificates, attestations, digests, votes, CS delivery,

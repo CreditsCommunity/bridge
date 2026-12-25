@@ -481,6 +481,7 @@ func (v *bondsView) PayBond(_ context.Context, amount units.CS) error {
 		return fmt.Errorf("sim: payment of %s CS", amount)
 	}
 	defer v.lock()()
+	defer v.w.live(v.i)()
 	return v.w.exec(cert.TargetBonds, v.me(), txInfo{amount: int64(amount), data: []byte("bond")},
 		func(c *callCtx, x model) {
 			x.begin(c)

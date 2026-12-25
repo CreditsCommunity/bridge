@@ -77,8 +77,14 @@ func TestStepCutByTheStopRaisesNoAlarm(t *testing.T) {
 	x, down := stopRig(t)
 	had := x.r.Alarms()
 	logged := cycleStopped(t, x, "Watchdog", down)
-	if strings.Contains(logged, `"alarm `) {
-		t.Fatal(logged)
+	for _, line := range strings.Split(logged, "\n") {
+		// an alarm that stood before the stop (this rig has no genesis file) is said again by Refresh; none is new
+		if i := strings.Index(line, `"alarm `); i >= 0 {
+			name, _, _ := strings.Cut(line[i+len(`"alarm `):], `"`)
+			if !slices.Contains(had, name) {
+				t.Fatal(line)
+			}
+		}
 	}
 	if !slices.Equal(x.r.Alarms(), had) {
 		t.Fatal("the alarms changed", had, x.r.Alarms())

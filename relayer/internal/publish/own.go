@@ -19,6 +19,22 @@ func (p *Publisher) CertKeys(t cert.Type) ([]string, error) {
 	return p.names("certs", t.Name())
 }
 
+// HasCert says whether a file of the certificate (t, key) is published here, without reading it.
+func (p *Publisher) HasCert(t cert.Type, key string) (bool, error) {
+	rel := certPath(t, key)
+	if !publishedShape(rel) {
+		return false, errName
+	}
+	info, err := os.Lstat(filepath.Join(append([]string{p.root, p.chain, p.registry}, rel...)...))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("publish: %w", err)
+	}
+	return info.Mode().IsRegular(), nil
+}
+
 // ClaimIDs are the ids of the claims published here, all of them (claims/index.json keeps only the highest).
 func (p *Publisher) ClaimIDs() ([]uint64, error) {
 	names, err := p.names("claims")

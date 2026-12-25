@@ -3,6 +3,7 @@ package sim
 import (
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -32,3 +33,64 @@ func (w *World) SetVaultCap(cap, daily units.CsUSDC) {
 	w.vault.state.cap, w.vault.state.dailyCap = int64(cap), int64(daily)
 	w.snapVault()
 }
+
+// Proposals are the open and the passed proposals of Gov by id, read by nobody's node: it costs no relayer a timed read.
+func (w *World) Proposals() map[uint64]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	m, now, out := w.gov(), w.headTimeMs(), map[uint64]string{}
+	for id, p := range m.props {
+		switch p.status(now) {
+		case 0:
+			out[id] = "open"
+		case 1:
+			out[id] = "passed"
+		}
+	}
+	return out
+}
+
+// Call is a kind of transaction the relayers paid for: a call, or a paid read of a timed getter.
+type Call struct {
+	Contract, Method string // of a relay, with the type of the certificate
+	Refused          bool
+}
+
+// Calls counts the transactions of the node wallets on the ten contracts between two times (ms, the end not included),
+// by identity.
+func (w *World) Calls(from, to int64) []map[Call]int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]map[Call]int, len(w.Identities))
+	for i := range out {
+		out[i] = map[Call]int{}
+	}
+	for t, addr := range w.addrs {
+		for _, row := range w.txs[addr] {
+			i, relayer := w.byWallet[row.Source]
+			if !relayer || row.Kind == credits.KindState || row.TimeMs < from || row.TimeMs >= to {
+				continue
+			}
+			c := Call{Contract: t.String(), Method: row.Method, Refused: row.State != credits.StateSuccess}
+			if row.Method == "relay" && len(row.Params) > 0 && row.Params[0].VString != nil {
+				c.Method += " " + *row.Params[0].VString
+			}
+			out[i][c]++
+		}
+	}
+	return out
+}
+
+// VaultSigners are the signing keys of the vault's present set.
+func (w *World) VaultSigners() map[common.Address]bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[common.Address]bool{}
+	for _, m := range w.vault.state.signers {
+		out[m.Signer] = true
+	}
+	return out
+}
+
+// T0 is the time of the genesis, from which the epochs count, ms.
+func (w *World) T0() int64 { return int64(w.genesisValues().T0) }

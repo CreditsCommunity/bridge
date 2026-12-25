@@ -36,6 +36,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -70,14 +71,20 @@ func (r *Relayer) Recover(ctx context.Context) error {
 }
 
 func (r *Relayer) attempt(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, recoverLimit)
-	defer cancel()
 	r.attempted = r.d.Clock.Now()
 	return r.recover(ctx)
 }
 
+// recover is one attempt. Each part that asks a node or a server has recoverLimit of its own. The parts that only
+// read this machine (the store, the published files) have no limit but the relayer's stop: their length grows with the
+// certificates ever signed, and under one limit for all they left none to the parts after them, at every attempt
+// (stress S2-3). They are made once in a process; a later attempt goes on after them.
 func (r *Relayer) recover(ctx context.Context) error {
 	defer r.gather()
+	whole := ctx
+	bounded := func() (context.Context, context.CancelFunc) { return context.WithTimeout(whole, recoverLimit) }
+	ctx, cancel := bounded()
+	defer cancel()
 	if err := r.readMembers(ctx, r.d.Ten.Registry); err != nil {
 		return err
 	}
@@ -88,20 +95,26 @@ func (r *Relayer) recover(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
-	certs, err := r.d.Store.CertsSince(0)
+	certs, err := r.d.Store.CertsAfter(0, 1)
 	if err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
-	signed, err := r.d.Store.SignedSince(0)
+	signed, err := r.d.Store.SignedBefore(math.MaxUint64, 1)
 	if err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
 	if err := r.readKeys(ctx); err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
-	if err := r.readFiles(); err != nil {
-		return fmt.Errorf("relayer: %w", err)
+	if !r.filesRead {
+		if err := r.readFiles(whole); err != nil {
+			return fmt.Errorf("relayer: %w", err)
+		}
+		r.filesRead = true
 	}
+	cancel()
+	ctx, cancel = bounded()
+	defer cancel()
 	errURL := r.readIndex(ctx)
 	errPosts := r.readPosts(ctx)
 	// posts not read yet say nothing: nothing is signed before they are, and the store is judged then
@@ -137,9 +150,15 @@ func (r *Relayer) recover(ctx context.Context) error {
 		return fmt.Errorf("relayer: own posts in Registry: %w", errPosts)
 	}
 
-	if err := r.pipe.Restore(ctx); err != nil && !onlyFull(err) {
-		return fmt.Errorf("relayer: %w", err)
+	if !r.restored {
+		if err := r.pipe.Restore(whole); err != nil && !onlyFull(err) {
+			return fmt.Errorf("relayer: %w", err)
+		}
+		r.restored = true
 	}
+	cancel()
+	ctx, cancel = bounded()
+	defer cancel()
 	if err := r.pipe.RecheckSent(ctx); err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
@@ -400,14 +419,40 @@ func (r *Relayer) takeCert(fact cert.Fact, hash [32]byte, sig [65]byte) error {
 		for _, x := range cert.Targets(fact) {
 			mask |= 1 << x
 		}
-		err := r.d.Store.RecordFact(store.CertRecord{Type: t, Key: key, Hash: hash, AtMs: now,
-			Fields: fact.FieldsText(), Payload: fact.Payload, Targets: mask,
+		// a list of an epoch is relayed from the epoch's end on, as when it was first signed: taken back without
+		// that time it went to Rewards at once, again and again, each time refused and paid (stress S2-1)
+		notBefore, err := r.epochEnd(fact)
+		if err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		err = r.d.Store.RecordFact(store.CertRecord{Type: t, Key: key, Hash: hash, AtMs: now,
+			Fields: fact.FieldsText(), Payload: fact.Payload, Targets: mask, NotBefore: notBefore,
 			Strict: t == cert.Burn || t == cert.ExchangeDebits})
 		if err != nil {
 			return err
 		}
 	}
 	return r.d.Store.SetCertSig(t, key, hash, sig)
+}
+
+// epochEnd is the time before which Rewards refuses fact: the end of its epoch for a Payees or a Participation, 0 for
+// any other certificate. It needs the genesis time; while that is not at hand the certificate is not taken back, and
+// the restart checks are made again.
+func (r *Relayer) epochEnd(fact cert.Fact) (int64, error) {
+	if fact.Type != cert.Payees && fact.Type != cert.Participation {
+		return 0, nil
+	}
+	epoch, err := strconv.ParseUint(fact.Fields[0], 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("its epoch: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(r.base, ownTimeout)
+	defer cancel()
+	t0, ok := r.newEnv("recover", r.d.GuardTen).GenesisT0(ctx)
+	if !ok {
+		return 0, errors.New("the genesis time is not at hand yet, so the end of its epoch is not known")
+	}
+	return period.EpochEndMs(epoch, t0), nil
 }
 
 func (r *Relayer) takeClaim(id uint64, hash [32]byte, sig [65]byte) error {
@@ -442,8 +487,10 @@ func (r *Relayer) read(what string, s seen, bad error) error {
 	return s.take()
 }
 
-// readFiles reads what this server publishes.
-func (r *Relayer) readFiles() error {
+// readFiles reads what this server publishes. A file that is the store's own record, word for word (the fact, its
+// hash and the signature), tells nothing new and is not checked again: at a start with years behind it they are
+// nearly all. Any other file is read as before.
+func (r *Relayer) readFiles(ctx context.Context) error {
 	for i := range cert.TypeStrings {
 		t := cert.Type(i)
 		keys, err := r.d.Pub.CertKeys(t)
@@ -451,11 +498,21 @@ func (r *Relayer) readFiles() error {
 			return err
 		}
 		for _, key := range keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			f, ok, err := r.d.Pub.GetCert(t, key)
 			if err != nil {
 				return err
 			}
 			if !ok {
+				continue
+			}
+			if rec, found, err := r.d.Store.Cert(t, key); err != nil {
+				return err
+			} else if found && rec.Sig != ([65]byte{}) && rec.Fields != "" && f.Type == t.Name() && f.Key == key &&
+				f.Fields == rec.Fields && f.Payload == rec.Payload && f.StructHash == hexutil.Encode(rec.Hash[:]) &&
+				f.Signature == hexutil.Encode(rec.Sig[:]) {
 				continue
 			}
 			s, bad := r.seenCert(f, t, key)
@@ -469,11 +526,20 @@ func (r *Relayer) readFiles() error {
 		return err
 	}
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, ok, err := r.d.Pub.GetClaim(id)
 		if err != nil {
 			return err
 		}
 		if !ok {
+			continue
+		}
+		if w, found, err := r.d.Store.SignedWithdrawal(id); err != nil {
+			return err
+		} else if found && f.WithdrawalID == strconv.FormatUint(id, 10) && f.ClaimHash == hexutil.Encode(w.ClaimHash[:]) &&
+			f.Signature == hexutil.Encode(w.Sig[:]) {
 			continue
 		}
 		s, bad := r.seenClaim(f, id)

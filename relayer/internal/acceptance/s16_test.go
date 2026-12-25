@@ -121,7 +121,8 @@ func TestScenario16_1(t *testing.T) {
 	}
 
 	// 8, 9, 10: Bob withdraws 200, paid at once
-	claim := c.burn(bob, 200*usdc, evmUser(2), 2)
+	// all three sign; which two are first depends on whose turn the Burn was (turns go by runs of ids, spec 7.10)
+	claim := c.burn(bob, 200*usdc, evmUser(2), 3)
 	if claim.claim.WithdrawalID != 0 || claim.claim.Amount.Int64() != 199_000_000 {
 		t.Fatalf("%+v", claim.claim)
 	}

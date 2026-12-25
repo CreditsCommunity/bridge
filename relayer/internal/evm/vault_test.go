@@ -59,6 +59,7 @@ type vaultSource struct {
 	balance    *big.Int
 	estErr     error
 	estimates  []ethereum.CallMsg
+	afterEst   func() // called once an estimate is given, with mu held
 	sendErr    error
 	sent       []*types.Transaction
 }
@@ -166,7 +167,11 @@ func (v *vaultSource) EstimateGas(c context.Context, msg ethereum.CallMsg) (uint
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.estimates = append(v.estimates, msg)
-	return v.gas, v.estErr
+	gas, err := v.gas, v.estErr
+	if v.afterEst != nil {
+		v.afterEst()
+	}
+	return gas, err
 }
 
 func (v *vaultSource) SendTransaction(c context.Context, tx *types.Transaction) error {

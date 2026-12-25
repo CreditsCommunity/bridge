@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/mr-tron/base58"
@@ -54,6 +55,13 @@ type deliveryBook struct {
 	changed           bool
 }
 
+func (b *deliveryBook) of(swept bool) Deliveries {
+	if swept {
+		return b.Swept
+	}
+	return b.Depositors
+}
+
 func (b *deliveryBook) queue(wallet [32]byte, credit uint64) {
 	k := base58.Encode(wallet[:])
 	if _, ok := b.Depositors[k]; !ok && len(b.Depositors) >= depositorsKept {
@@ -83,6 +91,22 @@ func (e *Env) deliveries() (*deliveryBook, error) {
 	return b, nil
 }
 
+// deliveriesMu guards the report of the deliveries. CreditStep adds depositors to it, and DeliverStep, which runs on
+// past its cycle, writes and deletes beside the CreditStep of the next one. No network call is made under it.
+var deliveriesMu sync.Mutex
+
+// changeDeliveries reads the book, lets change write the caller's own keys and saves it.
+func (e *Env) changeDeliveries(change func(*deliveryBook)) error {
+	deliveriesMu.Lock()
+	defer deliveriesMu.Unlock()
+	b, err := e.deliveries()
+	if err != nil {
+		return err
+	}
+	change(b)
+	return e.saveDeliveries(b)
+}
+
 func (e *Env) saveDeliveries(b *deliveryBook) error {
 	if !b.changed {
 		return nil
@@ -100,8 +124,53 @@ func (e *Env) saveDeliveries(b *deliveryBook) error {
 
 // deliverRun is one DeliverStep.
 type deliverRun struct {
-	book *deliveryBook
-	sent map[string]bool
+	// book is the deliveries as read at the start, with the step's own changes; changes are those not yet stored
+	book    *deliveryBook
+	changes []func(*deliveryBook)
+	sent    map[string]bool
+}
+
+// change notes d for the key k, nil to delete it. An entry that CreditStep has meanwhile queued again, for a later
+// credit, is left as it is.
+func (r *deliverRun) change(swept bool, k string, d *Delivery) {
+	credit := r.book.of(swept)[k].Credit
+	if d != nil {
+		credit = d.Credit
+	}
+	apply := func(b *deliveryBook) {
+		q := b.of(swept)
+		if cur, ok := q[k]; ok && cur.Credit != credit {
+			return
+		}
+		if d != nil {
+			q[k] = *d
+		} else {
+			delete(q, k)
+		}
+		b.changed = true
+	}
+	apply(r.book)
+	r.changes = append(r.changes, apply)
+}
+
+func (r *deliverRun) set(swept bool, k string, d Delivery) { r.change(swept, k, &d) }
+
+func (r *deliverRun) drop(swept bool, k string) { r.change(swept, k, nil) }
+
+// storeDeliveries writes the step's changes into the book.
+func (e *Env) storeDeliveries(r *deliverRun) error {
+	if len(r.changes) == 0 {
+		return nil
+	}
+	err := e.changeDeliveries(func(b *deliveryBook) {
+		for _, f := range r.changes {
+			f(b)
+		}
+	})
+	if err == nil {
+		r.changes = nil
+	}
+	return err
 }
 
 // DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have no
@@ -115,7 +184,9 @@ func DeliverStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
+	deliveriesMu.Lock()
 	book, err := e.deliveries()
+	deliveriesMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -124,7 +195,7 @@ func DeliverStep(ctx context.Context, e *Env) error {
 	if err == nil {
 		err = e.sweep(ctx, run, claims)
 	}
-	return errors.Join(err, e.saveDeliveries(book))
+	return errors.Join(err, e.storeDeliveries(run))
 }
 
 func (e *Env) claims(ctx context.Context) (map[string]contracts.Claim, error) {
@@ -168,18 +239,17 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 			}
 		}
 		if !ok || c.CS < minDelivery || own > 0 || d.Refusals >= 3 {
-			delete(q, k)
-			run.book.changed = true
+			run.drop(false, k)
 			continue
 		}
 		if d.NotBeforeMs == 0 {
 			d.NotBeforeMs = e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)
-			q[k], run.book.changed = d, true
+			run.set(false, k, d)
 		}
 		if e.View.NowMs < d.NotBeforeMs || len(run.sent) >= deliveriesPerStep {
 			continue
 		}
-		if err := e.send(ctx, run, q, k, d, c); err != nil {
+		if err := e.send(ctx, run, false, k, d, c); err != nil {
 			return err
 		}
 	}
@@ -200,15 +270,13 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 	q := run.book.Swept
 	for k, d := range q {
 		if c, ok := claims[k]; !ok || c.UntouchedSinceMs != d.UntouchedMs || c.CS < minDelivery {
-			delete(q, k)
-			run.book.changed = true
+			run.drop(true, k)
 		}
 	}
 	for _, k := range old {
 		if _, ok := q[k]; !ok {
-			q[k] = Delivery{UntouchedMs: claims[k].UntouchedSinceMs,
-				NotBeforeMs: e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)}
-			run.book.changed = true
+			run.set(true, k, Delivery{UntouchedMs: claims[k].UntouchedSinceMs,
+				NotBeforeMs: e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)})
 		}
 	}
 	for _, k := range old {
@@ -216,7 +284,7 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 			break
 		}
 		if d := q[k]; e.View.NowMs >= d.NotBeforeMs && !run.sent[k] {
-			if err := e.send(ctx, run, q, k, d, claims[k]); err != nil {
+			if err := e.send(ctx, run, true, k, d, claims[k]); err != nil {
 				return err
 			}
 		}
@@ -236,14 +304,13 @@ func deliverBackOff(n int) time.Duration {
 }
 
 // send reads the claim of c's wallet again and delivers it, if it is still there.
-func (e *Env) send(ctx context.Context, run *deliverRun, q Deliveries, k string, d Delivery, c contracts.Claim) error {
+func (e *Env) send(ctx context.Context, run *deliverRun, swept bool, k string, d Delivery, c contracts.Claim) error {
 	held, err := e.Ten.Exchange.CsClaimable(ctx, c.Wallet)
 	if err != nil {
 		return fmt.Errorf("loops: claim of %s: %w", k, err)
 	}
 	if held < minDelivery {
-		delete(q, k)
-		run.book.changed = true
+		run.drop(swept, k)
 		return nil
 	}
 	intent := "deliver/" + k + "/" + strconv.FormatInt(c.UntouchedSinceMs, 10)
@@ -254,22 +321,23 @@ func (e *Env) send(ctx context.Context, run *deliverRun, q Deliveries, k string,
 	// late pays twice
 	before := d
 	d.NotBeforeMs = e.View.NowMs + deliverBackOff(d.Refusals+1).Milliseconds()
-	q[k], run.sent[k], run.book.changed = d, true, true
-	if err := e.saveDeliveries(run.book); err != nil {
+	run.set(swept, k, d)
+	run.sent[k] = true
+	if err := e.storeDeliveries(run); err != nil {
 		return err
 	}
 	err = e.Ten.Exchange.DeliverCs(ctx, c.Wallet)
 	switch {
 	case errors.Is(err, contracts.ErrRefused), outcomeUnknown(err):
 		d.Refusals++
-		q[k], run.book.changed = d, true
+		run.set(swept, k, d)
 		e.log().Warn("delivery not made", "wallet", k, "refusals", d.Refusals, "error", err)
 		return nil
 	case notSent(err):
 		// nothing left: no wait
-		q[k], run.book.changed = before, true
+		run.set(swept, k, before)
 		delete(run.sent, k)
-		return errors.Join(fmt.Errorf("loops: deliverCs to %s: %w", k, err), e.saveDeliveries(run.book))
+		return errors.Join(fmt.Errorf("loops: deliverCs to %s: %w", k, err), e.storeDeliveries(run))
 	case err != nil:
 		return fmt.Errorf("loops: deliverCs to %s: %w", k, err)
 	}

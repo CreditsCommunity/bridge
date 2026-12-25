@@ -65,14 +65,10 @@ func CreditStep(ctx context.Context, e *Env) error {
 	if _, err := e.lift(ctx, store.CurNextCreditToCertify, cursor, shown); err != nil {
 		return err
 	}
-	book, err := e.deliveries()
-	if err != nil {
-		return err
-	}
 	var errs []error
 	start := e.Clock.Now()
 	for id := shown; id-shown < creditWindow && e.Clock.Now().Sub(start) <= stepBudget; id++ {
-		stop, err := e.credit(ctx, id, book)
+		stop, err := e.credit(ctx, id)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -80,7 +76,7 @@ func CreditStep(ctx context.Context, e *Env) error {
 			break
 		}
 	}
-	return errors.Join(append(errs, e.saveDeliveries(book))...)
+	return errors.Join(errs...)
 }
 
 func (e *Env) creditApplied(ctx context.Context, id uint64) (bool, error) {
@@ -92,7 +88,7 @@ func (e *Env) creditApplied(ctx context.Context, id uint64) (bool, error) {
 }
 
 // credit signs credit id; stop ends the step, for this one and every later one wait.
-func (e *Env) credit(ctx context.Context, id uint64, book *deliveryBook) (stop bool, err error) {
+func (e *Env) credit(ctx context.Context, id uint64) (stop bool, err error) {
 	if _, signed, err := e.signed(cert.ExchangeCredit, strconv.FormatUint(id, 10)); err != nil || signed {
 		return err != nil, err
 	}
@@ -140,7 +136,9 @@ func (e *Env) credit(ctx context.Context, id uint64, book *deliveryBook) (stop b
 		return true, fmt.Errorf("loops: credit %d: %w", id, err)
 	}
 	if c.Kind == 1 {
-		book.queue(c.Wallet, id)
+		if err := e.changeDeliveries(func(b *deliveryBook) { b.queue(c.Wallet, id) }); err != nil {
+			return true, err
+		}
 	}
 	return false, nil
 }

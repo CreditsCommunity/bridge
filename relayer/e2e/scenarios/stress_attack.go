@@ -484,6 +484,7 @@ func (s *stress) owedFrom(ctx context.Context, from, to uint64) (sum units.CsUSD
 		}
 		for _, w := range list {
 			if w.ID >= id && w.ID < to {
+				sum += w.Amount * units.CsUSDC(w.ID-id) // the list starts at the oldest one kept
 				sum, id = sum+w.Amount, w.ID+1
 			}
 		}

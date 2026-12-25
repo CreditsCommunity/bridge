@@ -15,7 +15,8 @@ import (
 
 // CsUsdcToken (contracts/credits/src/token), its view in tokenview.go: the ledger with the EXCHANGE account, applied mint orders, burn and
 // credit records, ExchangeDebits and the shortfall counter, the pause, the vault view and the buyback slices.
-// Transfers and allowances are not modelled: no relayer and no user action of the world makes them.
+// The parking of small balances, and a user's transfer, approve and unpark, are in parking.go; transferFrom is not
+// modelled.
 
 const (
 	oneUsd           = 1_000_000
@@ -84,7 +85,14 @@ type tokenModel struct {
 	flags flagTable
 	pause pauseEpisode
 
-	balances                             map[[32]byte]int64
+	balances map[[32]byte]int64
+	// approved are the open allowances, by owner: such a row is never parked
+	approved  map[[32]byte]map[[32]byte]bool
+	holderCap int
+	// the parked balances: a root a bucket, the rows of the last parkKept buckets and the sum not taken back
+	parkRoots                            [][32]byte
+	parkKept                             []parkedRow
+	parked                               int64
 	supply, dust, fund                   int64
 	bridgeFee, minWithdrawal, swapFeePpm int64
 	bridgeFeeRate                        int64 // parts per million
@@ -118,6 +126,7 @@ func newToken() *tokenModel {
 		base: base{target: cert.TargetToken, ends: ends("mintOrders", ">burns", ">credits", "debits", "sets",
 			">flags.token", "decisions.token")},
 		flags: flagTable{source: cert.TargetToken}, balances: map[[32]byte]int64{},
+		approved: map[[32]byte]map[[32]byte]bool{}, holderCap: defaultHolderCap,
 		pause:     pauseEpisode{until: map[[32]byte]int64{}, flagged: map[[32]byte]*flagWish{}},
 		bridgeFee: 50_000, bridgeFeeRate: 5_000, minWithdrawal: 5_000_000, swapFeePpm: 1_000, burns: map[uint64]burnRec{},
 		credits: map[uint64]*creditRec{}, slot: -1, sfFrom: -1, sfDebit: -1, bound: map[string]uint64{},
@@ -181,6 +190,7 @@ func (t *tokenModel) put(k [32]byte, u int64) {
 	if u < dustBelow && (u == 0 || k != exchangeAccount) {
 		t.dust += u
 		delete(t.balances, k)
+		delete(t.approved, k) // the owner's allowances go with its row
 		return
 	}
 	t.balances[k] = u
@@ -400,6 +410,12 @@ func (t *tokenModel) order(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 	if t.pause.on {
 		throw("paused", "mint order")
 	}
+	t.mintOrder(c, f)
+	return "applied"
+}
+
+// mintOrder applies a MintOrder certified at T; the window, the caps and `to` refuse it before any change.
+func (t *tokenModel) mintOrder(c *callCtx, f cert.Fact) {
 	id, to := num(f, 0), word(f, 1)
 	net, fee, conv := amt(f, 2), amt(f, 3), amt(f, 4)
 	if t.done.has(id) {
@@ -428,7 +444,6 @@ func (t *tokenModel) order(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 		t.record(c, 1, to, conv, amt(f, 5))
 	}
 	t.end("mintOrders").add(f.Key(), f.StructHash(c.w.bridge))
-	return "applied"
 }
 
 type debitRow struct {

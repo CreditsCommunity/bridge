@@ -16,6 +16,7 @@ const (
 	mMint           = "mint"
 	mReportMintSigs = "reportMintSigs"
 	mMintRecord     = "getMint"
+	mMintsFrom      = "getMintsFrom"
 	mMintedBelow    = "getMintedBelow"
 	mOrder          = "getOrder"
 	mOrdersFrom     = "getOrdersFrom"
@@ -63,7 +64,14 @@ type Mint interface {
 	// Mint applies the Mint certificate f; sigs sorted by signer. A nil error is a landed call.
 	Mint(ctx context.Context, f cert.Fact, sigs [][65]byte) error
 	ReportMintSigs(ctx context.Context, f cert.Fact, sigs [][65]byte) (string, error)
+	// MintMany is Mint of 1 to 16 Mint certificates in one call, ReportMany the same for ReportMintSigs: one answer
+	// an entry, in their order (spec 5.4).
+	MintMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error)
+	ReportMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error)
 	MintRecord(ctx context.Context, id uint64) (MintRecord, error)
+	// MintsFrom is MintRecord of every id from id on, at most n (1 to 100) of them and none above the highest id
+	// minted, in one read: an id at or above the first one not shown, when fewer than n came, is not minted.
+	MintsFrom(ctx context.Context, id uint64, n int) ([]MintRecord, error)
 	MintedBelow(ctx context.Context) (uint64, error)
 	// Window is mintedBelow and above, one past the highest id minted: no id from above on has a record.
 	Window(ctx context.Context) (Window, error)
@@ -147,6 +155,14 @@ func reportAnswer(s string) bool {
 	return jok && ook && j <= maxMembers && o <= maxMembers
 }
 
+func (m *mint) MintMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error) {
+	return m.mintBatch(ctx, mMintMany, list)
+}
+
+func (m *mint) ReportMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error) {
+	return m.mintBatch(ctx, mReportMany, list)
+}
+
 func (m *mint) MintRecord(ctx context.Context, id uint64) (MintRecord, error) {
 	p, err := long(id)
 	if err != nil {
@@ -156,17 +172,7 @@ func (m *mint) MintRecord(ctx context.Context, id uint64) (MintRecord, error) {
 	if err != nil {
 		return MintRecord{}, err
 	}
-	rec, err := parseOne(s, 7, func(r *record, v *MintRecord) {
-		v.ID, v.Status = r.u64(), uint8(r.small(2))
-		v.Hash = r.wordOrEmpty()
-		v.Mask = r.maskOrEmpty()
-		v.TimeMs = int64(r.u64())
-		v.Other = r.wordOrEmpty()
-		v.OtherMask = r.maskOrEmpty()
-		if v.Status == 1 && v.Hash == ([32]byte{}) {
-			r.fail("hash of a minted id", "")
-		}
-	})
+	rec, err := parseOne(s, 7, fillMint)
 	if err != nil {
 		return MintRecord{}, err
 	}
@@ -174,6 +180,32 @@ func (m *mint) MintRecord(ctx context.Context, id uint64) (MintRecord, error) {
 		return MintRecord{}, badAnswer("getMint of %d answered %d", id, rec.ID)
 	}
 	return rec, nil
+}
+
+func fillMint(r *record, v *MintRecord) {
+	v.ID, v.Status = r.u64(), uint8(r.small(2))
+	v.Hash = r.wordOrEmpty()
+	v.Mask = r.maskOrEmpty()
+	v.TimeMs = int64(r.u64())
+	v.Other = r.wordOrEmpty()
+	v.OtherMask = r.maskOrEmpty()
+	if v.Status == 1 && v.Hash == ([32]byte{}) {
+		r.fail("hash of a minted id", "")
+	}
+}
+
+func (m *mint) MintsFrom(ctx context.Context, id uint64, n int) ([]MintRecord, error) {
+	out, err := from(ctx, &m.conn, mMintsFrom, id, n, 7, fillMint)
+	if err != nil {
+		return nil, err
+	}
+	// every id from id on: one left out or out of order would be taken for another's record
+	for i, rec := range out {
+		if rec.ID != id+uint64(i) {
+			return nil, badAnswer("getMintsFrom %d: record %d is of %d", id, i, rec.ID)
+		}
+	}
+	return out, nil
 }
 
 func (r *record) wordOrEmpty() [32]byte {

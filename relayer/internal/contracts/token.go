@@ -31,6 +31,8 @@ const (
 	mPause          = "getPause"
 	mVaultView      = "getVaultView"
 	mAccounts       = "getAccounts"
+	mParkedInfo     = "getParkedInfo"
+	mParked         = "getParked"
 	mPauseCall      = "pause"
 	mApproveUnpause = "approveUnpause"
 	mRegister       = "register"
@@ -127,11 +129,37 @@ type PauseState struct {
 }
 
 // Accounts is getAccounts, one consistent reading of Token's ledgers.
-type Accounts struct{ Supply, Exchange, Dust, Fund, Residuals units.CsUSDC }
+type Accounts struct{ Supply, Exchange, Dust, Fund, Residuals, Parked units.CsUSDC }
+
+// ParkedInfo is getParkedInfo (spec 5.5.2 "Parking"): the buckets made, the most there can be, the lowest bucket whose
+// rows are still shown, and the sum still parked.
+type ParkedInfo struct {
+	Buckets, Max, FirstKept uint64
+	Parked                  units.CsUSDC
+}
+
+// ParkedRow is one leaf of a bucket; a taken one has no wallet and no amount.
+type ParkedRow struct {
+	Wallet [32]byte
+	Amount units.CsUSDC
+	Taken  bool
+}
+
+// ParkedList is getParked of a bucket: its root as it is now and, for the last 4 buckets, its 256 rows by index (Rows
+// is nil when Token no longer shows them).
+type ParkedList struct {
+	Root [32]byte
+	Rows []ParkedRow
+}
+
+// parkedRows are the leaves of a bucket.
+const parkedRows = 256
 
 // Token is CsUsdcToken.
 type Token interface {
 	Common
+	// RelayMany relays 1 to 16 MintOrder certificates of type t in one call, one answer an entry (spec 5.4).
+	RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error)
 	OrdersApplied(ctx context.Context) (Window, error)
 	Burn(ctx context.Context, id uint64) (BurnRecord, bool, error)
 	BurnsFrom(ctx context.Context, id uint64, n int) ([]BurnRecord, error)
@@ -155,6 +183,9 @@ type Token interface {
 	TotalSupply(ctx context.Context) (units.CsUSDC, error)
 	Accounts(ctx context.Context) (Accounts, error)
 	BalanceOf(ctx context.Context, wallet [32]byte) (units.CsUSDC, error)
+	ParkedInfo(ctx context.Context) (ParkedInfo, error)
+	// Parked is false for a bucket there is not.
+	Parked(ctx context.Context, bucket uint64) (ParkedList, bool, error)
 }
 
 type token struct {
@@ -300,9 +331,72 @@ func (t *token) Accounts(ctx context.Context) (Accounts, error) {
 	if err != nil {
 		return Accounts{}, err
 	}
-	return parseOne(s, 5, func(r *record, a *Accounts) {
-		a.Supply, a.Exchange, a.Dust, a.Fund, a.Residuals = r.usdc(), r.usdc(), r.usdc(), r.usdc(), r.usdc()
+	return parseOne(s, 6, func(r *record, a *Accounts) {
+		a.Supply, a.Exchange, a.Dust, a.Fund = r.usdc(), r.usdc(), r.usdc(), r.usdc()
+		a.Residuals, a.Parked = r.usdc(), r.usdc()
 	})
+}
+
+// RelayMany implements Token.
+func (x *token) RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error) {
+	return x.relayMany(ctx, t, list)
+}
+
+func (t *token) ParkedInfo(ctx context.Context) (ParkedInfo, error) {
+	s, err := t.text(ctx, mParkedInfo)
+	if err != nil {
+		return ParkedInfo{}, err
+	}
+	return parseOne(s, 4, func(r *record, v *ParkedInfo) {
+		v.Buckets, v.Max, v.FirstKept, v.Parked = r.u64(), r.u64(), r.u64(), r.usdc()
+		if v.Buckets > v.Max || v.FirstKept > v.Buckets {
+			r.fail("buckets", s)
+		}
+	})
+}
+
+func (t *token) Parked(ctx context.Context, bucket uint64) (ParkedList, bool, error) {
+	p, err := long(bucket)
+	if err != nil {
+		return ParkedList{}, false, err
+	}
+	s, err := t.text(ctx, mParked, p)
+	if err != nil || s == "" {
+		return ParkedList{}, false, err
+	}
+	l, err := parkedList(s)
+	return l, err == nil, err
+}
+
+// parkedList reads the root and, when they are shown, the rows wallet|amount or - of a bucket.
+func parkedList(s string) (ParkedList, error) {
+	l, err := lines(s, parkedRows+1)
+	if err != nil {
+		return ParkedList{}, err
+	}
+	root, ok := hexWord(l[0])
+	if !ok || len(l) != 1 && len(l) != parkedRows+1 {
+		return ParkedList{}, badAnswer("getParked: root %q and %d rows", clip(l[0]), len(l)-1)
+	}
+	out := ParkedList{Root: root}
+	for _, line := range l[1:] {
+		if line == "-" {
+			out.Rows = append(out.Rows, ParkedRow{Taken: true})
+			continue
+		}
+		row, err := parseOne(line, 2, func(r *record, v *ParkedRow) {
+			v.Wallet, v.Amount = r.key(), r.usdc()
+			// only balances above nothing and below 1 csUSDC are parked
+			if v.Amount <= 0 || v.Amount >= 1_000_000 {
+				r.fail("parked amount", line)
+			}
+		})
+		if err != nil {
+			return ParkedList{}, err
+		}
+		out.Rows = append(out.Rows, row)
+	}
+	return out, nil
 }
 
 func (t *token) VaultView(ctx context.Context) (cert.VaultValues, uint64, error) {

@@ -175,12 +175,8 @@ func TestStaleReadAtHeadIsProvisional(t *testing.T) {
 func TestRechecksPerStepBounded(t *testing.T) {
 	r := newRig(t, 5, 0)
 	facts := r.burns(70)
-	reads, on := 0, false
 	r.nodes[0].hook = func(ten contracts.Ten) contracts.Ten {
 		ten.Custody = custodyHook{ten.Custody, hooks{certDone: func(context.Context, cert.Type, string) (contracts.CertDone, error) {
-			if on {
-				reads++
-			}
 			return contracts.CertDone{State: "applied"}, nil
 		}}}
 		return ten
@@ -191,13 +187,21 @@ func TestRechecksPerStepBounded(t *testing.T) {
 	}
 	n.submit()
 	r.w.AdvanceCreditsBlocks(10)
-	on = true
-	n.submit()
-	if reads != 64 {
-		t.Fatalf("%d reads", reads)
+	// one page reads the keys of the queue: what is bounded is what the step settles by reading again
+	deep := func() (k int) {
+		for _, f := range facts {
+			if n.state(cert.Burn, f.Key(), cert.TargetCustody).Deep {
+				k++
+			}
+		}
+		return k
 	}
 	n.submit()
-	if reads != 70 {
-		t.Fatalf("%d reads", reads)
+	if d := deep(); d != 64 {
+		t.Fatalf("%d read again", d)
+	}
+	n.submit()
+	if d := deep(); d != 70 {
+		t.Fatalf("%d read again", d)
 	}
 }

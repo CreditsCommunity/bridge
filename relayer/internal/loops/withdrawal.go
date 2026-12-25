@@ -148,7 +148,7 @@ func (e *Env) signWithdrawals(ctx context.Context, items []item, advance bool, o
 	if err != nil {
 		return err
 	}
-	signed := 0
+	signed, requests := 0, e.burnPages()
 	for _, it := range items {
 		done := true
 		if it.w != nil {
@@ -156,7 +156,7 @@ func (e *Env) signWithdrawals(ctx context.Context, items []item, advance bool, o
 			if signed > 0 && over() {
 				break
 			}
-			if done, err = e.withdrawal(ctx, *it.w, seqs[signed]); err != nil {
+			if done, err = e.withdrawal(ctx, requests, *it.w, seqs[signed]); err != nil {
 				return ignoreWait(err)
 			}
 			signed++
@@ -307,6 +307,7 @@ func (e *Env) rebuildBucket(ctx context.Context, bucket uint64,
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
+	requests := e.burnPages()
 	for i := range leaves {
 		// the records replayed so far are archived, so the next cycle gets further
 		if over() {
@@ -317,7 +318,7 @@ func (e *Env) rebuildBucket(ctx context.Context, bucket uint64,
 			out[i], leaves[i] = contracts.Withdrawal{ID: n}, leaf
 			continue
 		}
-		b, err := e.burnRequest(ctx, n)
+		b, err := e.burnRequestFrom(ctx, requests.get, n)
 		if err != nil {
 			return nil, [32]byte{}, err
 		}
@@ -387,10 +388,10 @@ func (e *Env) oldWithdrawals(ctx context.Context, over func() bool) error {
 	var errs []error
 	var again []uint64
 	buckets := map[uint64][]contracts.Withdrawal{}
-	n := 0
+	n, requests := 0, e.burnPages()
 	for ; n < min(oldRetries, len(list)) && (n == 0 || !over()); n++ {
 		id := list[n]
-		done, err := e.oldWithdrawal(ctx, id, buckets, over)
+		done, err := e.oldWithdrawal(ctx, requests, id, buckets, over)
 		if err = ignoreWait(err); err != nil {
 			errs = append(errs, err)
 		}
@@ -408,8 +409,8 @@ func (e *Env) oldWithdrawals(ctx context.Context, over func() bool) error {
 
 // oldWithdrawal signs id if the vault has not paid it and it can be verified against its fold's root; buckets are
 // those already verified in this step.
-func (e *Env) oldWithdrawal(ctx context.Context, id uint64, buckets map[uint64][]contracts.Withdrawal,
-	over func() bool) (done bool, err error) {
+func (e *Env) oldWithdrawal(ctx context.Context, requests *paged[contracts.BurnRecord], id uint64,
+	buckets map[uint64][]contracts.Withdrawal, over func() bool) (done bool, err error) {
 	if done, err = e.claimed(ctx, id); done || err != nil {
 		return done, err
 	}
@@ -430,7 +431,7 @@ func (e *Env) oldWithdrawal(ctx context.Context, id uint64, buckets map[uint64][
 	if err != nil {
 		return false, err
 	}
-	return e.withdrawal(ctx, w, seqs[0])
+	return e.withdrawal(ctx, requests, w, seqs[0])
 }
 
 // provenRoot is a bucket's root: Custody's own, should the fold have been undone with its block, else the one under
@@ -542,7 +543,13 @@ func (e *Env) firstSeen(ctx context.Context, records []contracts.Withdrawal) ([]
 
 // burnRequest is Token's burn request id: Token's own, else the final archived one.
 func (e *Env) burnRequest(ctx context.Context, id uint64) (contracts.BurnRecord, error) {
-	b, found, err := e.Ten.Token.Burn(ctx, id)
+	return e.burnRequestFrom(ctx, e.Ten.Token.Burn, id)
+}
+
+// burnRequestFrom is burnRequest with Token's own read by get: getBurn, or the pages of a step.
+func (e *Env) burnRequestFrom(ctx context.Context,
+	get func(context.Context, uint64) (contracts.BurnRecord, bool, error), id uint64) (contracts.BurnRecord, error) {
+	b, found, err := get(ctx, id)
 	if err != nil {
 		return b, fmt.Errorf("loops: %w", err)
 	}
@@ -570,7 +577,8 @@ func (e *Env) burnRequest(ctx context.Context, id uint64) (contracts.BurnRecord,
 
 // withdrawal checks and signs one record, read at seq. done means nothing is left to sign for its id; errWait that
 // this one and the later ones wait.
-func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64) (done bool, err error) {
+func (e *Env) withdrawal(ctx context.Context, requests *paged[contracts.BurnRecord], w contracts.Withdrawal,
+	seq int64) (done bool, err error) {
 	if accepted, err := e.acceptedFalse(); err != nil {
 		return false, err
 	} else if _, isFalse := accepted[w.ID]; isFalse {
@@ -602,7 +610,7 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 	if !e.Health.SafeToSign(seq) {
 		return false, errWait
 	}
-	b, err := e.burnRequest(ctx, w.ID)
+	b, err := e.burnRequestFrom(ctx, requests.get, w.ID)
 	if err != nil {
 		return false, err
 	}

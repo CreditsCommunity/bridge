@@ -61,6 +61,15 @@ type txInfo struct {
 	answer string
 }
 
+// isRelay reports the calls that carry certificates to apply.
+func isRelay(method string) bool {
+	switch method {
+	case "relay", "relayMany", "mint", "mintMany":
+		return true
+	}
+	return false
+}
+
 // exec runs one call on the contract t by from, atomically: a throw restores the state and answers a refusal.
 // The caller holds the lock.
 func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx, m model)) (err error) {
@@ -75,7 +84,7 @@ func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx
 		}
 		fee = callFee
 		w.cs[from] -= fee
-		if tx.method == "relay" || tx.method == "mint" {
+		if isRelay(tx.method) {
 			w.relayFees[i] += fee
 		}
 	}
@@ -146,6 +155,9 @@ func relayOn(c *callCtx, m model, f cert.Fact, sigs [][65]byte) string {
 		return own.relayAll(c, f, sigs)
 	}
 	m.begin(c)
+	if t, ok := m.(*tokenModel); ok {
+		t.park()
+	}
 	// what the contracts' Cert.parse refuses never reaches the rules
 	if _, err := cert.Parse(f.Type, f.FieldsText(), f.Payload); err != nil {
 		throw("mismatch", "not canonical")
@@ -266,7 +278,7 @@ func (v *contractView) sendThen(method string, params []*general.Variant, fn fun
 		return unknown
 	case LandTwice:
 		err := exec()
-		if method == "relay" || method == "mint" {
+		if isRelay(method) {
 			_ = exec()
 		}
 		return err
@@ -354,6 +366,11 @@ func (v *contractView) CertDone(ctx context.Context, t cert.Type, key string) (o
 			err = fmt.Errorf("%w: getCertDone", credits.ErrGetterFailed)
 		}
 	}()
+	return v.certDoneLocked(t, key)
+}
+
+// certDoneLocked is CertDone; the caller holds the world's lock, and a refusal of the contract panics.
+func (v *contractView) certDoneLocked(t cert.Type, key string) (contracts.CertDone, error) {
 	m := v.w.models[v.t]
 	if own, has := m.(interface {
 		ownCertDone(cert.Type, string) string
@@ -365,6 +382,43 @@ func (v *contractView) CertDone(ctx context.Context, t cert.Type, key string) (o
 		s = m.certDone(&callCtx{w: v.w, now: max(v.w.headTimeMs(), m.core().lastTime)}, t, key)
 	}
 	return certDoneAnswer(s)
+}
+
+// CertsDone implements contracts.Common: getCertsDone, one reading of one contract for all the keys. Token, Mint,
+// Custody and Exchange have it, Exchange not for BandDay.
+func (v *contractView) CertsDone(ctx context.Context, t cert.Type, keys []string) (out []contracts.CertDone,
+	err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	switch {
+	case v.t != cert.TargetToken && v.t != cert.TargetMint && v.t != cert.TargetCustody && v.t != cert.TargetExchange:
+		return nil, fmt.Errorf("sim: %s has no getCertsDone", v.t)
+	case v.t == cert.TargetExchange && t == cert.BandDay:
+		return nil, fmt.Errorf("%w: getCertsDone of BandDay", credits.ErrGetterFailed)
+	case len(keys) < 1 || len(keys) > contracts.MaxKeys:
+		return nil, fmt.Errorf("sim: %d keys asked", len(keys))
+	}
+	defer v.lock()()
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(revert); !ok {
+				panic(p)
+			}
+			out, err = nil, fmt.Errorf("%w: getCertsDone", credits.ErrGetterFailed)
+		}
+	}()
+	for _, k := range keys {
+		if k == "" || strings.ContainsAny(k, ",\n") {
+			return nil, fmt.Errorf("sim: certificate key %q", k)
+		}
+		d, err := v.certDoneLocked(t, k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
 }
 
 // CopySet implements contracts.Common.

@@ -178,7 +178,6 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []gapRe
 	if !ok || e.Ten.Target(w.source) == nil || e.Ten.Target(w.target) == nil {
 		return nil, low, nil
 	}
-	target := e.Ten.Target(w.target)
 	var ids []gapRec
 	next = low
 	var last uint64
@@ -222,12 +221,17 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []gapRe
 			open, next = true, id
 		}
 	}
-	for _, m := range ids {
+	keys := make([]string, len(ids))
+	for i, m := range ids {
+		keys[i] = m.key
+	}
+	done, requests := e.keyDone(w.target, w.ty), e.recordPages()
+	for i, m := range ids {
 		if ctx.Err() != nil {
 			unread(m.key, ctx.Err())
 			break
 		}
-		cd, err := target.CertDone(ctx, w.ty, m.key)
+		cd, err := done.of(ctx, keys, i)
 		if err != nil {
 			unread(m.key, err)
 			continue
@@ -257,7 +261,7 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []gapRe
 		if !open {
 			open, next = true, id
 		}
-		if m.atMs, err = e.recordTime(ctx, channel, id); err != nil {
+		if m.atMs, err = e.recordTime(ctx, requests, channel, id); err != nil {
 			errs = append(errs, err) // its age counts from when it was first seen
 		}
 		out = append(out, m)
@@ -268,11 +272,19 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []gapRe
 	return out, next, errors.Join(errs...)
 }
 
+// sourcePages are the records of Token a walk dates.
+type sourcePages struct {
+	burns   *paged[contracts.BurnRecord]
+	credits *paged[contracts.CreditRecord]
+}
+
+func (e *Env) recordPages() sourcePages { return sourcePages{e.burnPages(), e.creditPages()} }
+
 // recordTime is when the source made the record, 0 when it shows none.
-func (e *Env) recordTime(ctx context.Context, channel string, id uint64) (int64, error) {
+func (e *Env) recordTime(ctx context.Context, pages sourcePages, channel string, id uint64) (int64, error) {
 	switch channel {
 	case "burns":
-		b, ok, err := e.Ten.Token.Burn(ctx, id)
+		b, ok, err := pages.burns.get(ctx, id)
 		if err != nil || ok || e.Records == nil {
 			return b.TimeMs, err
 		}
@@ -280,7 +292,7 @@ func (e *Env) recordTime(ctx context.Context, channel string, id uint64) (int64,
 			return rec.Burn.TimeMs, nil
 		}
 	case "credits":
-		c, _, err := e.Ten.Token.Credit(ctx, id)
+		c, _, err := pages.credits.get(ctx, id)
 		return c.TimeMs, err
 	case "falseClaims":
 		f, _, err := e.Ten.Custody.FalseClaim(ctx, id)
@@ -468,7 +480,10 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 	})
 	slices.Sort(fresh)
 	calls := 0
-	ask := func(c store.CertRecord) (missing bool, err error) {
+	asked := append(again, fresh...)
+	// one page of getCertsDone for the keys that follow, at each target
+	answers := map[cert.Target]*keyDone{}
+	ask := func(c store.CertRecord, i int) (missing bool, err error) {
 		for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
 			target := e.Ten.Target(t)
 			if c.Targets&(1<<t) == 0 || target == nil {
@@ -482,7 +497,10 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 				continue
 			}
 			calls++
-			cd, err := target.CertDone(ctx, c.Type, c.Key)
+			if answers[t] == nil {
+				answers[t] = e.keyDone(t, c.Type)
+			}
+			cd, err := answers[t].of(ctx, asked, i)
 			if err != nil || cd.State == "none" {
 				return true, err
 			}
@@ -492,10 +510,10 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 	// half of the calls at most go to those found before, so that new ones are reached too
 	unasked := 0
 	var errs []error
-	for i, key := range append(again, fresh...) {
-		asked := calls < wdPerRun && (i >= len(again) || calls < wdPerRun/2)
+	for i, key := range asked {
+		due := calls < wdPerRun && (i >= len(again) || calls < wdPerRun/2)
 		known := i < len(again)
-		if !asked {
+		if !due {
 			if !known {
 				break
 			}
@@ -508,7 +526,7 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 		}
 		missing := false
 		if ok {
-			if missing, err = ask(c); err != nil {
+			if missing, err = ask(c, i); err != nil {
 				errs = append(errs, err) // it stays under watch, as it was found
 				continue
 			}

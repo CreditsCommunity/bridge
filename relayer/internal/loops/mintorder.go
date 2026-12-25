@@ -70,6 +70,7 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 	signed := map[uint64]bool{}
 	// recovered are the blocks of the orders Mint evicted, as the archive has them
 	recovered := map[uint64]int64{}
+	records := e.mintPages()
 	for id := first; id < end; id++ {
 		if _, ok, err := e.signed(cert.MintOrder, strconv.FormatUint(id, 10)); err != nil {
 			return err
@@ -90,7 +91,7 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 			search = append(search, id)
 		case id < below:
 			// either not minted or evicted before this relayer saw it
-			rec, err := e.Ten.Mint.MintRecord(ctx, id)
+			rec, err := records.record(ctx, id)
 			if err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}

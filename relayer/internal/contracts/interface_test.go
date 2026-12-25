@@ -146,6 +146,7 @@ func sample(t *testing.T, typ reflect.Type) reflect.Value {
 		reflect.TypeFor[units.CsUSDC]():    units.CsUSDC(1_000_000),
 		reflect.TypeFor[cert.Type]():       cert.Burn,
 		reflect.TypeFor[cert.Signed]():     f,
+		reflect.TypeFor[[]cert.Signed]():   []cert.Signed{f}, // of Burn; everyCall gives Mint's methods theirs
 		reflect.TypeFor[cert.Fact]():       mintFact(t).Fact,
 		reflect.TypeFor[Application]():     Application{},
 		reflect.TypeFor[BindArgs]():        BindArgs{},
@@ -239,6 +240,9 @@ func everyCall(t *testing.T) []made {
 			types := -1
 			for k := 0; k < m.Type.NumIn(); k++ {
 				args = append(args, sample(t, m.Type.In(k)))
+				if m.Type.In(k) == reflect.TypeFor[[]cert.Signed]() && (m.Name == "MintMany" || m.Name == "ReportMany") {
+					args[k] = reflect.ValueOf([]cert.Signed{mintFact(t)})
+				}
 				if m.Type.In(k) == reflect.TypeFor[cert.Type]() {
 					types = k
 				}

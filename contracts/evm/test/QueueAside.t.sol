@@ -6,7 +6,7 @@ import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
 import {BlacklistUsdc, CostlyUsdc} from "./mocks/BlacklistUsdc.sol";
 import {Block, Claim, Migration, VaultHashes} from "../src/lib/VaultTypes.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {MockSuccessorVault} from "./mocks/MockSuccessorVault.sol";
+import {GasCheckingSuccessor, MockSuccessorVault} from "./mocks/MockSuccessorVault.sol";
 import {PartialSuccessor} from "./mocks/PartialSuccessor.sol";
 
 /// @notice A queued claim whose payout fails is set aside, and `executeQueuedFrom` reaches any entry (spec 6.3;
@@ -649,5 +649,71 @@ contract QueueAsideTest is VaultTestBase {
         BlacklistUsdc(address(usdc)).setPaused(false);
         assertEq(vault.executeQueued(10), 1);
         assertEq(successor.received(), 1_500 * USDC);
+    }
+
+    // ------------------------------------------------ the gas of a migration payout is not the caller's (F1-4)
+
+    /// @dev A successor that refuses below 900,000 gas. Whatever gas the caller of `executeQueued` sends, the entry
+    ///      is paid to the successor or the call reverts: never the fallback, never set aside.
+    function test_MigrationGas_queuedPayoutDoesNotDependOnTheCaller() public {
+        _start();
+        GasCheckingSuccessor successor = new GasCheckingSuccessor(IERC20(address(usdc)), address(vault), 900_000);
+        _queuedMigration(address(successor));
+        uint256 snap = vm.snapshotState();
+        uint256 paidAt;
+        for (uint256 g = 300_000; g <= 2_400_000; g += 25_000) {
+            vm.revertToState(snap);
+            _cool();
+            try vault.executeQueued{gas: g}(1) returns (uint256 p) {
+                assertEq(p, 1, "a migration payout short of gas was set aside");
+                assertEq(successor.received(), 1_500 * USDC, "paid to the fallback");
+                if (paidAt == 0) paidAt = g;
+            } catch (bytes memory err) {
+                assertTrue(err.length == 0 || bytes4(err) == IUsdcVault.LowGas.selector);
+            }
+            assertEq(usdc.balanceOf(bob), 0, "paid to the fallback");
+        }
+        assertGt(paidAt, 1_500_000);
+        assertLt(paidAt, 2_400_000);
+    }
+
+    /// @dev The same for a direct claim: paid to the successor or reverted, never the fallback, never queued.
+    function test_MigrationGas_directClaimDoesNotDependOnTheCaller() public {
+        _start();
+        GasCheckingSuccessor successor = new GasCheckingSuccessor(IERC20(address(usdc)), address(vault), 900_000);
+        Block memory b = Block(vault.nonces(IUsdcVault.MsgKind.Block) + 1);
+        vault.permanentBlock(b, _sigs(VaultHashes.hash(b), _r(1, 2, 3, 4)));
+        Migration memory m = Migration(vault.nonces(IUsdcVault.MsgKind.Migration) + 1, address(successor));
+        vault.setMigration(m, _sigs(VaultHashes.hash(m), _r(1, 2, 3, 4)));
+        vm.warp(T0 + 8 days);
+        Claim memory c = Claim(nextId++, 1, address(successor), 1_500 * USDC, bytes32(uint256(7)), bob);
+        bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
+        uint256 snap = vm.snapshotState();
+        uint256 paidAt;
+        for (uint256 g = 300_000; g <= 2_600_000; g += 25_000) {
+            vm.revertToState(snap);
+            _cool();
+            try vault.claim{gas: g}(c, sigs) returns (IUsdcVault.ClaimOutcome o) {
+                assertTrue(o == IUsdcVault.ClaimOutcome.Paid, "queued by a caller short of gas");
+                assertEq(successor.received(), 1_500 * USDC, "paid to the fallback");
+                if (paidAt == 0) paidAt = g;
+            } catch (bytes memory err) {
+                assertTrue(err.length == 0 || bytes4(err) == IUsdcVault.LowGas.selector);
+            }
+            assertEq(usdc.balanceOf(bob), 0, "paid to the fallback");
+        }
+        assertGt(paidAt, 1_500_000);
+        assertLt(paidAt, 2_600_000);
+    }
+
+    /// @dev A successor that needs more than the fixed 1,000,000 gas never gets the payout, whatever the caller
+    ///      sends: the claim goes to the fallback address, as for any refusing target (spec 6.3).
+    function test_MigrationGas_aSuccessorAboveTheFixedGasGetsNothing() public {
+        _start();
+        GasCheckingSuccessor successor = new GasCheckingSuccessor(IERC20(address(usdc)), address(vault), 1_000_001);
+        _queuedMigration(address(successor));
+        assertEq(vault.executeQueued{gas: 20_000_000}(1), 1);
+        assertEq(successor.received(), 0);
+        assertEq(usdc.balanceOf(bob), 1_500 * USDC);
     }
 }

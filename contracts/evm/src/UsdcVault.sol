@@ -58,6 +58,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint64 internal constant SET_ASIDE = type(uint64).max;
     /// @dev Least gas left when a queued payout is tried: running out of gas is not taken for a refusal.
     uint256 public constant PAYOUT_GAS = 500_000;
+    /// @dev The same for a kind 1 payout, direct or queued: its target is called with a fixed 1,000,000 gas
+    ///      (MigrationLib), so a caller chooses neither the fallback nor a set-aside by the gas it sends.
+    uint256 internal constant MIGRATION_GAS = 1_500_000;
 
     uint256 public constant MAX_GAS_FEE = GasPoolLib.MAX_GAS_FEE;
     uint256 public constant MAX_GAS_POOL_TARGET = GasPoolLib.MAX_GAS_POOL_TARGET;
@@ -521,6 +524,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @dev `payMigration` in its own frame: false when it reverted, with all of its effects undone.
     function _tryMigrate(uint256 index, QueuedClaim memory q) internal returns (bool) {
+        if (gasleft() < MIGRATION_GAS) revert LowGas();
         try this.payMigration(index, q) {
             return true;
         } catch {

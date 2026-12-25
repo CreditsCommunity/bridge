@@ -119,7 +119,8 @@ interface IUsdcVault {
     error MigrationPartialPull();
     /// @dev A function only the vault itself may call (the queued migration payout).
     error OnlyVault();
-    /// @dev Less than PAYOUT_GAS left when a queued payout was to be tried.
+    /// @dev Less than PAYOUT_GAS left when a queued payout was to be tried, or less than 1,500,000 for a kind 1
+    ///      payout (direct or queued).
     error LowGas();
     /// @dev A queued payout failed and the token also refuses a transfer of 0 from the vault to itself: it is paused,
     ///      or the vault is blacklisted. Nothing is set aside.

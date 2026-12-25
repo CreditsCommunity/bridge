@@ -2663,7 +2663,12 @@ paid to `fallback` once 30 days have passed since it was queued. Every claim's `
 the vault or the USDC token, and a `kind 1` `creditsTo` is never zero: such a claim reverts
 `BadClaim` for ever, so Token refuses these addresses before burning ([§5.5.4](#554-burn-requests-and-migration)). The new vault's `depositFromMigration` MUST
 accept calls only from its registered predecessor and MUST pull the USDC with `transferFrom`
-measuring the balance delta (M9).
+measuring the balance delta (M9). The vault calls it with **exactly 1,000,000 gas**, whatever its own caller sent, so
+that nobody chooses between the target and `fallback` by the gas of a transaction: a `kind 1` payout, direct or
+queued, is tried only with 1,500,000 gas left and reverts `LowGas` below that, changing nothing. A successor therefore
+MUST complete `depositFromMigration` within 1,000,000 gas at any state it can reach (its own bookkeeping and one
+`transferFrom` of USDC; no loop over a growing list) and MUST NOT make its result depend on `gasleft()`: a successor
+that needs more pulls nothing, and every migration claim is then paid to its `fallback`.
 
 **Events.** `Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo,
 uint64 maxCsPrice)`; `Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256

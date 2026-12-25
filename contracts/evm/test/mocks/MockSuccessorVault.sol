@@ -26,3 +26,20 @@ contract MockSuccessorVault is IUsdcVaultSuccessor {
         received += amount;
     }
 }
+
+/// @notice A successor that refuses, at little cost, when it is given less gas than it wants (it reads `gasleft()`).
+contract GasCheckingSuccessor is MockSuccessorVault {
+    uint256 public immutable wanted;
+
+    constructor(IERC20 usdc_, address predecessor_, uint256 wanted_) MockSuccessorVault(usdc_, predecessor_) {
+        wanted = wanted_;
+    }
+
+    function depositFromMigration(uint256 amount, bytes32 creditsTo) external override {
+        require(gasleft() >= wanted, "successor: low gas");
+        require(msg.sender == predecessor, "successor: not predecessor");
+        usdc.transferFrom(msg.sender, address(this), amount);
+        lastCreditsTo = creditsTo;
+        received += amount;
+    }
+}

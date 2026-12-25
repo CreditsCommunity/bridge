@@ -256,6 +256,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 fix 1 | **66,147** | 22 | **67,955** (68,033 / 67,955) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 10 | **66,321** | 22 | **68,129** (68,207 / 68,129) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`; complete) | 11 | **73,262** | 23 | **75,104** (75,182 / 75,104) |
+| **`CsUsdcExchange`** (pruned; second Fable review: a stale claim gives way from 768 claims, `BUY_WINDOW`) | fix/contracts-money | **73,896** | 23 | **75,738** (75,816 / 75,738) |
 | `CsUsdcBonds` (unpruned text, for comparison; `build.py` Polygon constants) | 12 | 87,404 | 33 | 89,381 |
 | **`CsUsdcBonds`** (pruned, the deployable `gen/`) | 12 | **81,431** | 31 | **83,465** (83,543 / 83,465) |
 | `CsUsdcBonds` (pruned; security fixes: owner-only binding, inert keys freed) | 12 fix | 81,893 | 31 | 83,927 (84,005 / 83,927) |

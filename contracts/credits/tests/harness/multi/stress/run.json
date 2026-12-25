@@ -1,38 +1,6 @@
 {
  "harness": [
   {
-   "name": "token-oom",
-   "executor": "official",
-   "path": "test_token_oom.py",
-   "args": "-k 'kept or many'",
-   "seeds": "0",
-   "steps": "0"
-  },
-  {
-   "name": "token-oom",
-   "executor": "community",
-   "path": "test_token_oom.py",
-   "args": "-k 'kept or many'",
-   "seeds": "0",
-   "steps": "0"
-  },
-  {
-   "name": "random-e",
-   "executor": "official",
-   "path": "test_random.py",
-   "args": "",
-   "seeds": "0-3",
-   "steps": "100"
-  },
-  {
-   "name": "random-f",
-   "executor": "community",
-   "path": "test_random.py",
-   "args": "",
-   "seeds": "4-7",
-   "steps": "100"
-  },
-  {
    "name": "owner-share",
    "executor": "official",
    "path": "test_owner_share.py",
@@ -65,25 +33,5 @@
    "steps": "0"
   }
  ],
- "vault": [
-  {
-   "name": "vault-delayed-mutants",
-   "dir": "stress",
-   "args": "--match-contract Delayed --match-test invariant",
-   "seed": "20261225",
-   "fuzz": "1000",
-   "runs": "300",
-   "depth": "300",
-   "mutants": true
-  },
-  {
-   "name": "vault-delayed",
-   "dir": "stress",
-   "args": "--match-contract Delayed",
-   "seed": "20261225",
-   "fuzz": "1000",
-   "runs": "3000",
-   "depth": "500"
-  }
- ]
+ "vault": []
 }

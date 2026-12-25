@@ -46,9 +46,10 @@ def test_owner_share_at_the_edges(deploy, clock, report, seed):
     r = random.Random(seed)
     y = rwenv.setup(deploy, clock)
     shares = r.sample(SHARES, len(SHARES))
-    for e, ppm in enumerate(shares):
-        clock.set(max(clock.now, T0 + e * EPOCH + 1))
-        y.decide(100 + e, K_PARAM, "ownerShare", f"0.{ppm:06d}", seq=e + 1)       # in force by the end of the epoch, a raise too
+    for k, ppm in enumerate(shares):
+        e = 2 * k + 1                                      # every other epoch: a raise waits 7 days from the day it arrives
+        clock.set(max(clock.now, T0 + 2 * k * EPOCH + 1))
+        y.decide(100 + k, K_PARAM, "ownerShare", f"0.{ppm:06d}", seq=k + 1)
         y.epoch_end(e, plus=2)
         y.tick()
         assert y.params()["ownerShare"] == f"0.{ppm:06d}"
@@ -70,4 +71,6 @@ def test_owner_share_at_the_edges(deploy, clock, report, seed):
         got = y.payout_map(e)
         assert got == want, {k: (got.get(k), want.get(k)) for k in set(got) | set(want) if got.get(k) != want.get(k)}
         assert sum(got.values()) <= PPB
+        if k == 0:                                         # the comparison can fail: a model with one ppm more differs
+            assert model([i for i in done if done[i] >= 8], payees, ppm + 100) != got or not any(payees.values())
         report("owner-share", seed=seed, epoch=e, ppm=ppm, wallets=len(got), total_ppb=sum(got.values()))

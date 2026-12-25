@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mr-tron/base58"
 
@@ -117,6 +118,11 @@ type factBook struct {
 	MarksAt    int64               `json:",omitempty"`
 	// MarksTop is one past the highest id read by the pass at MarksAt.
 	MarksTop uint64 `json:",omitempty"`
+	// A pass over the records that a step's time cut goes on in the next step: MarksBegan is when it began (0: none is
+	// under way), MarksNext the next id it reads, MarksBroken that a record it passed could not be read.
+	MarksBegan  int64  `json:",omitempty"`
+	MarksNext   uint64 `json:",omitempty"`
+	MarksBroken bool   `json:",omitempty"`
 
 	name  string
 	fresh []string // added by this step, still without a head
@@ -271,9 +277,57 @@ func (e *Env) unreadable(err error, args ...any) {
 type knownWallets struct {
 	Wallets []string // base58, oldest first
 	Turn    int      // where the next step goes on among those without a record
+	// From is where the next step starts among those with a record, when the last one was cut before it had visited
+	// them all.
+	From int `json:",omitempty"`
 
 	records map[[32]byte]contracts.Relayer
-	visit   [][32]byte // the wallets of this step
+	visit   [][32]byte // the wallets of this step: those with a record, then some of the others
+	held    int        // how many of visit have a record
+	former  int        // all those without a record
+	report  string
+}
+
+// ErrGoesOn is the answer of a step that stopped at its time budget and kept where: nothing failed, and the relayer
+// runs it again soon (stress S3-2, review F3-1).
+var ErrGoesOn = errors.New("loops: the pass goes on in the next run")
+
+// passed saves where the next step goes on, after the first visited wallets of visit were dealt with. A step that was
+// cut starts at the first it did not reach, so that every wallet is reached in turn whatever a pass can hold.
+func (w *knownWallets) passed(e *Env, visited int) error {
+	if visited < w.held {
+		w.From += visited
+	} else {
+		w.From = 0
+		w.Turn += visited - w.held
+	}
+	raw, err := json.Marshal(w)
+	if err == nil {
+		err = e.Store.PutReport(w.report, raw)
+	}
+	if err != nil {
+		return fmt.Errorf("loops: %s: %w", w.report, err)
+	}
+	return nil
+}
+
+// budgetOver says that a step that keeps its place should stop reading: three quarters of its time are spent, or its
+// context has ended.
+func (e *Env) budgetOver(ctx context.Context, start time.Time) bool {
+	return ctx.Err() != nil || e.Clock.Now().Sub(start) > stepBudget
+}
+
+// endCut ends a pass that was cut: the book is saved with what was read, and the answer says that the pass goes on.
+// With the step's context ended nothing can be dated or signed any more: what was just read is read again.
+func (e *Env) endCut(ctx context.Context, b *factBook, errs ...error) error {
+	if ctx.Err() != nil {
+		for _, k := range b.fresh {
+			delete(b.Pending, k)
+		}
+		b.fresh = nil
+		return errors.Join(append(errs, e.saveBook(b), ctx.Err())...)
+	}
+	return errors.Join(append(errs, e.signDue(ctx, b), ErrGoesOn)...)
 }
 
 // wallets reads Registry's records; name is the step's own turn among the former wallets.
@@ -282,8 +336,8 @@ func (e *Env) wallets(ctx context.Context, name string) (*knownWallets, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loops: %w", err)
 	}
-	w := &knownWallets{}
 	report := walletsReport + "/" + name
+	w := &knownWallets{report: report}
 	raw, ok, err := e.Store.Report(report)
 	if err != nil {
 		return nil, fmt.Errorf("loops: %w", err)
@@ -306,6 +360,13 @@ func (e *Env) wallets(ctx context.Context, name string) (*knownWallets, error) {
 			w.Wallets = append(w.Wallets, k)
 		}
 	}
+	w.held = len(w.visit)
+	if w.From = max(w.From, 0); w.held > 0 && w.From%w.held != 0 {
+		w.From %= w.held
+		w.visit = append(slices.Clone(w.visit[w.From:]), w.visit[:w.From]...)
+	} else {
+		w.From = 0
+	}
 	if n := len(w.Wallets) - maxKnownWallets; n > 0 {
 		w.Wallets = w.Wallets[n:]
 	}
@@ -317,19 +378,12 @@ func (e *Env) wallets(ctx context.Context, name string) (*knownWallets, error) {
 			}
 		}
 	}
-	if len(former) > 0 {
-		w.Turn %= len(former)
-		n := min(formerPerStep, len(former))
-		for i := range n {
+	// the turn among them moves on by what a step visited, which the step saves (passed)
+	if w.former = len(former); len(former) > 0 {
+		w.Turn = max(w.Turn, 0) % len(former)
+		for i := range min(formerPerStep, len(former)) {
 			w.visit = append(w.visit, former[(w.Turn+i)%len(former)])
 		}
-		w.Turn += n
-	}
-	if raw, err = json.Marshal(w); err == nil {
-		err = e.Store.PutReport(report, raw)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("loops: %s: %w", report, err)
 	}
 	return w, nil
 }
@@ -349,15 +403,20 @@ func StatusStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	for _, node := range w.visit {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	start := e.Clock.Now()
+	for i, node := range w.visit {
+		// a pass that is cut keeps what it read and where it stopped (review F3-1)
+		if e.budgetOver(ctx, start) {
+			return e.endCut(ctx, b, w.passed(e, i))
 		}
 		if err := e.status(ctx, b, w, node); err != nil {
+			if ctx.Err() != nil {
+				return e.endCut(ctx, b, w.passed(e, i))
+			}
 			e.unreadable(err, "nodeWallet", base58.Encode(node[:]))
 		}
 	}
-	return e.signDue(ctx, b)
+	return errors.Join(w.passed(e, len(w.visit)), e.signDue(ctx, b))
 }
 
 // recordAgrees reports that s is what the record r shows; a wallet without a record holds only the status of a record that
@@ -452,22 +511,32 @@ func FlagStep(ctx context.Context, e *Env) error {
 		return err
 	}
 	e.watchPause(b)
-	complete, err := e.watchMarks(ctx, b)
+	start := e.Clock.Now()
+	over := func() bool { return e.budgetOver(ctx, start) }
+	// a pass that is cut, over Mint's records or over the wallets, keeps what it read and where it stopped (stress
+	// S3-2, review F3-1): on a slow node it would else begin again for ever and sign nothing
+	complete, ended, err := e.watchMarks(ctx, b, over)
 	if err != nil {
 		return err
 	}
-	for _, node := range w.visit {
+	if !ended {
+		return e.endCut(ctx, b, w.passed(e, 0))
+	}
+	for i, node := range w.visit {
 		for _, g := range e.flagGetters() {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if over() {
+				return e.endCut(ctx, b, w.passed(e, i))
 			}
 			if err := e.flag(ctx, b, complete, w, node, g); err != nil {
+				if ctx.Err() != nil {
+					return e.endCut(ctx, b, w.passed(e, i))
+				}
 				e.unreadable(err, "source", g.source.String(), "nodeWallet", base58.Encode(node[:]))
 			}
 		}
 	}
 	e.spuriousFlag(b, w)
-	err = e.signDue(ctx, b)
+	err = errors.Join(w.passed(e, len(w.visit)), e.signDue(ctx, b))
 	return errors.Join(err, e.updateStatuses(ctx, w))
 }
 
@@ -507,29 +576,43 @@ func (e *Env) watchPause(b *factBook) {
 // watchMarks reads the records around Mint's watermark and notes each orphan mark the first time it is seen: Mint
 // counts a mark from the report, which no getter dates, and keeps it over a change of the signer set. complete is
 // false when a record of that range could not be read, or was evicted before this relayer archived it.
-func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err error) {
+//
+// A pass that over cuts is kept in the book and goes on at the next call (ended false), for at most markLagMs. The
+// time of a pass is the time it began: every record was read at or after it, so a mark the pass did not see on a
+// record was made after that time, and a complete pass has seen what there was at that time.
+func (e *Env) watchMarks(ctx context.Context, b *factBook, over func() bool) (complete, ended bool, err error) {
 	if e.Ten.Mint == nil {
-		return false, nil
+		return false, true, nil
 	}
 	now := e.View.NowMs
 	window, err := e.Ten.Mint.Window(ctx)
 	below := window.MintedBelow
 	if err != nil {
 		e.unreadable(err, "getter", "mintedBelow")
-		return false, nil
+		return false, true, nil
 	}
 	set := e.View.Copies[cert.TargetMint]
-	complete = len(set.Members) > 0
 	first := below - min(below, mintIds)
-	// a mark not seen by the last complete pass, on a record it read, was made after it
-	unbroken := b.MarksAt != 0 && now-b.MarksAt <= markLagMs
 	top := min(window.MintedAbove, below+mintIds) // no id from above on has a record
-	for id := first; id < top; id++ {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
+	began, from := now, first
+	complete = len(set.Members) > 0
+	if b.MarksBegan != 0 && now >= b.MarksBegan && now-b.MarksBegan <= markLagMs && b.MarksNext >= first {
+		began, from, complete = b.MarksBegan, b.MarksNext, complete && !b.MarksBroken
+	}
+	b.MarksBegan, b.MarksNext, b.MarksBroken = 0, 0, false
+	// a mark not seen by the last complete pass, on a record it read, was made after it
+	unbroken := b.MarksAt != 0 && began-b.MarksAt <= markLagMs
+	for id := from; id < top; id++ {
+		if over() {
+			b.MarksBegan, b.MarksNext, b.MarksBroken = began, id, !complete
+			return false, false, nil
 		}
 		r, err := e.Ten.Mint.MintRecord(ctx, id)
 		if err != nil {
+			if ctx.Err() != nil {
+				b.MarksBegan, b.MarksNext, b.MarksBroken = began, id, !complete
+				return false, false, nil
+			}
 			e.unreadable(err, "mint", id)
 			complete = false
 			continue
@@ -537,7 +620,7 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 		if r.Status == 2 {
 			_, _, _, ok, err := e.Store.Record("mints", id)
 			if err != nil {
-				return false, fmt.Errorf("loops: %w", err)
+				return false, true, fmt.Errorf("loops: %w", err)
 			}
 			complete = complete && ok
 		}
@@ -566,11 +649,11 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 	}
 	if complete {
 		if !unbroken {
-			b.MarksSince = now
+			b.MarksSince = began
 		}
-		b.MarksAt, b.MarksTop = now, top
+		b.MarksAt, b.MarksTop = began, top
 	}
-	return complete, nil
+	return complete, true, nil
 }
 
 // orphanVerdict judges Mint's flag v of node by the marks seen. complete is this cycle's pass. An `off` stands unless

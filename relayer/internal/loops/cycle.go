@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"math/big"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -26,6 +28,41 @@ func (e *Env) Adopt(from *Env) {
 	e.AdoptVerdict(from)
 	e.Self.MemberIndex, e.Alarms = from.Self.MemberIndex, nil
 }
+
+// AlarmHeadStale: the node's head, read again before a step because the cycle is slow, could not be read or says the
+// node is no longer in sync: what needs a block at depth (Burns, Credits, withdrawals, the archive) is not signed.
+const AlarmHeadStale = "head-stale"
+
+// HeadAge is how long ago the node's head of this Env was read.
+func (e *Env) HeadAge() time.Duration {
+	if e.headReadAt.IsZero() {
+		return 0
+	}
+	return e.Clock.Now().Sub(e.headReadAt)
+}
+
+// Rehead reads the node's head again, in a cycle that has become slow (stress S3-4): a head holds for 60 s (spec 7.4),
+// so the steps that come later in such a cycle would sign nothing, in every cycle. The new reading says whether the
+// node is still in sync and whether a block became uncertain; it vouches for no block above cycleHead, the head the cycle
+// started with, which is the one the watchdog saw. The time of the cycle, View.NowMs, stays.
+func (e *Env) Rehead(ctx context.Context, cycleHead int64) error {
+	e.Health = credits.Health{}
+	read := e.Clock.Now()
+	h, err := e.Watch.Update(ctx)
+	if err != nil {
+		e.alarm(AlarmHeadStale, "critical", false, "details", "the node's head could not be read again: "+err.Error())
+		return fmt.Errorf("loops: %w", err)
+	}
+	e.Health, e.headReadAt = h.Under(cycleHead), read
+	if !h.Synced {
+		e.alarm(AlarmHeadStale, "critical", false, "details", "the node is not in sync: nothing that needs a block "+
+			"at depth is signed", "head", h.Head, "headTimeMs", h.HeadTimeMs)
+	}
+	return nil
+}
+
+// AdoptHead takes the head that from read again, and nothing else.
+func (e *Env) AdoptHead(from *Env) { e.Health, e.headReadAt = from.Health, from.headReadAt }
 
 // Republish writes again the claim file of a withdrawal this relayer signed, when it is gone (spec 7.9, restarts).
 // The claim is taken from the published withdrawal, else from Custody, else from Token's request, and must be the

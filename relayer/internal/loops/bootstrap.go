@@ -36,6 +36,9 @@ const (
 	// AlarmGenesisDiffers is critical: a contract or a member of set 0 holds another genesis than the signed one.
 	AlarmGenesisDiffers = "genesis-differs"
 	AlarmGenesisRefused = "genesis-refused"
+	// AlarmGenesisMissing stands while Registry holds a genesis whose file is neither here nor at a member that was
+	// asked: without its T0 this relayer signs no BandDay and nothing of the rewards.
+	AlarmGenesisMissing = "genesis-missing"
 	// AlarmBootstrapWaiting: Registry is in Bootstrap and the agreed founders are not all there, so activateBootstrap
 	// is not sent.
 	AlarmBootstrapWaiting = "bootstrap-waiting"
@@ -1151,50 +1154,113 @@ func (e *Env) genesisSigs(ctx context.Context, f cert.Fact, hash, digest [32]byt
 	return out
 }
 
-// genesisValues is View.Genesis: the values of the genesis Registry holds, from a file whose hash is the one Registry
-// answers. Refresh looks only at what is here: this relayer's own file or one GenesisStep fetched. nil while there is
-// none or it is not at hand.
-func (e *Env) genesisValues(ctx context.Context) *cert.GenesisValues {
-	if e.genesis != nil {
-		out := *e.genesis
-		return &out
-	}
-	// a genesis never changes, and this relayer's own file is written while it does not run: what is here is looked at
-	// once; what a member holds, GenesisStep fetches
-	if e.Ten.Registry == nil || e.genesisHash != ([32]byte{}) {
-		return nil
-	}
-	hash, has, err := e.Ten.Registry.Genesis(ctx)
-	if err != nil || !has {
-		if err != nil {
-			e.log().Warn("genesis: getGenesis of Registry", "error", err)
-		}
-		return nil
-	}
-	e.genesisHash = hash
-	if f, _, ok, err := SignedGenesis(e.Store, e.bridge()); err == nil && ok && e.takeGenesis(f) {
-		return e.genesisValues(ctx)
-	}
-	if e.Pub != nil {
-		if file, ok, err := e.Pub.GetCert(cert.Genesis, "0"); err == nil && ok && e.takeGenesisFile(file) {
-			return e.genesisValues(ctx)
-		}
-	}
-	return nil
+// GenesisHold is the genesis Registry holds as a relayer knows it: its hash, its values once a file of it is at hand,
+// and when the members were last asked for that file. One is shared by all the Envs of a relayer: the step that reads
+// the hash, the one that fetches the file and those that need its T0 each have an Env of their own (stress S2-4).
+type GenesisHold struct {
+	mu      sync.Mutex
+	hash    [32]byte
+	values  *cert.GenesisValues
+	triedMs int64
+	tried   bool // the members were asked and none gave the file
 }
 
-// takeGenesis keeps f's values if f is the genesis Registry answers.
-func (e *Env) takeGenesis(f cert.Fact) bool {
-	if e.genesisHash == ([32]byte{}) || f.StructHash(e.bridge()) != e.genesisHash {
+func (e *Env) genesisHold() *GenesisHold {
+	if e.Genesis == nil {
+		e.Genesis = &GenesisHold{}
+	}
+	return e.Genesis
+}
+
+// get is the hash Registry answers (zero while not read), a copy of the values (nil while no file is at hand) and
+// whether the members were asked in vain.
+func (h *GenesisHold) get() (hash [32]byte, values *cert.GenesisValues, tried bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.values != nil {
+		out := *h.values
+		values = &out
+	}
+	return h.hash, values, h.tried
+}
+
+// take keeps f's values if f is the genesis of the hash read from Registry.
+func (h *GenesisHold) take(f cert.Fact, bridge [32]byte) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hash == ([32]byte{}) || f.StructHash(bridge) != h.hash {
 		return false
 	}
 	values, _, err := DecodeGenesis(f)
 	if err != nil {
 		return false
 	}
-	e.genesis = &values
+	h.values = &values
 	return true
 }
+
+// genesisValues is View.Genesis: the values of the genesis Registry holds, from a file whose hash is the one Registry
+// answers: this relayer's own file, or one GenesisStep fetched from a member and keeps in the publish directory. nil
+// while there is none; AlarmGenesisMissing stands then, once the members were asked.
+func (e *Env) genesisValues(ctx context.Context) *cert.GenesisValues {
+	h := e.genesisHold()
+	hash, values, tried := h.get()
+	if values != nil {
+		return values
+	}
+	if e.Ten.Registry == nil {
+		return nil
+	}
+	// a genesis never changes: its hash is read once
+	if hash == ([32]byte{}) {
+		got, has, err := e.Ten.Registry.Genesis(ctx)
+		if err != nil || !has {
+			if err != nil {
+				e.log().Warn("genesis: getGenesis of Registry", "error", err)
+			}
+			return nil
+		}
+		h.mu.Lock()
+		h.hash = got
+		h.mu.Unlock()
+	}
+	if e.ownGenesis() {
+		_, values, _ = h.get()
+		return values
+	}
+	if tried {
+		e.alarm(AlarmGenesisMissing, "critical", false, "details", "Registry holds a genesis and no file of it is "+
+			"here or at a member: no BandDay and nothing of the rewards is signed. Copy a member's "+
+			"certs/Genesis file into publish.dir")
+	}
+	return nil
+}
+
+// GenesisT0 is the time of the genesis Registry holds, outside a cycle; ok is false while its file is not at hand.
+func (e *Env) GenesisT0(ctx context.Context) (int64, bool) {
+	g := e.genesisValues(ctx)
+	if g == nil || g.T0 > math.MaxInt64/2 {
+		return 0, false
+	}
+	return int64(g.T0), true
+}
+
+// ownGenesis takes the genesis from what is here: the store of a relayer that signed it, else the file in the publish
+// directory (its own, one fetched before, or one put there by hand).
+func (e *Env) ownGenesis() bool {
+	if f, _, ok, err := SignedGenesis(e.Store, e.bridge()); err == nil && ok && e.takeGenesis(f) {
+		return true
+	}
+	if e.Pub != nil {
+		if file, ok, err := e.Pub.GetCert(cert.Genesis, "0"); err == nil && ok && e.takeGenesisFile(file) {
+			return true
+		}
+	}
+	return false
+}
+
+// takeGenesis keeps f's values if f is the genesis Registry answers.
+func (e *Env) takeGenesis(f cert.Fact) bool { return e.genesisHold().take(f, e.bridge()) }
 
 func (e *Env) takeGenesisFile(file publish.CertFile) bool {
 	f, err := cert.Parse(cert.Genesis, file.Fields, file.Payload)
@@ -1202,14 +1268,32 @@ func (e *Env) takeGenesisFile(file publish.CertFile) bool {
 }
 
 // fetchGenesis asks the members for the file of the genesis Registry holds, while it is not here: for a relayer that
-// did not sign it. All are asked at once, within peerWait.
+// did not sign it (one that joined later, or a founder with a lost disk). All are asked at once, within peerWait. The
+// file found is kept in the publish directory, as it was signed by the member that gave it: it is there at the next
+// start, and is served on to those who come later, also when no founder is left.
 func (e *Env) fetchGenesis(ctx context.Context) {
+	h := e.genesisHold()
 	now := e.View.NowMs
-	if e.genesis != nil || e.genesisHash == ([32]byte{}) || e.MemberURLs == nil || e.Peers == nil ||
-		e.genesisTriedMs != 0 && now-e.genesisTriedMs < genesisRetryMs {
+	h.mu.Lock()
+	wait := h.values != nil || h.hash == ([32]byte{}) || h.triedMs != 0 && now-h.triedMs < genesisRetryMs
+	if !wait && e.MemberURLs != nil && e.Peers != nil {
+		h.triedMs = now
+	}
+	h.mu.Unlock()
+	if wait || e.MemberURLs == nil || e.Peers == nil {
 		return
 	}
-	e.genesisTriedMs = now
+	found := func() {
+		_, values, _ := h.get()
+		e.View.Genesis = values
+		h.mu.Lock()
+		h.tried = false
+		h.mu.Unlock()
+	}
+	if e.ownGenesis() {
+		found()
+		return
+	}
 	var urls []string
 	byMember := e.MemberURLs()
 	for _, m := range e.View.Copies[cert.TargetRegistry].Members {
@@ -1218,13 +1302,23 @@ func (e *Env) fetchGenesis(ctx context.Context) {
 		}
 	}
 	for _, file := range e.peerGenesis(ctx, urls) {
-		if file != nil && e.takeGenesisFile(*file) {
-			values := *e.genesis
-			e.View.Genesis = &values
-			return
+		if file == nil || !e.takeGenesisFile(*file) {
+			continue
 		}
+		found()
+		if e.Pub != nil {
+			if err := e.Pub.PutCert(*file); err != nil {
+				e.log().Warn("genesis: the file a member gave is not kept in publish.dir", "error", err)
+			}
+		}
+		e.log().Info("genesis: its file was fetched from a member")
+		return
 	}
-	e.log().Warn("genesis: Registry holds one and no file of it is at hand")
+	h.mu.Lock()
+	h.tried = true
+	h.mu.Unlock()
+	e.alarm(AlarmGenesisMissing, "critical", false, "details", "Registry holds a genesis and none of the members "+
+		"asked gave its file: no BandDay and nothing of the rewards is signed", "asked", len(urls))
 }
 
 // peerGenesis asks every url at once; nil where there was no file in time.

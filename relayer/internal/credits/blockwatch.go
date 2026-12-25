@@ -53,6 +53,13 @@ func (h Health) SafeToSign(seq int64) bool {
 		h.Head-h.LastUncertain > w.proofDepth
 }
 
+// Under is h vouching for no block above head: a later reading of the node, which says that it is still in sync and
+// what was uncertain since, used for the facts an earlier reading reached. HeadTimeMs stays that of the newest block.
+func (h Health) Under(head int64) Health {
+	h.Head = min(h.Head, head)
+	return h
+}
+
 // Watch follows the chain of one node.
 type Watch struct {
 	chain                     Chain

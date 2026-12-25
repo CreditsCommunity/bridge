@@ -1,7 +1,6 @@
 package relayer_test
 
 import (
-	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -17,9 +16,6 @@ import (
 // hundreds of deposits under way, Burns, Credits and the archive that come after them find the head too old: they sign
 // nothing, in no cycle, and say nothing. Each step keeps its own deadline of 20 s meanwhile.
 func TestStressBurnsAreSignedInSlowCycles(t *testing.T) {
-	if os.Getenv("STRESS_FAULTS") == "" {
-		t.Skip("fault S3-4 is open: STRESS_FAULTS=1 runs it")
-	}
 	t.Parallel()
 	for name, each := range map[string]time.Duration{
 		"control: 45 s before the burns": 10 * time.Second,

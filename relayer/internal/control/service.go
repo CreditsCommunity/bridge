@@ -157,6 +157,11 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("the running build %s is not admitted: Attest, Tally and "+
 			"Registry refuse what it sends with its version; update the build, or have this one admitted", e.Version))
 	}
+	if missing, _ := loops.WithoutKey(ctx, e, e.Self.Signer); len(missing) > 0 {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("the running key %s is not the one %s hold for this relayer: "+
+			"what it signs does not count there until the set that carries the key arrives (alarm %s)",
+			e.Self.Signer.Hex(), strings.Join(missing, ", "), loops.AlarmKeyNotHeld))
+	}
 	rec, found, err := ownRecord(ctx, e)
 	if failed.note("Registry", err) && found {
 		if rec.Version != e.Version {

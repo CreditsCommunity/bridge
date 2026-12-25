@@ -1091,7 +1091,7 @@ jobs:
             chaos-16) export CHAOS_N=16 CHAOS_SEEDS=12 CHAOS_SEED=$((SEED + PART * 12)) run=TestChaos ;;
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             # a fault of a relayer about every two weeks, a key change a month, a member less every other month
-            life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-30)  export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_GENESIS=1 LIFE_STOP=30 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SELLERS=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-genesis) export LIFE_DAYS=180 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;

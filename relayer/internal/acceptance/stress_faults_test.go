@@ -19,16 +19,9 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
-func knownFault(t *testing.T) {
-	if os.Getenv("STRESS_FAULTS") == "" {
-		t.Skip("a fault not fixed yet: STRESS_FAULTS=1 runs it")
-	}
-}
-
 // S2-1: a relayer that lost its database takes its published Payees back without the time before which Rewards refuses
 // them (recover.go, takeCert: no NotBefore), and relays them at once, each a paid refusal, again and again until the epoch ends.
 func TestStressLostStoreRelaysPayeesTooEarly(t *testing.T) {
-	knownFault(t)
 	c := newCluster(t, options{})
 	c.donors()
 	c.until("the lists of the epoch signed", 30, func() bool {
@@ -56,7 +49,6 @@ func TestStressLostStoreRelaysPayeesTooEarly(t *testing.T) {
 // S2-2: Gov takes a minDeposit of 1 USDC, the vault applies it from 1, and Mint refuses it below 2 for ever: every relayer
 // pays for the refusals and shows decision-undelivered. The operator is told nothing when he prepares it.
 func TestStressMinDepositBelowMintsRangeWarns(t *testing.T) {
-	knownFault(t)
 	c := newCluster(t, options{})
 	c.run(5)
 	p, err := control.NewService(c.N[0].r, control.Options{}).Prepare(ctx,
@@ -75,9 +67,10 @@ func TestStressMinDepositBelowMintsRangeWarns(t *testing.T) {
 // without a word in its log. When the members that signed the genesis are no majority, the bridge has no band and pays
 // nobody. With the file put in place by hand, the same relayers sign.
 func TestStressGenesisNeverFetchedFromPeers(t *testing.T) {
-	knownFault(t)
+	t.Parallel()
 	for _, byHand := range []bool{true, false} {
 		t.Run(fmt.Sprintf("file put by hand %v", byHand), func(t *testing.T) {
+			t.Parallel()
 			c := newCluster(t, options{})
 			c.backed()
 			c.run(10)

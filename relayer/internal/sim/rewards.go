@@ -262,25 +262,29 @@ func (m *rewardsModel) awaitsPayees(ep *epochIn, epoch uint64) bool {
 	return false
 }
 
-// splitShare is Accounting.split: what csReturn gets, then each payee's part.
-func splitShare(share uint64, ownerPpm int64, amounts []payee) (own uint64, parts []uint64) {
+// splitShare is Accounting.split: what csReturn gets (the owner's share and the rounding), then each payee's part; a
+// part below the floor is nobody's, and so is the whole rest of a member without a list.
+func splitShare(share uint64, ownerPpm int64, amounts []payee, listed bool) (own uint64, parts []uint64) {
 	rest := share - share*uint64(ownerPpm)/1_000_000
 	own = share - rest
 	sum := big.NewInt(0)
 	for _, a := range amounts {
 		sum.Add(sum, big.NewInt(a.amount))
 	}
-	given := uint64(0)
+	exact := uint64(0)
+	if !listed {
+		exact = rest
+	}
 	for _, a := range amounts {
 		p := new(big.Int).Mul(new(big.Int).SetUint64(rest), big.NewInt(a.amount))
 		v := p.Div(p, sum).Uint64()
+		exact += v
 		if v < minPayeePpb {
 			v = 0
 		}
 		parts = append(parts, v)
-		given += v
 	}
-	return own + rest - given, parts
+	return own + rest - exact, parts
 }
 
 // close is closeAccounting under budget b: false ("more") when it ran out.
@@ -364,8 +368,8 @@ func (m *rewardsModel) close(c *callCtx, epoch uint64, b int) bool {
 			if s < 0 {
 				continue
 			}
-			list := ep.payees[m.members[m.idx]]
-			own, parts := splitShare(share, m.owner, list)
+			list, listed := ep.payees[m.members[m.idx]]
+			own, parts := splitShare(share, m.owner, list, listed)
 			if own > 0 {
 				m.plan[m.mirror.recs[s].csReturn] += own
 			}

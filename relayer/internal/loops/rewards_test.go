@@ -543,16 +543,18 @@ func TestPayoutSplitVectors(t *testing.T) {
 	z, ze := member(5, 15, 100)
 	z.JoinedMs = 1000
 	check("eligibility", in(500_000, a, ae, b, be, x, xe, y, ye, z, ze),
-		payload(line(11, 250_000_001), line(15, 500_000_000), line(21, 83_333_333), line(22, 166_666_666)))
-	// a payee part below 10^6 ppb is csReturn's
+		payload(line(11, 250_000_001), line(15, 250_000_000), line(21, 83_333_333), line(22, 166_666_666)))
+	// a payee part below 10^6 ppb is nobody's: it stays in the pot, csReturn gets the owner's share alone
 	d, de := member(1, 11, 100, pay(21, 999_999), pay(22, 1))
-	check("dust", in(500_000, d, de), payload(line(11, 500_000_500), line(21, 499_999_500)))
-	// no payees: the whole share to csReturn; a wallet in two lists is summed
+	check("dust", in(500_000, d, de), payload(line(11, 500_000_000), line(21, 499_999_500)))
+	// no list: the owner's share alone to csReturn, the rest stays in the pot; an empty list is a list: the whole
+	// share; a wallet in two lists is summed
 	e1, ee1 := member(1, 11, 100)
 	e2, ee2 := member(2, 12, 100, pay(11, 1))
 	e3, ee3 := member(3, 13, 100)
+	e3.Listed = true
 	check("no payees", in(500_000, e1, ee1, e2, ee2, e3, ee3),
-		payload(line(11, 333_333_333+166_666_667), line(12, 166_666_666), line(13, 333_333_333)))
+		payload(line(11, 166_666_666+166_666_667), line(12, 166_666_666), line(13, 333_333_333)))
 	// nobody eligible: no part
 	check("nobody", in(500_000, b, be))
 	// 64 wallets per part
@@ -965,14 +967,14 @@ func TestPayoutSplitAsTheContractPays(t *testing.T) {
 	// uneven stakes 3:1
 	in := members(3, full)
 	in.Members[0].Payees = []cert.Payee{{Wallet: key(payeeBig), WholeCS: 3}, {Wallet: key(payeeSmall), WholeCS: 1}}
-	check("uneven", in, map[string]uint64{cs[0]: 166_666_667, cs[1]: 333_333_333, cs[2]: 333_333_333,
+	check("uneven", in, map[string]uint64{cs[0]: 166_666_667, cs[1]: 166_666_666, cs[2]: 166_666_666,
 		payeeBig: 125_000_000, payeeSmall: 41_666_666})
-	// dust: a payee of 1 beside 10^12 gets nothing, its part is csReturn's
+	// dust: a payee of 1 beside 10^12 gets nothing (its floor is 0); the members without a list get their half
 	in = members(14, full)
 	in.Members[0].Payees = []cert.Payee{{Wallet: key(payeeSmall), WholeCS: 1_000_000_000_000}, {Wallet: key(payeeBig), WholeCS: 1}}
 	want := map[string]uint64{cs[0]: 35_714_286, payeeSmall: 35_714_285}
 	for _, w := range cs[1:] {
-		want[w] = 71_428_571
+		want[w] = 35_714_285
 	}
 	check("dust", in, want)
 	// no Payees, 12 of 14 eligible: below 80 % and joined during the epoch get nothing
@@ -991,7 +993,7 @@ func TestPayoutSplitAsTheContractPays(t *testing.T) {
 	want = map[string]uint64{}
 	for i, w := range cs {
 		if i != 2 && i != 13 {
-			want[w] = 83_333_333
+			want[w] = 41_666_666
 		}
 	}
 	check("no payees", in, want)

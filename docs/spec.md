@@ -2202,12 +2202,15 @@ end with what arrived (at least one source; the answer `time: not ready` before)
   accepted digest** of its period (§5.9.2). An hour in which nobody called Tally adds no expected digest, and the first
   hour after the genesis counts none;
 - **early close**: with all three sources in, the close waits for the `Payees` of **every eligible member** (else for the
-  epoch end + 2 days), so nobody loses its list to a caller's haste (griefing). A member with no `Payees` is paid its whole
-  share at its `csReturn` (from the `RelayerStatus`, not its node wallet);
+  epoch end + 2 days), so nobody loses its list to a caller's haste (griefing). A member with no `Payees` at the close is paid only its
+  `ownerShare` at its `csReturn` (from the `RelayerStatus`, not its node wallet); the rest of its share belongs to
+  nobody and stays in the pot, so a list that the relayers failed to certify never turns the delegators' part into the
+  operator's. A `Payees` with no entry is a list: that member has no delegators and is paid its whole share;
 - **split**: `floor(10⁹ / eligible)` parts per 10⁹ for each; the remainder belongs to nobody and joins Exchange's next pot;
   the owner's share (the `ownerShare` in force when the epoch ended: a raise counts from the moment its 7 days are over, a cut from its
-  arrival, and a change that comes into force after the epoch end does not reach back to it), the rounding of the payees' split and any payee part below
-  10⁶ ppb (0.001 of the pot) to the `csReturn`, the rest pro rata to the payees (≤ 16), summed per wallet and sent as
+  arrival, and a change that comes into force after the epoch end does not reach back to it), and the rounding of the payees' split (at most 15 ppb) to the `csReturn`, the rest pro rata to the payees (≤ 16;
+  the floor of the exact product); a payee part below 10⁶ ppb (0.001 of the pot) is paid to nobody and stays in the
+  pot like the remainder, it is not the operator's; summed per wallet and sent as
   `Payout` parts of at most 64 wallets; no zero-amount line is emitted (Exchange would refuse the whole part);
 - **low participation**: `done` below 50 % of `expected` over this and the previous closed epoch → the participation flag
   (`RelayerFlag` reason 1), level-triggered, never refusing a call; cleared on measured recovery.
@@ -3297,7 +3300,8 @@ operator console, and re-send the certificates a target is missing. No order of 
    condition attestations for open applications and active relayers (N5), and participation reports (finding
    2), over the number expected of each; an epoch without deposits counts the others only.
 7. Each share: `ownerShare` (50 % at the genesis, at least 50 %) to `csReturn` (D15), the rest to the payees certified for that epoch pro
-   rata; parts below 0.001 CS merged into `csReturn`'s. Paid as `Payout` parts to claims in Exchange.
+   rata; a payee part below 0.001 of the pot is paid to nobody and stays in the pot, and so does the payees' part of a
+   member without a certified list. Paid as `Payout` parts to claims in Exchange.
 8. Whatever the slices did not spend stays in the fund for the next epoch.
 
 ### 8.5 Relayer admission
@@ -4408,7 +4412,7 @@ taken by this plan" and "Cross-plan interfaces" sections of `docs/superpowers/pl
 | `ExchangeDebits` payload with `creditId` (plan Decisions 6, 8; N7) | §5.4 payload formats (`debitId:creditId:kind:wallet:amount`, 6 decimals) |
 | `RelayerFlag` `off` at a majority (plan Decision 15) | §5.5.3 |
 | `bindUpdate` and `leaveBond` name the node wallet (plan Decision 9) | §5.1, §5.6.3 items 2 and 4 |
-| Tally's small parts (plan Decision 16, N12) | §5.9.2 (below 1,000,000 ppb merged into `csReturn`'s entry) |
+| Tally's small parts (plan Decision 16, N12) | §5.9.2 (below 1,000,000 ppb paid to nobody: it stays in the pot) |
 | `inactiveSince` in Registry's relayer getter (relayer plan) | §5.8 |
 | Leftover `Allocation`; §3.3 numbering; references to the legacy README | §5.4, §7.10; §3.3 items 26–30; header, §5, §5.2, §15 |
 

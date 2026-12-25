@@ -18,7 +18,8 @@
      * member, share = floor(10^9 / eligible) parts per 10^9 (the remainder belongs to nobody and joins Exchange's next pot, it
      * is never redistributed): the owner's share (the ownerShare in force when the epoch ended) and the rounding of the payees' split go to the
      * csReturn of the member's RelayerStatus, the rest pro rata to its payees (floor of the exact product), a payee part below
-     * 10^6 merged into csReturn's; summed per wallet into a sorted plan; C) one Payout part of at most 64 wallets per update
+     * 10^6 to nobody (it stays in the pot), and all of the rest stays there for a member with no Payees list; summed per
+     * wallet into a sorted plan; C) one Payout part of at most 64 wallets per update
      * (the `payouts` source end); D) the low-participation wish (done below 50 % over this and the previous closed epoch) and
      * the epoch is closed.
      *
@@ -217,10 +218,12 @@
 
         /**
          * The split of one relayer's share (parts per 10^9, exact integers): result[0] is what csReturn gets (the owner's share
-         * ownerPpm / 10^6 of share, the rounding of the payees' split, every payee part below MIN_PPB), result[1 + j] payee j's
-         * floor(rest * amount_j / sum of amounts); the parts add up to share.
+         * ownerPpm / 10^6 of share and the rounding of the payees' split), result[1 + j] payee j's floor(rest * amount_j / sum
+         * of amounts), or 0 when that is below MIN_PPB: such a part is paid to nobody and stays in Exchange's pot (review F2
+         * M-2), so the parts add up to share less those. A member with no Payees list (`listed` false; an empty list is a
+         * list) gets the owner's share only and the rest stays in the pot too (review F3-2).
          */
-        static long[] split(long share, long ownerPpm, long[] amounts) {
+        static long[] split(long share, long ownerPpm, long[] amounts, boolean listed) {
             long[] r = new long[amounts.length + 1];
             long rest = share - share * ownerPpm / 1_000_000L;
             r[0] = share - rest;
@@ -228,14 +231,15 @@
             for (long a : amounts) {
                 sum += a;
             }
-            long given = 0L;
+            // F3-2, not confirmed by the owner yet: to take the rule out, start `exact` at 0 whatever `listed` is
+            long exact = listed ? 0L : rest;
             for (int j = 0; j < amounts.length; j++) {
                 long p = java.math.BigInteger.valueOf(rest).multiply(java.math.BigInteger.valueOf(amounts[j]))
                         .divide(java.math.BigInteger.valueOf(sum)).longValue();
+                exact += p;
                 r[j + 1] = p >= MIN_PPB ? p : 0L;
-                given += r[j + 1];
             }
-            r[0] += rest - given;
+            r[0] += rest - exact;
             return r;
         }
 
@@ -352,7 +356,7 @@
                     for (int j = 0; j < c; j++) {
                         a[j] = Recs.getLong(pk, j * REC + 32);
                     }
-                    long[] r = split(share, owner, a);
+                    long[] r = split(share, owner, a, pk != null);
                     if (r[0] > 0L) {                                   // Exchange refuses a `:0` line for the whole part
                         add(mir.recs[s].csReturn, r[0]);
                     }

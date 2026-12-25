@@ -790,18 +790,24 @@ func PayoutParts(acc contracts.Accounting, in RewardInputs) ([]string, error) {
 		for _, p := range m.Payees {
 			total.Add(total, big.NewInt(p.WholeCS))
 		}
-		given := uint64(0)
+		// exact is what the payees' floors add up to: csReturn gets the owner's share and the rounding, a part below
+		// the floor is nobody's, and so is the whole rest of a member without a list (Accounting.split)
+		exact := uint64(0)
+		if !m.Listed && len(m.Payees) == 0 {
+			exact = rest
+		}
 		for _, p := range m.Payees {
 			if p.WholeCS < 1 {
 				return nil, errors.New("loops: a payee without an amount")
 			}
 			part := new(big.Int).Mul(new(big.Int).SetUint64(rest), big.NewInt(p.WholeCS))
-			if v := part.Div(part, total).Uint64(); v >= rwMinPayee {
+			v := part.Div(part, total).Uint64()
+			exact += v
+			if v >= rwMinPayee {
 				plan[p.Wallet] += v
-				given += v
 			}
 		}
-		if own := share - given; own > 0 {
+		if own := share - exact; own > 0 {
 			plan[m.CsReturn] += own
 		}
 	}

@@ -105,25 +105,36 @@ final class AccountingTest {
 
     // ---- the split: exact integers ----------------------------------------------------------------
 
-    static void testSplitIsExactAndMergesSmallParts() {
-        Check.eq(java.util.Arrays.toString(new long[] {125_000_000L}), java.util.Arrays.toString(CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[0])));
-        long[] p = CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[] {75, 25});   // owner 62.5M, rest 62.5M: 3 : 1
+    static void testSplitIsExactAndSmallPartsStayInThePot() {
+        Check.eq(java.util.Arrays.toString(new long[] {125_000_000L}),
+                java.util.Arrays.toString(CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[0], true)));
+        long[] p = CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[] {75, 25}, true);   // owner 62.5M, rest 62.5M: 3 : 1
         Check.eq(java.util.Arrays.toString(new long[] {62_500_000L, 46_875_000L, 15_625_000L}), java.util.Arrays.toString(p));
-        // a payee part below 1,000,000 ppb goes to csReturn
-        p = CsUsdcRewards.Accounting.split(100_000_000L, OWNER, new long[] {1_000_000L, 1});
+        // a payee part below 1,000,000 ppb goes to nobody: it stays in the pot, not at csReturn (review F2 M-2)
+        p = CsUsdcRewards.Accounting.split(100_000_000L, OWNER, new long[] {1_000_000L, 1}, true);
         Check.eq(49_999_950L, p[1]);                                               // 50,000,000 x 1,000,000 / 1,000,001
-        Check.eq(0L, p[2]);                                                        // 49 ppb: merged into csReturn
-        Check.eq(50_000_050L, p[0]);
-        Check.eq(100_000_000L, p[0] + p[1] + p[2]);
+        Check.eq(0L, p[2]);                                                        // 49 ppb: nobody's
+        Check.eq(50_000_001L, p[0]);                                               // the owner's half and the rounding (1)
+        Check.eq(100_000_000L - 49L, p[0] + p[1] + p[2]);
         // the rounding of the payees' split goes to csReturn
-        p = CsUsdcRewards.Accounting.split(10_000_000L, OWNER, new long[] {1, 1, 1});
+        p = CsUsdcRewards.Accounting.split(10_000_000L, OWNER, new long[] {1, 1, 1}, true);
         Check.eq(10_000_000L, p[0] + p[1] + p[2] + p[3]);
         Check.eq(1_666_666L, p[1]);
         Check.eq(5_000_002L, p[0]);
+        // sixteen equal payees of a small share: every part is below the floor, the operator gets its share and nothing more
+        long[] eq = new long[16];
+        java.util.Arrays.fill(eq, 1_000L);
+        p = CsUsdcRewards.Accounting.split(PPB / 32, OWNER, eq, true);              // 31,250,000: rest 15,625,000, 976,562 each
+        Check.eq(15_625_000L + 8L, p[0]);                                          // 15,625,000 - 16 x 976,562 = 8 of rounding
+        for (int i = 1; i <= 16; i++) {
+            Check.eq(0L, p[i]);
+        }
+        p = CsUsdcRewards.Accounting.split(PPB / 13, 800_000L, eq, true);           // at 0.8 the floor bites from 13 eligible
+        Check.eq(61_538_460L + 8L, p[0]);                                          // rest 15,384,616 = 16 x 961,538 + 8
         // the widest amounts: 16 payees of 10^12 whole CS and a share of 10^9: no overflow, the sum is the share
         long[] big = new long[16];
         java.util.Arrays.fill(big, 1_000_000_000_000L);
-        p = CsUsdcRewards.Accounting.split(PPB, 500_000L, big);
+        p = CsUsdcRewards.Accounting.split(PPB, 500_000L, big, true);
         long sum = 0;
         for (long x : p) {
             sum += x;
@@ -133,26 +144,52 @@ final class AccountingTest {
         Check.eq(31_250_000L, p[16]);
     }
 
-    static void testSplitSumsToTheShareForManyShapes() {
+    /** A member without a Payees list is paid its ownerShare only; an empty list is a list (review F3-2). */
+    static void testMemberWithoutAListIsPaidItsOwnerShareOnly() {
+        Check.eq("[62500000]", java.util.Arrays.toString(CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[0], false)));
+        Check.eq("[100000000]", java.util.Arrays.toString(CsUsdcRewards.Accounting.split(125_000_000L, 800_000L, new long[0], false)));
+        Check.eq("[125000000]", java.util.Arrays.toString(CsUsdcRewards.Accounting.split(125_000_000L, OWNER, new long[0], true)));
+        // at the close: member 0 sent a list, member 1 an empty one, member 2 none
+        CsUsdcRewards.Accounting a = full(3);
+        CsUsdcRewards.Members m = members(3);
+        a.payees(payees(0, 0, wallet(6, 1) + ":5"), 1, m);
+        a.payees(payees(0, 1, ""), 1, m);
+        Check.isTrue(a.close(0, NOW, T0, mirror(3, T0), m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        Check.eq(166_666_666L, partOf(a, CsUsdcRewards.Enc.encode(Keys.key(3, 100))));
+        Check.eq(166_666_667L, partOf(a, wallet(6, 1)));
+        Check.eq(333_333_333L, partOf(a, CsUsdcRewards.Enc.encode(Keys.key(3, 101))));   // no delegators: the whole share
+        Check.eq(166_666_666L, partOf(a, CsUsdcRewards.Enc.encode(Keys.key(3, 102))));   // no list: the rest stays in the pot
+    }
+
+    /** The parts never exceed the share; what is missing is exactly the payee parts below the floor (and the rest of an unlisted member). */
+    static void testSplitNeverPaysMoreThanTheShare() {
         java.util.Random r = new java.util.Random(31);
         for (int k = 0; k < 2000; k++) {
             long share = 1 + (long) (r.nextDouble() * PPB);
             long owner = 500_000 + r.nextInt(300_001);
             int m = r.nextInt(17);
             long[] amounts = new long[m];
+            BigInteger total = BigInteger.ZERO;
             for (int i = 0; i < m; i++) {
                 amounts[i] = 1 + (long) (r.nextDouble() * 1_000_000_000_000L);
+                total = total.add(BigInteger.valueOf(amounts[i]));
             }
-            long[] p = CsUsdcRewards.Accounting.split(share, owner, amounts);
+            long[] p = CsUsdcRewards.Accounting.split(share, owner, amounts, true);
+            long rest = share - share * owner / 1_000_000L;
             BigInteger sum = BigInteger.ZERO;
-            for (long x : p) {
-                Check.isTrue(x >= 0);
-                sum = sum.add(BigInteger.valueOf(x));
+            BigInteger dropped = BigInteger.ZERO;
+            for (int i = 0; i < p.length; i++) {
+                Check.isTrue(p[i] >= 0);
+                sum = sum.add(BigInteger.valueOf(p[i]));
+                if (i > 0) {
+                    BigInteger exact = BigInteger.valueOf(rest).multiply(BigInteger.valueOf(amounts[i - 1])).divide(total);
+                    Check.isTrue(p[i] == 0 || p[i] >= CsUsdcRewards.Accounting.MIN_PPB);
+                    Check.isTrue(p[i] == 0 ? exact.longValue() < CsUsdcRewards.Accounting.MIN_PPB : exact.longValue() == p[i]);
+                    dropped = dropped.add(p[i] == 0 ? exact : BigInteger.ZERO);
+                }
             }
-            Check.eq(BigInteger.valueOf(share), sum);
-            for (int i = 1; i < p.length; i++) {
-                Check.isTrue(p[i] == 0 || p[i] >= CsUsdcRewards.Accounting.MIN_PPB);
-            }
+            Check.eq(BigInteger.valueOf(share), sum.add(dropped));
+            Check.eq(share - rest, CsUsdcRewards.Accounting.split(share, owner, new long[0], false)[0]);
         }
     }
 
@@ -354,17 +391,17 @@ final class AccountingTest {
         a.participate(participation(0, 5, payload(14, i -> new long[] {0, 0})), 1, m);
         CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
         Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, OWNER));
-        // eligible: all but member 2 and member 13: 12 members, 83,333,333 ppb each, no payees: all to csReturn
+        // eligible: all but member 2 and member 13: 12 members, 83,333,333 ppb each; no Payees list: the owner's half to csReturn
         Check.eq(12, a.eligibleCount);
         Check.eq(1L, out.count);
         String payout = a.payout(0, 0, BRIDGE);
         Check.isTrue(payout.contains("\"epoch\":0,\"part\":0"));
         long total = 0;
         for (String e : payoutPayload(a, 0, 0).split(",")) {
-            Check.eq(83_333_333L, Long.parseLong(e.substring(e.indexOf(':') + 1)));
-            total += 83_333_333L;
+            Check.eq(41_666_666L, Long.parseLong(e.substring(e.indexOf(':') + 1)));
+            total += 41_666_666L;
         }
-        Check.eq(12 * 83_333_333L, total);
+        Check.eq(12 * 41_666_666L, total);
         Check.isTrue(!payoutPayload(a, 0, 0).contains(CsUsdcRewards.Enc.encode(Keys.key(3, 102))));    // member 2's csReturn
         Check.isTrue(!payoutPayload(a, 0, 0).contains(CsUsdcRewards.Enc.encode(Keys.key(3, 113))));    // member 13's
     }
@@ -384,12 +421,12 @@ final class AccountingTest {
         CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
         Check.isTrue(a.close(0, NOW, T0, mir, members(14), budget(), out, BRIDGE, OWNER));
         Check.eq(12, a.eligibleCount);
-        // the unassigned rest is not redistributed: 12 x floor(1e9 / 12), the remainder is nobody's
+        // the unassigned rest is not redistributed: 12 x the owner's half of floor(1e9 / 12) (no lists), the remainder is nobody's
         long sum = 0;
         for (String e : payoutPayload(a, 0, 0).split(",")) {
             sum += Long.parseLong(e.substring(e.indexOf(':') + 1));
         }
-        Check.eq(12 * (PPB / 12), sum);
+        Check.eq(12 * (PPB / 12 / 2), sum);
     }
 
     static void testOwnerShareGoesToCsReturnFromTheStatusAndTheRestProRata() {
@@ -414,16 +451,16 @@ final class AccountingTest {
         Check.eq(166_666_666L + 1L, got.get(cs0));                                 // owner + the rounding of the payees (1)
         Check.eq(125_000_000L, got.get(big));
         Check.eq(41_666_666L, got.get(small));
-        Check.eq(333_333_333L, got.get(CsUsdcRewards.Enc.encode(Keys.key(3, 101))));
-        Check.eq(333_333_333L, got.get(CsUsdcRewards.Enc.encode(Keys.key(3, 102))));
+        Check.eq(166_666_666L, got.get(CsUsdcRewards.Enc.encode(Keys.key(3, 101))));   // no Payees list: the owner's share only
+        Check.eq(166_666_666L, got.get(CsUsdcRewards.Enc.encode(Keys.key(3, 102))));
         long sum = 0;
         for (long v : got.values()) {
             sum += v;
         }
-        Check.eq(999_999_999L, sum);
+        Check.eq(333_333_333L + 2 * 166_666_666L, sum);
     }
 
-    static void testSmallPartsMergeIntoCsReturn() {
+    static void testSmallPartsArePaidToNobody() {
         CsUsdcRewards.Accounting a = full(14);
         CsUsdcRewards.Mirror mir = mirror(14, T0);
         CsUsdcRewards.Members m = members(14);
@@ -503,7 +540,7 @@ final class AccountingTest {
         for (String e : payoutPayload(a, 0, 0).split(",")) {
             ownerPart += Long.parseLong(e.substring(e.indexOf(':') + 1));
         }
-        Check.eq(14 * (PPB / 14), ownerPart);
+        Check.eq(14 * (PPB / 14 / 2), ownerPart);                                  // the snapshot of 50 %, no lists
         Check.throwsPrefix("done", () -> a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, OWNER));
         Check.eq(1L, out.count);
         // without budget nothing changes at all

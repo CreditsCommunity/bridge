@@ -224,6 +224,17 @@ func TestTraceSourcesThatDiffer(t *testing.T) {
 	}
 }
 
+// One source that answers with a trace that cannot be read makes the transaction "not traced": that is an alarm.
+func TestTraceSourceWithAMalformedTraceIsAnAlarm(t *testing.T) {
+	good := traceSource{raw: root(calls(traceFrame("CALL", traceWrap, traceVault, "0x01")))}
+	bad := traceSource{raw: `{"calls": 7}`}
+	f, ok, alarms := ask2(t, tracer(false, good, good, bad))
+	hinted(t, f, ok)
+	if !slices.Equal(alarms, []string{AlarmTraceDisagree}) {
+		t.Fatal(alarms)
+	}
+}
+
 func TestTraceNeedsTwoSources(t *testing.T) {
 	one := traceSource{raw: root(calls(traceFrame("CALL", traceWrap, traceVault, "0x01")))}
 	for _, sources := range [][]Source{{noTracer{}, traceSource{err: ErrNoTrace}}, {one, noTracer{}}} {

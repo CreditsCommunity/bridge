@@ -329,6 +329,31 @@ func TestMinedNoncesAreForgotten(t *testing.T) {
 	}
 }
 
+// The update's own transaction is mined after the estimate was taken and before the nonces are read: no second
+// transaction is signed for it at the next nonce (it would revert, and cost its fee).
+func TestUpdateMinedBetweenTheEstimateAndTheNoncesIsNotSentAgain(t *testing.T) {
+	a, b := newVaultSource(t), newVaultSource(t)
+	final := uint64(7)
+	a.final, b.final = &final, &final
+	s, err := NewSubmitterWithLog([]Source{a, b}, testChainID, vaultAddr, testKey(t), NewMemorySentLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Submit(ctx, capUpdate); err != nil || len(a.sent) != 1 {
+		t.Fatal(err, len(a.sent))
+	}
+	applied := errors.New("execution reverted: nonce")
+	for _, v := range []*vaultSource{a, b} {
+		v.afterEst = func() { v.latest, v.nonce, v.estErr = 8, 8, applied } // each source its own, mu held
+	}
+	if _, err := s.Submit(ctx, capUpdate); err == nil {
+		t.Error("sent again")
+	}
+	if len(a.sent) != 1 || len(b.sent) != 1 {
+		t.Fatalf("%d and %d transactions sent for one update", len(a.sent), len(b.sent))
+	}
+}
+
 type failingLog struct{ SentLog }
 
 func (failingLog) Save(SentTx) error { return errors.New("disk full") }

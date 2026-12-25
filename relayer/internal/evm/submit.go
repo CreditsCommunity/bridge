@@ -556,6 +556,17 @@ func (s *submitter) sentRecords(finalized uint64, known bool) (out records, err 
 	return out, nil
 }
 
+// minedBefore reports a recorded transaction of the update id at a nonce below latest: that nonce has been mined.
+func (s *submitter) minedBefore(id [32]byte, latest uint64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all, err := s.log.Load()
+	if err != nil {
+		return false, fmt.Errorf("evm: sent log: %w", err)
+	}
+	return slices.ContainsFunc(all, func(t SentTx) bool { return t.ID == id && t.Nonce < latest }), nil
+}
+
 func (r records) at(nonce uint64) *SentTx {
 	for i := range r {
 		if r[i].Nonce == nonce {
@@ -668,6 +679,16 @@ func (s *submitter) submitOther(ctx context.Context, q request, pauses uint64) (
 	latest, pending, err := s.agreedNonces(ctx)
 	if err != nil {
 		return notSent(err)
+	}
+	// The estimate was taken before the nonces were read, and a slow source makes that long. If a nonce this update
+	// was sent at has been mined since, the estimate may be of the time before its own transaction: it is asked
+	// again, and fails when the update is applied, so that no second transaction is signed for it.
+	if mined, err := s.minedBefore(q.id, latest); err != nil {
+		return notSent(err)
+	} else if mined {
+		if q.gas, err = s.estimate(ctx, s.callMsg(q), q.kind); err != nil {
+			return notSent(err)
+		}
 	}
 	finalized, known := s.finalizedNonce(ctx)
 	var priceErr error

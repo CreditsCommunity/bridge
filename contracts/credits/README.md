@@ -276,7 +276,6 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
-| **`CsUsdcToken`** (pruned; second Fable review: a second migration skipped, `KEEP_FROM` 40,000) | fix/contracts-money | **88,608** | 26 | **90,549** (90,627 / 90,549) |
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
@@ -578,9 +577,7 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   entries exist (counting the entry the same transfer frees; `amount`, `limit`); a balance left below 0.01 goes to the
   dust with its allowances; `transferFrom` never leaves its owner 0 < rest < 0.01 (`amount`), and from = to moves
   nothing but spends the allowance (legacy); allowances 20 per owner, 512 in all, a new one only from an owner with a
-  balance (`state`). Mint orders (`credit`) and debits (`pay`) are exempt (N1). From `KEEP_FROM` = 40,000 holders on
-  (S1-4) a transfer or a burn that would leave its wallet between 0.01 and 1 csUSDC is refused `amount: send everything
-  or keep 1 csUSDC`, and a mint order or a debit of less than 1 csUSDC to a wallet without an entry goes to `buybackFund`. Balances, the supply and their sums
+  balance (`state`). Mint orders (`credit`) and debits (`pay`) are exempt (N1). Balances, the supply and their sums
   stay below 2^62 units (`amount`). **Holder-policy consequence** (Task 15 review note, tested in Task 18): a debit's
   payout below 0.01 (a kind-0 rest or a kind-1 maker's proceeds) to a wallet with no balance entry, e.g. one its own
   `toExchange` emptied, goes to `usdcDust`, like any balance left below 0.01; the wallet gets nothing.

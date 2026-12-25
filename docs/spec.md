@@ -813,9 +813,7 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    per wallet would need a table, and the window is first of all the bound of item 17, which is unchanged.
 42. **Holders beyond the cap and the node's executor.** `HOLDER_CAP` (22,000) stops transfers from opening new
    holders; mint orders and Exchange's debits are exempt (N1), so Token's state can grow beyond it, and a contract
-   executor needs memory in proportion. To make that growth dear, **from 40,000 holders on a wallet keeps at least
-   1 csUSDC or nothing** ([§5.5.2](#552-ledger), holder policy): each holder beyond 40,000 holds 1 csUSDC for as long as it stays, where one
-   below costs a cent. **Before Token reaches 50,000 holders, a node should run the community
+   executor needs memory in proportion. **Before Token reaches 50,000 holders, a node should run the community
    executor or give its executor more heap than the 768 MB of the node packages** (measured with margin on the
    stress runs of S1-4; relayers watch `holders` in Token's `getState`).
 
@@ -1302,13 +1300,7 @@ holder may receive any amount. A balance left below 0.01 csUSDC goes to `usdcDus
 removed. `transferFrom` refuses (`amount`) to leave the owner 0 < rest < 0.01. A new allowance needs an
 owner with a balance, and the owner's allowances go with its entry. Mints and applied debits are
 exempt (a mint or a payment never fails; each needs a real deposit or a real trade, known risk of
-[§3.3](#33-what-is-not-protected) item 16). **From 40,000 holders on (`KEEP_FROM`, S1-4) a wallet keeps at least 1 csUSDC or
-nothing:** a `transfer`, `transferFrom`, burn or `toExchange` that would leave its wallet a rest of 0.01 csUSDC or
-more and less than 1 is refused `amount: send everything or keep 1 csUSDC` (the way out is in the answer), and a
-mint order or an applied debit of less than 1 csUSDC to a wallet without an entry is not refused but goes to
-`buybackFund` (a deposit nets at least 1 csUSDC to a new holder, so this meets a maker's or a buyer's small
-remainder only). Below 40,000 holders nothing of this applies; `supply` = balances + dust + fund throughout
-([§3.3](#33-what-is-not-protected) item 42).
+[§3.3](#33-what-is-not-protected) item 16).
 
 **`EXCHANGE` account.** The key of 32 zero bytes holds the csUSDC in flight to and inside Exchange. No
 method accepts it as a `to`, `from`, spender or owner argument (`address`). It is **exempt from the 0.01 dust sweep
@@ -3771,7 +3763,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Appeal window | 30 days after the slash, in Bonds; automatic return 60 days after the appeal unless a two-thirds `uphold` (revision 9.7) | code | — |
 | Slash reserve use | `yes ≥ ceil(2N/3)` of active relayers; CS only | code | — |
 | Buyback slots | 1 hour; 168 slices per 7-day epoch from the genesis `t0`, moved by Token as credits; ≤ 25 fills per slice | code | — |
-| csUSDC holders (D24) | `MAX_HOLDERS` about 20,000, the value that keeps Token's worst-case state ≤ 1.2 MB, fixed by Token's state test (Q4, owner 2026-12-11; 14,000 in the single contract); new holder ≥ 1 csUSDC; balances below 0.01 to dust; from `KEEP_FROM` = 40,000 holders on a wallet keeps at least 1 csUSDC or nothing | code | — |
+| csUSDC holders (D24) | `MAX_HOLDERS` about 20,000, the value that keeps Token's worst-case state ≤ 1.2 MB, fixed by Token's state test (Q4, owner 2026-12-11; 14,000 in the single contract); new holder ≥ 1 csUSDC; balances below 0.01 to dust | code | — |
 | CS claims (Exchange) | 1,024, delivered to the claim's wallet (no return addresses in Exchange); a claim ≥ 0.001 CS is never dropped | code | — |
 | Bond deposits (Bonds) | 64 unbound; stale eviction after 7 days (Task 3) | code | — |
 | Certificate windows | 256 ids above each watermark; burn, credit and debit records kept 512 in full, with no roots since revision 9.6 (archives and replay); withdrawal records 256–511 with bucket roots of 256 folded every 1,024 (≤ 256 folds); no throttle (C1, N2, N4) | code | — |

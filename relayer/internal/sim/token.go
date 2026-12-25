@@ -20,7 +20,6 @@ import (
 const (
 	oneUsd           = 1_000_000
 	dustBelow        = 10_000
-	keepFrom         = 40_000 // from this many holders on a wallet keeps at least 1 csUSDC or nothing (S1-4)
 	delayThreshold   = 1_000_000_000
 	maxDeposit       = 1_000_000_000_000
 	maxOrderFee      = 2_000_000
@@ -187,15 +186,7 @@ func (t *tokenModel) put(k [32]byte, u int64) {
 	t.balances[k] = u
 }
 
-// pay adds u to k's balance; from keepFrom holders on, less than 1 csUSDC for a wallet without an entry goes to the
-// buybackFund.
-func (t *tokenModel) pay(k [32]byte, u int64) {
-	if u < oneUsd && t.of(k) < 0 && t.holders() >= keepFrom && k != exchangeAccount {
-		t.fund += u
-		return
-	}
-	t.put(k, max(0, t.of(k))+u)
-}
+func (t *tokenModel) pay(k [32]byte, u int64) { t.put(k, max(0, t.of(k))+u) }
 
 func (t *tokenModel) credit(k [32]byte, u int64) {
 	t.supply += u
@@ -226,9 +217,6 @@ func (t *tokenModel) burn(f [32]byte, u, fee int64) {
 	b := max(0, t.of(f))
 	if b < u {
 		throw("amount", "balance")
-	}
-	if rest := b - u; rest >= dustBelow && rest < oneUsd && t.holders() >= keepFrom {
-		throw("amount", "send everything or keep 1 csUSDC")
 	}
 	t.put(f, b-u)
 	t.fund += fee

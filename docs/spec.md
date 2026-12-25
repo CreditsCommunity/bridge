@@ -830,6 +830,8 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    two million balances. Filling it means leaving more than 20,000 csUSDC in balances of a cent and paying the fees of
    making them; once it is full nothing more is parked, nobody's money is touched, and rows grow again as before
    revision 9.19. Relayers alarm from 6,144 parkings on.
+   While its balance is parked a wallet counts as a new holder: a transfer to it needs at least 1 csUSDC, until a mint
+   order, a debit, `unpark` or such a transfer gives it a row again. Mint orders and debits always reach it.
 44. **Batches help large groups less** (revision 9.19). A call reads at most 64 signatures. `Burn` and `ExchangeCredit`
    need a majority, so a call takes 16 of them with 7 relayers, 7 with 16, 3 with 33 and one with 64: at 64 relayers
    withdrawals again go one a transaction. `T` never exceeds 7, so a call always takes at least 9 mints or mint orders.

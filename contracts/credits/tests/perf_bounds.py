@@ -656,5 +656,20 @@ def main(argv=None):
     return 0
 
 
+def leave(code):
+    """Ends the process with code. After an executor that exited at its start a thread of the harness still waits, and
+    sys.exit would wait for it (run 51763758427 stood 2 hours after its FAIL)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        rc = main()
+    except SystemExit:
+        raise
+    except BaseException:                                           # noqa: BLE001 - printed, exit 1
+        traceback.print_exc()
+        rc = 1
+    leave(rc)

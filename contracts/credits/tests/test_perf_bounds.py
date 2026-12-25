@@ -2,6 +2,7 @@
 check, and the exit conditions of a timed call (wrong answer, wrong refusal, slow call, state)."""
 import json
 import pathlib
+import subprocess
 import sys
 import types
 
@@ -265,3 +266,11 @@ def test_matrix_missing_builder_fails(tmp_path):
     (tmp_path / "tests" / "bounds" / "gov.py").write_text("state_target = 1\n")
     assert bmx.missing_builders(tmp_path) == ["CsUsdcToken"]
     assert bmx.missing_builders() == []             # the repository today: no non-test contract yet
+
+
+def test_a_waiting_thread_does_not_keep_the_process():
+    code = ("import sys, threading; sys.path.insert(0, sys.argv[1]); import perf_bounds as p; "
+            "threading.Thread(target=threading.Event().wait).start(); print('FAIL'); p.leave(1)")
+    r = subprocess.run([sys.executable, "-c", code, str(HERE)],
+                       capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout) == (1, "FAIL\n")

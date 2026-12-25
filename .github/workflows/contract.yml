@@ -466,6 +466,7 @@ jobs:
       # heaviest once with -Xint (notes only); exit 1 on a call > 1 s, a state > 1,638,400 B, a differing
       # trace step or a call that did not take its path
       - name: Maximum state, timings and parity
+        timeout-minutes: 90
         run: |
           python3 contracts/credits/tests/perf_bounds.py --contract ${{ matrix.contract }} --node node \
             --jar official="$OFFICIAL_JAR" --jar community="$COMMUNITY_JAR" --jdk "$PROBE_JDK" \

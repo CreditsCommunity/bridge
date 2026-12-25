@@ -1052,19 +1052,30 @@ type rwSliceState struct {
 
 // SliceStep calls Token's register(), which runs its lazy updates, in each hour slot that no call has taken yet (plan
 // Decision 18): after a random delay of 0-120 s, at most once a slot (a lost call again, at most 3 times), and never
-// while Token is paused.
+// while Token is paused. A paused Token takes no slot, but its snapshot of the hour is still needed (a replay of its
+// records is confirmed only by a snapshot of a later hour): then the call is made in an hour that has no snapshot.
 func SliceStep(ctx context.Context, e *Env) error {
 	now, t0, cur, ok := e.rewardsClock()
-	if !ok || e.Ten.Token == nil || !e.memberOf(cert.TargetToken) || e.View.TokenPause.Kind != 0 {
+	if !ok || e.Ten.Token == nil || !e.memberOf(cert.TargetToken) {
 		return nil
-	}
-	got, err := e.Ten.Token.Epoch(ctx)
-	if err != nil {
-		return fmt.Errorf("loops: epoch of Token: %w", err)
 	}
 	slot := period.Slot(now, t0)
-	if got.Epoch == cur && got.Slot >= 0 && uint64(got.Slot) == slot {
-		return nil
+	if e.View.TokenPause.Kind != 0 {
+		snaps, err := e.Ten.Token.Snapshot(ctx)
+		if err != nil {
+			return fmt.Errorf("loops: snapshot of Token: %w", err)
+		}
+		if len(snaps) > 0 && snaps[len(snaps)-1].Period >= uint64(now)/3_600_000 {
+			return nil
+		}
+	} else {
+		got, err := e.Ten.Token.Epoch(ctx)
+		if err != nil {
+			return fmt.Errorf("loops: epoch of Token: %w", err)
+		}
+		if got.Epoch == cur && got.Slot >= 0 && uint64(got.Slot) == slot {
+			return nil
+		}
 	}
 	var st rwSliceState
 	if err := e.loadState(rwSliceReport, &st); err != nil {
@@ -1085,7 +1096,7 @@ func SliceStep(ctx context.Context, e *Env) error {
 	if err := e.saveState(rwSliceReport, st); err != nil {
 		return err
 	}
-	err = e.Ten.Token.Register(ctx)
+	err := e.Ten.Token.Register(ctx)
 	switch {
 	case err == nil:
 		st.Landed = true

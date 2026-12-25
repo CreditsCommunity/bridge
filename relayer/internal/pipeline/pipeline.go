@@ -234,6 +234,7 @@ type Pipeline struct {
 	// reads are the values the running SubmitStep read for ready; nil outside a step.
 	reads       map[string]keptRead
 	resume      pair
+	resumeFront pair // the same among the superseding ones, read before the rest
 	behindSince int64
 }
 

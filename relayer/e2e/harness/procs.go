@@ -33,6 +33,8 @@ func run(ctx context.Context, user string, env []string, stdin []byte, argv ...s
 	cmd := as(ctx, user, env, argv...)
 	var out, errs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errs
+	// killed at ctx's end, sudo leaves the program, which holds the output: it is not waited for
+	cmd.WaitDelay = time.Second
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

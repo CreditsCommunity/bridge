@@ -319,6 +319,9 @@ func (e *Env) startNode(ctx context.Context) error {
 		"--port", strconv.Itoa(port), "--jar", "community=" + e.opts.jar, "--jdk", e.opts.jdk,
 		"--block-ms", strconv.Itoa(e.opts.blockMs), "--fund", master.B58() + "=100000000",
 		"--work", filepath.Join(e.Work, "node"), "--clock-offset", filepath.Join(e.Work, nodeClock)}
+	if v := os.Getenv("E2E_METER"); v != "" {
+		argv = append(argv, "--meter", v)
+	}
 	for i := range e.Relayers {
 		f := e.newFounder(i)
 		if e.opts.users != nil {
@@ -686,6 +689,7 @@ func (e *Env) StartRelayer(i int, faults, binary string) error {
 		f.binary = binary
 	}
 	env := []string{"SSL_CERT_FILE=" + e.caPEM, "RELAYER_FAULTS=" + faults,
+		"RELAYER_METER=" + os.Getenv("E2E_METER"),
 		"RELAYER_CLOCK_OFFSET_FILE=" + filepath.Join(e.Work, relayerClock)}
 	p, err := start(f.user, env, filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)), "relayer running",
 		filepath.Join(e.opts.bin, f.binary), "run", "-config", f.conf)

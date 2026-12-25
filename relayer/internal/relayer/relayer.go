@@ -39,6 +39,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -779,7 +780,9 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 		if r.d.OnStep != nil {
 			r.d.OnStep(t.name)
 		}
-		o.err = t.run(sctx)
+		mctx, end := meter.In(sctx, t.name)
+		o.err = t.run(mctx)
+		end()
 		if t.env != nil {
 			o.alarms = slices.Clone(t.env.Alarms)
 		}
@@ -845,6 +848,7 @@ func (r *Relayer) probe() error {
 func (r *Relayer) Cycle(ctx context.Context) error {
 	r.cycle.Lock()
 	defer r.cycle.Unlock()
+	defer meter.Since("(cycle)", time.Now())
 	if r.closed {
 		return errors.New("relayer: closed")
 	}

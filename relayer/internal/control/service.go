@@ -21,6 +21,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
@@ -115,17 +116,31 @@ func (u *unread) note(what string, err error) bool {
 
 // Status implements API.
 func (s *Service) Status(ctx context.Context) (Status, error) {
-	e, err := s.env()
+	var e *loops.Env
+	var bond *BondStatus
+	var failed unread
+	ctx, end := meter.In(ctx, "(status)")
+	defer end()
+	asked := time.Now()
+	// The bond is read here and not where it is shown: reading whether a BondClear is due keeps what it read in the
+	// store, as the step that signs it does, so no cycle may run meanwhile; and a status waits for the end of a cycle
+	// once. A second wait, after the readings below, was a whole cycle whenever these took longer than the pause
+	// between two cycles, on a slow node at nearly every status.
+	err := s.host.Locked(func() error {
+		meter.Since("(status waits)", asked)
+		e = s.host.ControlEnv()
+		bond = s.bondStatus(ctx, e, &failed)
+		return nil
+	})
 	if err != nil {
 		return Status{}, err
 	}
-	out := Status{Watchdog: "unknown", Alarms: s.host.Alarms(), LastCycleMs: e.View.NowMs, Waits: e.Waits}
+	out := Status{Watchdog: "unknown", Alarms: s.host.Alarms(), LastCycleMs: e.View.NowMs, Waits: e.Waits, Bond: bond}
 	if h := s.host.Wallet(); h != nil {
 		if until, held := h.Held(); held {
 			out.WalletHeldUntilMs = until.UnixMilli()
 		}
 	}
-	var failed unread
 	out.Bootstrap, err = loops.BootstrapWaiting(e)
 	failed.note("bootstrap", err)
 	switch {
@@ -209,10 +224,6 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		t := cert.ThresholdsOf(len(cs.Members))
 		out.Sets = append(out.Sets, SetStatus{target.String(), cs.Nonce, t.N, t.T, t.U})
 	}
-	// reading whether a BondClear is due keeps what it read in the store, as the step that signs it does
-	if err := s.host.Locked(func() error { s.bondStatus(ctx, e, &out, &failed); return nil }); err != nil {
-		return Status{}, err
-	}
 	s.pauseStatus(ctx, e, &out, &failed)
 	s.participation(ctx, e, &out, &failed)
 	if e.Ten.Mint != nil {
@@ -239,13 +250,13 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	return out, nil
 }
 
-func (s *Service) bondStatus(ctx context.Context, e *loops.Env, out *Status, failed *unread) {
+func (s *Service) bondStatus(ctx context.Context, e *loops.Env, failed *unread) *BondStatus {
 	if e.Ten.Bonds == nil {
-		return
+		return nil
 	}
 	b, ok, err := e.Ten.Bonds.Bond(ctx, e.Self.NodeWallet)
 	if !failed.note("Bonds", err) || !ok {
-		return
+		return nil
 	}
 	st := &BondStatus{BondCS: b.BondCS.String(), Locked: b.Locked, ExitAtMs: b.ExitAtMs,
 		RemovedFromVaultAtMs: b.RemovedFromVaultAt, ClearedExitNonce: b.ClearedExitNonce,
@@ -270,7 +281,7 @@ func (s *Service) bondStatus(ctx context.Context, e *loops.Env, out *Status, fai
 			st.Clear, st.ClearWhy = "blocked", why
 		}
 	}
-	out.Bond = st
+	return st
 }
 
 func (s *Service) pauseStatus(ctx context.Context, e *loops.Env, out *Status, failed *unread) {

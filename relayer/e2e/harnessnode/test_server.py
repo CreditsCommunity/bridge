@@ -8,6 +8,7 @@ of a CreditsCommunity/node checkout ($CREDITS_NODE, or node/ at the repository r
 need an executor: HARNESS_JAR=contract-executor.jar HARNESS_JDK=JDK_DIR. Without them they are skipped; with
 HARNESS_REQUIRE_EXECUTOR=1 (CI) a missing one is a failure.
 """
+import json
 import os
 import pathlib
 import socket
@@ -27,6 +28,7 @@ sys.path.insert(0, str(CREDITS / "tools"))
 import deploy_tx  # noqa: E402
 
 import blocks  # noqa: E402
+import meter  # noqa: E402
 import server  # noqa: E402
 
 CS = 10 ** 18
@@ -697,3 +699,26 @@ def test_deploy10_names_this_hosts_mainnet_node(monkeypatch):
     with pytest.raises(SystemExit) as e:                                 # refused by the address alone: no connection
         deploy10().check_api("172.17.0.2:9090")
     assert "172.17.0.2" in str(e.value.code) and "mainnet node" in str(e.value.code)
+
+
+# ---- the meter (server.py --meter) ------------------------------------------------------------------------------------
+def test_meter_measures_getters_on_the_state_of_then_and_of_now(chain):
+    m = meter.Meter(chain.engine, freeze_s=0)
+    chain.engine = m
+    h = server.Handler(chain)
+    m.watch(chain, h, 3600)
+    address = make_contract(chain)
+    h.TransactionFlow(getter(MASTER, address, "get"))
+    name = f"{meter.short(address)} get"
+    assert set(m.window(chain, 60)["probe_then_now_ms"]) == {name}
+    assert run(chain, call(MASTER, address, chain.last_inner(MASTER.pk) + 1, "inc")).code == 0
+    seen, get = [], m._engine.get
+    m._engine.get = lambda *a: seen.append(a[3]) or get(*a)
+    h.TransactionFlow(getter(MASTER, address, "get"))
+    h.SyncStateGet()
+    w = m.window(chain, 60)
+    assert seen == [b"\x01", b"\x00", b"\x01"]                 # the call's, then the probe's: the kept state and the present
+    assert w["gets"] == 1 and w["took"]["get " + name][0] == 1 and w["took"]["api SyncStateGet"][0] == 1
+    assert w["states"] == {meter.short(address): 1} and w["lists"]["blocks"] == chain.head() + 1
+    json.dumps(w)
+    assert m.window(chain, 60)["gets"] == 0

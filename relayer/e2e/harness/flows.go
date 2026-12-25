@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -50,7 +51,7 @@ func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error
 			return err
 		}
 		total -= d
-		if err := e.cycled(ctx); err != nil {
+		if err := e.cycled(ctx, cycledWait); err != nil {
 			return err
 		}
 		select {
@@ -62,41 +63,69 @@ func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error
 	return nil
 }
 
-// cycled waits, at most 2 minutes, until each running relayer has ended a second cycle of after now. One that does not
-// is logged and left: what the scenario waits for says whether it mattered.
-func (e *Env) cycled(ctx context.Context) error {
+// cycledWait is how long Live waits for the relayers' cycles after a jump.
+const cycledWait = 2 * time.Minute
+
+// cycled waits, at most limit, until each running relayer has ended a second cycle of after now. One that does not
+// is logged and left: what the scenario waits for says whether it mattered. All are asked at the same time: a relayer
+// answers its status between two cycles, and one after the other the limit left most of them unasked. The limit ends
+// the answer that is waited for too.
+func (e *Env) cycled(ctx context.Context, limit time.Duration) error {
 	since := e.Now().UnixMilli()
-	first := map[int]int64{}
-	done := map[int]bool{}
-	err := e.wait(ctx, 2*time.Minute, "the relayers to run a cycle", func() (bool, error) {
-		all := true
-		for i, p := range e.Relayers {
-			if done[i] || p == nil || !p.Running() {
-				continue
-			}
-			var status control.Status
-			out, err := e.Ctl(ctx, i, "status")
-			if err == nil {
-				err = json.Unmarshal(out, &status)
-			}
-			switch {
-			case err != nil || status.LastCycleMs < since:
-				all = false
-			case first[i] == 0:
-				first[i], all = status.LastCycleMs, false
-			case status.LastCycleMs == first[i]:
-				all = false
-			default:
-				done[i] = true
-			}
+	e.log("waiting for the relayers to run a cycle")
+	round, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	done := make([]bool, len(e.Relayers))
+	took := make([]string, len(e.Relayers)) // how long each status took: the limit hides it from the length of a jump
+	var wg sync.WaitGroup
+	for i, p := range e.Relayers {
+		if p == nil {
+			continue
 		}
-		return all, nil
-	})
-	if err != nil && ctx.Err() == nil {
-		e.log("%v", err)
-		return nil
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			took[i] = fmt.Sprintf("r%d", i+1)
+			for first := int64(0); p.Running() && !done[i]; {
+				var status control.Status
+				asked := time.Now()
+				out, err := e.Ctl(round, i, "status")
+				if round.Err() != nil {
+					took[i] += fmt.Sprintf(" >%.0fs", time.Since(asked).Seconds())
+					return
+				}
+				took[i] += fmt.Sprintf(" %.0fs", time.Since(asked).Seconds())
+				if err == nil {
+					err = json.Unmarshal(out, &status)
+				}
+				switch {
+				case err != nil || status.LastCycleMs < since:
+				case first == 0:
+					first = status.LastCycleMs
+				case status.LastCycleMs != first:
+					done[i] = true
+					return
+				}
+				select {
+				case <-round.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+		}()
 	}
-	return err
+	wg.Wait()
+	n := 0
+	for i, p := range e.Relayers {
+		if p != nil && !p.Running() {
+			return fmt.Errorf("relayer %d exited: %v (see logs/r%d.log)", i+1, p.err, i+1)
+		}
+		if done[i] {
+			n++
+		}
+	}
+	e.log("%d of %d relayers ran two cycles; each status took: %s", n, len(e.Relayers), strings.Join(took, ", "))
+	return ctx.Err()
 }
 
 // Published lists, by type and key, the certificates the relayers have published.

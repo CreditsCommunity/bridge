@@ -508,6 +508,8 @@ jobs:
         env:
           SUITE: ${{ inputs.e2e }}
           EXECUTOR: ${{ matrix.executor }}
+          # what each step, read and getter took, minute by minute (relayer/internal/meter, e2e/harnessnode/meter.py)
+          E2E_METER: ${{ inputs.e2e == 'epoch' && '60' || '' }}
         run: |
           jar="$COMMUNITY_JAR"
           [ "$EXECUTOR" = official ] && jar="$OFFICIAL_JAR"

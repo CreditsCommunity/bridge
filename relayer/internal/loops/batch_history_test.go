@@ -64,7 +64,7 @@ func (c *cluster) closeEpoch0(t *testing.T, id uint64) string {
 func (c *cluster) rederived(t *testing.T) string {
 	t.Helper()
 	e := c.Envs[0]
-	for range 3 {
+	for range 60 {
 		e.run(t, participate)
 		if p, ok := c.signed(t, 0, cert.Participation, "0:9"); ok {
 			return p

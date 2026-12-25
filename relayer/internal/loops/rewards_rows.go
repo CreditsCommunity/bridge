@@ -16,6 +16,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -27,6 +28,9 @@ const (
 	rwCloseAccountingCall
 	rwMintMethod
 	rwReportMethod
+	// the calls of several certificates (spec 5.4); each entry that took effect is applied as the single call is
+	rwMintBatch
+	rwReportBatch
 )
 
 // The bounds of what is kept of a call: above the largest a contract accepts.
@@ -62,6 +66,10 @@ type rwCall struct {
 	Type, Fields, Payload string      `json:",omitempty"`
 	Epoch                 uint64      `json:",omitempty"` // of closeAccounting
 	Args                  *rwMintArgs `json:",omitempty"`
+	// Batch are the entries of mintMany and reportMany, nil where one cannot be read; Lines is what the call
+	// returned, one line an entry, from its state row.
+	Batch []*rwMintArgs `json:",omitempty"`
+	Lines string        `json:",omitempty"`
 }
 
 // rwAnchor names the last row read; the method only by its hash.
@@ -107,10 +115,59 @@ func parseCall(r credits.ContractTx, t cert.Target) (rwCall, bool) {
 		if r.Method == "reportMintSigs" {
 			c.Method = rwReportMethod
 		}
+	case (r.Method == "mintMany" || r.Method == "reportMany") && t == cert.TargetMint:
+		entries := contracts.CallEntries(t, r, "")
+		if len(entries) == 0 {
+			return c, false
+		}
+		c.Method = rwMintBatch
+		if r.Method == "reportMany" {
+			c.Method = rwReportBatch
+		}
+		for _, x := range entries {
+			c.Batch = append(c.Batch, entryArgs(x))
+		}
 	default:
 		return c, false
 	}
 	return c, true
+}
+
+// entryArgs are what is kept of an entry of mintMany or reportMany; nil if it is not what a successful call can have.
+func entryArgs(x contracts.CallEntry) *rwMintArgs {
+	f, err := cert.Parse(cert.Mint, x.Fields, "")
+	sigs, ok := readSigs(x.Sigs)
+	if err != nil || !ok {
+		return nil
+	}
+	return &rwMintArgs{ID: fieldU64(f, 0), Sigs: sigs, Valued: true, To: fieldWord(f, 1), Tx: fieldWord(f, 4),
+		Amount: int64(fieldU64(f, 2)), Price: int64(fieldU64(f, 3))}
+}
+
+// batch reports that c is a call of several entries.
+func (c rwCall) batch() bool { return c.Method == rwMintBatch || c.Method == rwReportBatch }
+
+// entries are the calls a successful batch c stands for: a mint for each entry answered applied, a report for each
+// recorded one. ok is false when the answer does not tell them.
+func (c rwCall) entries() (out []rwCall, ok bool) {
+	lines := strings.Split(c.Lines, "\n")
+	if c.Lines == "" || len(lines) != len(c.Batch) {
+		return nil, false
+	}
+	for i, line := range lines {
+		one := rwCall{ID: c.ID, StateTx: c.StateTx, TimeMs: c.TimeMs, State: c.State, Args: c.Batch[i]}
+		one.Method, one.Answer = rwMintMethod, answerOf(line)
+		if c.Method == rwReportBatch {
+			one.Method = rwReportMethod
+			if _, joined := one.Answer.joined(); !joined {
+				continue
+			}
+		} else if one.Answer != rwApplied {
+			continue
+		}
+		out = append(out, one)
+	}
+	return out, true
 }
 
 // replayed reports that the replay of contract t uses a relayed certificate of type ty.

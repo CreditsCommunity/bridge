@@ -53,6 +53,9 @@ func (s *rwState) settle(row credits.ContractTx) {
 		if row.Success {
 			o.State = credits.StateSuccess
 		}
+		if o.batch() {
+			o.Lines = row.Return
+		}
 	}
 }
 

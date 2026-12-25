@@ -259,6 +259,8 @@ type Env struct {
 	Limit func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// mintOffset is where a search of Mint's history that ran out of pages goes on.
 	mintOffset int64
+	// mintAnswers are what that search read of state rows whose calls it has still to reach.
+	mintAnswers map[credits.TxID]string
 	// signedPerRun is signedPerRun unless a test lowers it.
 	signedPerRun int
 }

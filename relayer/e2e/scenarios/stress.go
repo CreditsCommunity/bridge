@@ -20,6 +20,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -619,33 +620,33 @@ func spreadOf(took []float64, landed []int64) (out spread) {
 	return out
 }
 
-// hopOf is the type of certificate a successful call of a contract applied and its key: "" for any other row.
-func hopOf(t credits.ContractTx) (kind, key string) {
-	text := func(i int) string {
-		if i < len(t.Params) && t.Params[i] != nil && t.Params[i].VString != nil {
-			return *t.Params[i].VString
-		}
-		return ""
+// hop is a certificate a call carried, by its type and key.
+type hop struct{ kind, key string }
+
+// hopsOf are the certificates a call of a contract carried, one for each entry of a batch: with applied only those
+// that took effect, given what the call returned.
+func hopsOf(t credits.ContractTx, answer string, applied bool) (out []hop) {
+	// the target only tells mint and its kin apart from another contract's method of the name: these rows are Mint's
+	// or have no such method
+	entries := contracts.CallEntries(cert.TargetMint, t, answer)
+	if applied {
+		entries = contracts.AppliedEntries(cert.TargetMint, t, answer)
 	}
-	switch t.Method {
-	case "mint":
-		if len(t.Params) > 0 && t.Params[0] != nil && t.Params[0].VLong != nil {
-			return "Mint", strconv.FormatInt(*t.Params[0].VLong, 10)
+	for _, e := range entries {
+		if !e.Report {
+			out = append(out, hop{e.Type.Name(), e.ID})
 		}
-	case "relay":
-		key, _, _ = strings.Cut(text(1), "|")
-		return text(0), key
 	}
-	return "", ""
+	return out
 }
 
 // landed is when each certificate took effect, by type and key. A second success of one key is an error: that is a
 // payment made twice.
 func landed(rows []credits.ContractTx) (map[string]map[string]int64, error) {
-	states := map[credits.TxID]int64{}
+	states, answers := map[credits.TxID]int64{}, map[credits.TxID]string{}
 	for _, t := range rows {
 		if t.Kind == credits.KindState {
-			states[t.ID] = t.TimeMs
+			states[t.ID], answers[t.StartTx] = t.TimeMs, t.Return
 		}
 	}
 	out := map[string]map[string]int64{}
@@ -653,23 +654,24 @@ func landed(rows []credits.ContractTx) (map[string]map[string]int64, error) {
 		if !t.Succeeded() {
 			continue
 		}
-		kind, key := hopOf(t)
-		switch kind {
-		case "Mint", "MintOrder", "Burn", "ExchangeCredit":
-		default:
-			continue
+		for _, h := range hopsOf(t, answers[t.ID], true) {
+			switch h.kind {
+			case "Mint", "MintOrder", "Burn", "ExchangeCredit":
+			default:
+				continue
+			}
+			at, ok := states[t.StateTx]
+			if !ok {
+				at = t.TimeMs
+			}
+			if _, twice := out[h.kind][h.key]; twice {
+				return nil, fmt.Errorf("%s %s was applied twice", h.kind, h.key)
+			}
+			if out[h.kind] == nil {
+				out[h.kind] = map[string]int64{}
+			}
+			out[h.kind][h.key] = at
 		}
-		at, ok := states[t.StateTx]
-		if !ok {
-			at = t.TimeMs
-		}
-		if _, twice := out[kind][key]; twice {
-			return nil, fmt.Errorf("%s %s was applied twice", kind, key)
-		}
-		if out[kind] == nil {
-			out[kind] = map[string]int64{}
-		}
-		out[kind][key] = at
 	}
 	return out, nil
 }
@@ -700,9 +702,10 @@ func (s *stress) delays(ctx context.Context, fact map[string]any, from time.Time
 			if t.Kind != credits.KindCall || !members[t.Source] {
 				continue
 			}
-			kind, _ := hopOf(t)
-			if kind == "" {
-				kind = t.Method
+			// the calls are counted, a batch once, by the type of its certificates
+			kind := t.Method
+			if h := hopsOf(t, "", false); len(h) > 0 {
+				kind = h[0].kind
 			}
 			calls[kind]++
 			if t.State == credits.StateFailed {

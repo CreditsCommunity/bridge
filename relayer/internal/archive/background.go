@@ -336,8 +336,19 @@ func (a *Archive) finalize(hashes map[int64][]byte) error {
 func (a *Archive) late() {
 	for src, since := range a.wanted {
 		if waited := a.o.Now().Sub(since); waited > a.o.SLA {
-			a.raise(AlarmReplayLate, false, fmt.Sprintf("%s: waiting for a replay of %s for %s", src,
-				contractNames[targets[src]], waited.Round(time.Second)))
+			details := fmt.Sprintf("%s: waiting for a replay of %s for %s", src, contractNames[targets[src]],
+				waited.Round(time.Second))
+			// the cause: which records, and what the last replay of them ended with
+			if j := a.jobs[targets[src]]; j != nil && j.src == src {
+				details += fmt.Sprintf("; records %d to %d have left the contract and are not archived", j.from, j.to)
+				switch {
+				case !j.over:
+					details += "; a replay is running"
+				case j.err != nil:
+					details += "; the last replay ended with: " + j.err.Error()
+				}
+			}
+			a.raise(AlarmReplayLate, false, details)
 		}
 	}
 }

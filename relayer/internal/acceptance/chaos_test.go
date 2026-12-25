@@ -254,6 +254,11 @@ type flakySubmitter struct {
 }
 
 func (s flakySubmitter) Submit(ctx context.Context, u evm.SignedUpdate) (common.Hash, error) {
+	if s.h.holds(u.Kind) {
+		err := errors.New("chaos: the update is held back")
+		s.h.sent(s.p.x.i, u.Kind, err)
+		return common.Hash{}, err
+	}
 	if err := s.p.call("submitter", "Submit", u.Kind); err != nil {
 		s.h.sent(s.p.x.i, u.Kind, err)
 		return common.Hash{}, err
@@ -324,6 +329,8 @@ type chaos struct {
 	qmu    sync.Mutex
 	late   []lateQueue
 	unsent map[int]waitingSend
+	// holding is the round until which updates of heldKind are not taken
+	holding int
 }
 
 func newChaos(t *testing.T, seed int64, o options) *chaos {
@@ -904,7 +911,7 @@ func TestChaos(t *testing.T) {
 			}
 			h.drains = true
 			h.settle(200)
-			h.drain(600)
+			h.drain(int(envInt("CHAOS_DRAIN", 600)))
 			h.finish()
 		})
 	}

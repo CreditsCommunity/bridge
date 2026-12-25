@@ -766,3 +766,39 @@ func TestHangingPeersDoNotStallGet(t *testing.T) {
 		t.Fatalf("took %v, alarms %v", took, r.alarms)
 	}
 }
+
+// oddRegistry gives one answer that does not show the set of nonce.
+type oddRegistry struct {
+	liveRegistry
+	missing *int64
+}
+
+func (l oddRegistry) SignerSetRecord(ctx context.Context, nonce int64) (contracts.SetRecord, bool, error) {
+	if nonce == *l.missing {
+		return contracts.SetRecord{}, false, nil
+	}
+	return l.liveRegistry.SignerSetRecord(ctx, nonce)
+}
+
+// Review of the night's fixes, M-2: the newest 64 sets Registry always keeps, so one of them that is not shown is not
+// passed for ever.
+func TestSignerSetCursorStopsAtARecentSetThatIsNotShown(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	nonce, missing := uint64(70), int64(7) // 7 is the oldest of the 64 kept at nonce 70
+	ten := contracts.Ten{Registry: oddRegistry{liveRegistry{nonce: &nonce}, &missing}}
+	r.a = New(r.st, r.pub, r.peers, func() contracts.Ten { return ten }, Options{Chain: r.w, Bridge: bridgeKey})
+	r.settle()
+	r.w.deepen(10)
+	r.step()
+	if cur, err := r.st.Cursor(cursorName(SignerSets)); err != nil || cur != 7 {
+		t.Fatalf("cursor %d, %v", cur, err)
+	}
+	missing = -1
+	r.settle()
+	r.w.deepen(10)
+	r.step()
+	if cur, _ := r.st.Cursor(cursorName(SignerSets)); cur != 71 {
+		t.Errorf("cursor %d", cur)
+	}
+	r.get(SignerSets, 7)
+}

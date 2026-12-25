@@ -942,6 +942,10 @@ func (a *Archive) stepSets(ctx context.Context) error {
 			return err
 		}
 		if !ok || !v.Kept {
+			// the newest keptSets Registry always keeps: one of them not shown is an odd answer, and read again
+			if nonce+keptSets > current.Nonce {
+				break
+			}
 			gone[nonce] = true
 			continue
 		}

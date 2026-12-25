@@ -819,19 +819,22 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    executor needs memory in proportion. **Before Token reaches 50,000 holders, a node should run the community
    executor or give its executor more heap than the 768 MB of the node packages** (measured with margin on the
    stress runs of S1-4; relayers watch `holders` in Token's `getState`). Since revision 9.19 the cheap way past the
-   cap is closed by parking ([§5.5.2](#552-ledger-holders-and-the-exchange-account)): a row that parking cannot take
-   holds at least 1 csUSDC, or belongs to one of the at most 512 allowances. The advice to nodes stays.
+   cap is closed by parking ([§5.5.2](#552-ledger-holders-and-the-exchange-account)) while buckets are left (item 43): a row
+   that parking cannot take holds at least 1 csUSDC, or belongs to one of the at most 512 allowances. The advice to nodes stays.
 43. **A parked balance shows as 0** (revision 9.19). While Token is nearly full, the smallest balances below 1 csUSDC leave
    the ledger. `balanceOf` then answers 0, in wallets and explorers too; only the bridge's own page shows the parked
    amount. The owner loses nothing, but needs one call (`unpark`, one Credits fee) and a proof made from the list of
    that parking. Token shows the last four lists, the relayers store and serve all of them, and anybody can rebuild
    one from the chain's calls. While nobody serves the list the amount waits. Filling Token to that point costs an
    attacker little, so small holders can be made to take this step. **The table of roots has a bound**: 8,192 parkings, about
-   two million balances. Filling it means leaving more than 20,000 csUSDC in balances of a cent and paying the fees of
-   making them; once it is full nothing more is parked, nobody's money is touched, and rows grow again as before
-   revision 9.19. Relayers alarm from 6,144 parkings on.
+   two million balances, and a parking is never used again. Balances taken back can be parked anew, so filling the table
+   does not take much money (about 220 csUSDC, which stay the attacker's) but about two million calls and their fees. Once
+   it is full nothing more is parked, for good; nobody's money is touched, and rows grow again as before revision 9.19. So
+   parking delays such an attack and makes it visible, it does not rule it out. Relayers alarm from 6,144 parkings on, and
+   the answer is then the advice to nodes of item 42.
    While its balance is parked a wallet counts as a new holder: a transfer to it needs at least 1 csUSDC, until a mint
-   order, a debit, `unpark` or such a transfer gives it a row again. Mint orders and debits always reach it.
+   order, a debit, `unpark` or such a transfer gives it a row again. Mint orders and debits always reach it, but a debit below 0.01 csUSDC, which
+   would have been added to its row, goes to `usdcDust` as for any wallet without one.
 44. **Batches help large groups less** (revision 9.19). A call reads at most 64 signatures. `Burn` and `ExchangeCredit`
    need a majority, so a call takes 16 of them with 7 relayers, 7 with 16, 3 with 33 and one with 64: at 64 relayers
    withdrawals again go one a transaction. `T` never exceeds 7, so a call always takes at least 9 mints or mint orders.
@@ -1422,9 +1425,10 @@ still belong to that credit's residual and are never moved to `usdcDust`.
 sent on until a cent is left, so rows were cheap. Near the cap Token moves the smallest balances out of its ledger
 into a Merkle root. The amount stays its owner's.
 
-- **When.** At the start of `relay`, `relayMany` and `register`, once linked, in every state, after the other lazy work and before the
-  call's own; once per call, charged as one lazy update. No other method parks, so a user's own call never fails because
-  its balance was just parked. It parks when the ledger holds at least `HOLDER_CAP − 256` rows (21,744), at least 256 of them
+- **When.** At the start of `relay`, `relayMany`, `register` and `unpark`, once linked, in every state, after the other lazy work and
+  before the call's own; once per call, charged as one lazy update. So every call that opens rows past the cap also parks. No other
+  method parks, so a user's own call never fails because its balance was just parked (`unpark` pays into a row whether one is
+  there or not). It parks when the ledger holds at least `HOLDER_CAP − 256` rows (21,744), at least 256 of them
   may be parked, and fewer than 8,192 buckets exist. Otherwise nothing happens and the call goes on: **no mint order, debit or
   other call is ever refused or delayed for parking**. A call opens at most 64 rows and a parking removes 256.
 - **What.** A row may be parked when it holds less than 1 csUSDC, is not `EXCHANGE`, and its owner has given no allowance that is still open.

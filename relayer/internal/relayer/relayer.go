@@ -1154,9 +1154,21 @@ func (r *Relayer) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-r.d.After(interval):
+		case <-r.d.After(r.pause(interval)):
 		}
 	}
+}
+
+// hotInterval is the pause between two cycles while a certificate signed lately is still on its way: the cycle
+// interval is the idle rhythm, and a deposit or a withdrawal in progress should not wait it out at each of its hops
+// (signed, collected, sent, seen at depth, the next certificate signed).
+const hotInterval = 300 * time.Millisecond
+
+func (r *Relayer) pause(interval time.Duration) time.Duration {
+	if r.pipe != nil && r.pipe.Hot() {
+		return min(interval, hotInterval)
+	}
+	return interval
 }
 
 // Close stops the steps and the replays. It does not close the store.

@@ -811,6 +811,24 @@ func (p *Pipeline) delivered(k id) bool {
 }
 
 // Pending are the queued certificates not yet delivered, in first-seen order.
+// hotFor is how long a certificate counts as fresh work after it was signed.
+const hotFor = 2 * time.Minute
+
+// Hot reports that a certificate signed in the last two minutes is still queued: one that waits for the others'
+// signatures, for its relay, or for the depth at which what follows it is signed. The relayer then begins its next cycle
+// sooner. A certificate that stays longer no longer counts, so that a standstill does not make the cycles busier.
+func (p *Pipeline) Hot() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.nowMs()
+	for _, k := range p.ids {
+		if at := p.q[k].signedAtMs; now >= at && now-at < hotFor.Milliseconds() {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pipeline) Pending() []PendingCert {
 	p.mu.Lock()
 	defer p.mu.Unlock()

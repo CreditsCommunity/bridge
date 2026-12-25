@@ -218,7 +218,9 @@ func (s boundedStore) CertsBefore(seq uint64, n int) ([]store.SeqCert, error) {
 }
 
 func (s boundedStore) Cert(ty cert.Type, key string) (store.CertRecord, bool, error) {
-	*s.one++
+	if ty != cert.Genesis { // Refresh looks for the genesis file each cycle while it has none: one read, not the watchdog's
+		*s.one++
+	}
 	return s.StoreAPI.Cert(ty, key)
 }
 

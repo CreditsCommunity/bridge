@@ -389,6 +389,14 @@ public class CsUsdcExchange extends SmartContract {
         emit(w, claims.take(w, now));
     }
 
+    /**
+     * register(), by anyone, in every state: the lazy work and nothing else (the hourly snapshot, the epoch roll), as
+     * Token's. A relayer calls it when a replay of the debits waits for a snapshot of a later hour and nobody calls.
+     */
+    public void register() {
+        begin(Gate.M_DELIVER);
+    }
+
     /** claimCs(): deliverCs for the caller. */
     public void claimCs() {
         long now = begin(Gate.M_CLAIM);
@@ -539,7 +547,7 @@ public class CsUsdcExchange extends SmartContract {
         return "";
     }
 
-    /** The kept debits from id, at most n (≤ 100), one getDebit line each. */
+    /** The kept debits among the ids id to id + min(n, 100) - 1 (not the next n kept ones), one getDebit line each; getNextDebitId says where the ids end. */
     @Getter
     public String getDebitsFrom(long id, int n) {
         StringBuilder b = new StringBuilder();

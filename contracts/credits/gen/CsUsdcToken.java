@@ -701,7 +701,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return ledger.burnText(id);
     }
 
-    /** The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. */
+    /** The kept burn requests among the ids id to id + min(n, 100) - 1 (not the next n kept ones), one getBurn line each, joined by \n. */
     @Getter
     public String getBurnsFrom(long id, int n) {
         return from(false, id, n);
@@ -741,7 +741,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return ledger.creditText(id);
     }
 
-    /** The kept credits from id, at most n (≤ 100), one getCredit line each, joined by \n. */
+    /** The kept credits among the ids id to id + min(n, 100) - 1 (not the next n kept ones), one getCredit line each, joined by \n; getNextCreditId says where the ids end. */
     @Getter
     public String getCreditsFrom(long id, int n) {
         return from(true, id, n);

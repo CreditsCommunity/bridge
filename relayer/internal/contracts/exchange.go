@@ -108,6 +108,8 @@ type Exchange interface {
 	ClaimSlots(ctx context.Context) (used, bound uint64, err error)
 	CsClaimable(ctx context.Context, wallet [32]byte) (units.CS, error)
 	DeliverCs(ctx context.Context, wallet [32]byte) error
+	// Register runs Exchange's lazy work (its hourly snapshot) and nothing else.
+	Register(ctx context.Context) error
 	Pot(ctx context.Context, epoch uint64) (Pot, error)
 	Market(ctx context.Context) (Market, error)
 	// BandDay is ErrNoRecord for a day outside [today - 2, today].
@@ -226,6 +228,8 @@ func (e *exchange) CsClaimable(ctx context.Context, wallet [32]byte) (units.CS, 
 	v, err := e.amount(ctx, mCsClaimable, credits.VString(b58(wallet)))
 	return units.CS(v), err
 }
+
+func (e *exchange) Register(ctx context.Context) error { return e.call(ctx, "register") }
 
 func (e *exchange) DeliverCs(ctx context.Context, wallet [32]byte) error {
 	return e.call(ctx, mDeliverCs, credits.VString(b58(wallet)))

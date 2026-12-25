@@ -167,8 +167,12 @@ type Relayer struct {
 	head *task
 	// filesRead and restored: the parts of the restart checks that read only this machine are made (recover.go)
 	filesRead, restored bool
-	cycleHead           int64
-	steps               []*task
+	// leftOut are the own lists of epochs not taken back yet; took says that a certificate was taken into the store
+	// since Restore last ran. The steps set it too.
+	leftOut   []ownCert
+	took      atomic.Bool
+	cycleHead int64
+	steps     []*task
 	// resume is the step a cycle that ran out of budget starts from.
 	resume int
 	// now are the values of the running cycle.
@@ -859,6 +863,9 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 		}
 		r.maySign.Store(verdict.watched)
 		verdict.signing = verdict.watched && r.recovered && !r.watchOnly.Load()
+	}
+	if r.recovered && ctx.Err() == nil {
+		r.requeue(ctx)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()

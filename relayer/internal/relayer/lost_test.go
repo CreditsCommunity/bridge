@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
 func TestStoreRolledBackByADaySignsNothingTwice(t *testing.T) {
@@ -195,4 +196,82 @@ func TestOwnIndexUnreadIsToldToTheOperator(t *testing.T) {
 	if x.alarm("own-index-unread") || len(told()) != 0 {
 		t.Fatal("not cleared", x.r.Alarms(), told())
 	}
+}
+
+// published is the file of f as x's relayer of id publishes it.
+func (x *node) published(t *testing.T, f cert.Fact, id int) publish.CertFile {
+	t.Helper()
+	w := x.rig.W
+	hash := f.StructHash(w.Bridge())
+	sig, err := w.Identities[id].Signer.SignDigest(cert.Digest(w.ChainID(), f, w.Bridge(), w.VaultAddress()))
+	must(t, err)
+	return publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+		Fields: f.FieldsText(), Payload: f.Payload, Signer: w.Identities[id].Signer.Address().Hex(),
+		Signature: hexutil.Encode(sig[:]), Version: "test"}
+}
+
+// Review of the night's fixes, M-6 and M-7: a store lost while the own directory keeps a list of an epoch, and no file
+// of the genesis anywhere. The end of the epoch is not known, so that list alone is left out: the restart checks pass,
+// and once the genesis is at hand the list is taken back and queued.
+func TestAListWithNoGenesisAtHandDoesNotHoldTheRestartChecks(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	x := g.Nodes[0]
+	list, err := cert.NewPayees(0, g.W.Identities[1].NodeWallet, []cert.Payee{{Wallet: user(1), WholeCS: 5}})
+	must(t, err)
+	file := x.published(t, list, 0)
+	must(t, x.pub.PutCert(file))
+	x.restart(t)
+	must(t, x.r.Recover(ctx))
+	if _, ok, err := x.st.Cert(cert.Payees, list.Key()); err != nil || ok {
+		t.Fatal("taken without the end of its epoch", ok, err)
+	}
+	x.cycles(t, 2)
+	if x.alarm(relayer.AlarmRestartUnchecked) {
+		t.Fatal(x.r.Alarms())
+	}
+	if got, ok, err := x.pub.GetCert(cert.Payees, list.Key()); err != nil || !ok || got.Signature != file.Signature {
+		t.Fatal("the published list changed", ok, err)
+	}
+
+	must(t, x.pub.PutCert(x.published(t, g.W.GenesisFact(), 1)))
+	g.W.Advance(10 * time.Minute)
+	x.cycles(t, 2)
+	rec, ok, err := x.st.Cert(cert.Payees, list.Key())
+	must(t, err)
+	if !ok || hexutil.Encode(rec.Sig[:]) != file.Signature || rec.NotBefore == 0 {
+		t.Fatal("not taken back", ok, rec.NotBefore)
+	}
+	queued := false
+	for _, p := range x.r.Pipeline().Pending() {
+		queued = queued || p.Type == cert.Payees && p.Key == list.Key()
+	}
+	if !queued {
+		t.Error("taken back and not queued")
+	}
+}
+
+// M-7: a published certificate taken into the store at a first signature, where the loops now read another fact, is
+// queued all the same: the loops never sign it again, and no Restore of a later start has to come first.
+func TestWhatAFirstSignatureTakesBackIsQueued(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	g.run(t, 2)
+	x := g.Nodes[0]
+	d := g.W.Deposit(user(1), 100_000_000, 0)
+	other, err := cert.NewMint(d, user(2), 7_000_000, 0, [32]byte{5})
+	must(t, err)
+	must(t, x.pub.PutCert(x.published(t, other, 0)))
+	x.cycles(t, 8)
+	rec, ok, err := x.st.Cert(cert.Mint, other.Key())
+	must(t, err)
+	if !ok || rec.Hash != other.StructHash(g.W.Bridge()) || !x.alarm("store-lost") {
+		t.Fatal("the published one was not taken back", ok, x.r.Alarms())
+	}
+	for _, p := range x.r.Pipeline().Pending() {
+		if p.Type == cert.Mint && p.Key == other.Key() {
+			return
+		}
+	}
+	t.Error("taken back and not queued")
 }

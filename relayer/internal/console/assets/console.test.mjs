@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createHash, createHmac } from 'node:crypto';
 
 const source = readFileSync(new URL('./console.js', import.meta.url), 'utf8');
-const { confirmText, requestTypedSignature, resultText, post, signIn, ownPage, NOT_OURS, NO_ANSWER } =
+const { confirmText, requestTypedSignature, resultText, post, signIn, ownPage, memory, NOT_OURS, NO_ANSWER } =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const SIGNER = '0xAbCd000000000000000000000000000000000001';
@@ -140,8 +140,24 @@ test('an answer that fails its proof drops the secret and shows the page\'s own 
       assert.equal(storage.getItem('console-secret'), null);
     }
   }
-  assert.equal(NOT_OURS, 'This answer did not come from your console. Close this tab, check the SSH tunnel, ' +
-    'then open the console in a new tab.');
+  // the console cannot sign once the relayer restarted or the sign-in ended: the text names that cause too
+  for (const cause of [/relayer was restarted/, /sign-in has ended/, /another program/, /new tab/]) {
+    assert.match(NOT_OURS, cause);
+  }
+});
+
+// the console refuses a tab it knows (idle too long) with a proof: that is its own answer, and it asks to sign in
+test('a refusal that the console signed asks to sign in again, and is not taken for another program', async () => {
+  const storage = tab({ 'console-secret': SECRET });
+  const refusal = genuine(403, '{"Error":"this tab was idle: sign in again","SignIn":true}');
+  await assert.rejects(post(refusal.send, storage, '/api/prepare', {}),
+    (e) => e.needSignIn === true && !e.foreign && /idle/.test(e.message));
+  assert.equal(storage.getItem('console-secret'), null);
+  // another signed refusal is only shown
+  const kept = tab({ 'console-secret': SECRET });
+  await assert.rejects(post(genuine(403, '{"Error":"no"}').send, kept, '/api/prepare', {}),
+    (e) => !e.needSignIn && !e.foreign);
+  assert.equal(kept.getItem('console-secret'), SECRET);
 });
 
 test('no answer at all is not a failed proof: the secret stays', async () => {
@@ -161,10 +177,13 @@ test('no answer at all is not a failed proof: the secret stays', async () => {
 function node(tag, text = '') {
   return {
     tag, textContent: text, children: [], attributes: {}, listeners: {}, hidden: false, removed: false, dataset: {},
+    elements: { token: { value: 'the token' } },
+    get childNodes() { return this.children; },
     append(...n) { this.children.push(...n); },
     prepend(...n) { this.children.unshift(...n); },
     replaceChildren(...n) { this.children = n; },
     setAttribute(k, v) { this.attributes[k] = v; },
+    getAttribute(k) { return this.attributes[k] ?? null; },
     addEventListener(k, f) { this.listeners[k] = f; },
     querySelector(q) { return this.children.find((c) => `#${c.attributes.id}` === q && !c.removed) ?? null; },
     remove() { this.removed = true; },
@@ -176,39 +195,95 @@ const tree = (n) => [n, ...n.children.filter((c) => !c.removed).flatMap(tree)];
 const texts = (n) => tree(n).map((c) => c.textContent).join(' ');
 const settle = () => new Promise((r) => setTimeout(r, 20));
 let pages = 0;
+const pageOf = (path) => `<header>menu</header><main>the page ${path}</main>`;
 
-// opens a dashboard whose requests are answered by send
-async function open_(storage, send) {
-  const page = { main: node('main'), header: node('header'), panel: node('section'), requests: 0 };
+// Opens the sign-in page and (unless signedIn is false) signs in, as the operator does; from then on the requests are
+// answered by send. The secret is in the script's memory alone: page.storage must stay empty.
+async function open_(send, { signedIn = true } = {}) {
+  const page = { main: node('main'), header: null, panel: node('section'), requests: 0, moved: [], title: 'Sign in',
+    storage: tab(), listeners: {} };
   page.panel.hidden = true;
+  const form = node('form');
+  const trouble = node('p');
+  const real = genuine(200, pageOf('/'));
+  let own = signedIn; // the console itself answers the sign-in and the first page
+  const header = () => {
+    const h = node('header');
+    const link = (href) => { const a = node('a'); a.attributes.href = href; return a; };
+    h.append(link('/'), link('/governance'));
+    return h;
+  };
   Object.assign(globalThis, {
     document: {
-      body: { dataset: { refresh: '30' } },
+      body: { dataset: { refresh: '0' } },
+      get title() { return page.title; },
+      set title(t) { page.title = t; },
       createElement: (tag) => node(tag),
-      getElementById: (id) => (id === 'panel' ? page.panel : null),
-      querySelector: (q) => (q === 'main' ? page.main : page.header.removed ? null : page.header),
+      getElementById: (id) => ({ panel: page.panel, 'sign-in': form, 'sign-in-trouble': trouble })[id] ?? null,
+      querySelector: (q) => (q === 'main' ? page.main : !page.header || page.header.removed ? null : page.header),
+      addEventListener: (k, f) => { page.listeners[k] = f; },
     },
-    sessionStorage: storage,
-    location: { pathname: '/', assign: () => assert.fail('the page navigates') },
-    fetch: (path, init) => { page.requests++; return send(path, init); },
+    DOMParser: class {
+      parseFromString(html) {
+        const main = node('main');
+        main.append(node('p', html));
+        return { title: 'Dashboard', body: { dataset: { refresh: '30' } },
+          querySelector: (q) => (q === 'main' ? main : header()) };
+      }
+    },
+    sessionStorage: page.storage,
+    localStorage: page.storage,
+    location: { pathname: '/login', assign: () => assert.fail('the page navigates'),
+      reload: () => assert.fail('the page navigates') },
+    history: {
+      pushState: (state, unused, path) => { page.moved.push(path); globalThis.location.pathname = path; },
+      replaceState: (state, unused, path) => { page.moved.push(path); globalThis.location.pathname = path; },
+    },
+    addEventListener: (k, f) => { page.listeners[k] = f; },
+    fetch: (path, init) => {
+      if (own && path === '/login') return { ok: true, status: 200, json: async () => ({ Secret: SECRET }) };
+      if (own) return real.send(path, init);
+      page.requests++;
+      return send(path, init);
+    },
     setInterval: (f) => { page.tick = f; return 1; },
     clearInterval: () => { page.tick = null; },
   });
+  page.main.before = (h) => { page.header = h; };
   await import(`data:text/javascript,${encodeURIComponent(`${source}\n// ${++pages}`)}`);
+  if (signedIn) {
+    await form.listeners.submit({ preventDefault() {} });
+    await settle();
+    assert.equal(page.main.children[0].textContent, pageOf('/'), 'signing in shows the dashboard in place');
+    assert.deepEqual(page.moved, ['/']);
+    assert.ok(page.header && page.tick, 'no menu or no refreshing after the sign-in');
+  }
+  own = false;
+  page.moved = [];
   page.press = async () => {
     const pressed = { classList: { contains: (c) => c === 'prepare' }, closest: () => ({
       dataset: { op: 'wallet-release' }, querySelectorAll: () => [] }) };
     page.main.listeners.click({ target: { closest: () => pressed } });
     await settle();
   };
+  // a click on the menu's link to path; it answers whether the browser was kept from following the link
+  page.menu = async (path, kind = 'click') => {
+    const link = page.header.children.find((a) => a.attributes.href === path);
+    let prevented = false;
+    page.listeners[kind]({ target: { closest: (q) => (q === 'header a' ? link : null) },
+      preventDefault() { prevented = true; } });
+    await settle();
+    return prevented;
+  };
+  page.shown = () => page.main.children.filter((c) => !c.removed).map((c) => c.textContent).join('|');
   return page;
 }
 
 const links = (page) => tree(page.panel).filter((n) => n.tag === 'a');
+const gone = async () => { throw new TypeError('Failed to fetch'); };
 
 test('page: a failed proof ends the refreshing, with no link or button, also for what is pressed next', async () => {
-  const storage = tab({ 'console-secret': SECRET });
-  const page = await open_(storage, genuine(403, '{"Error":"HOSTILE"}', false).send);
+  const page = await open_(genuine(403, '{"Error":"HOSTILE"}', false).send);
   await page.tick();
   await settle();
   for (let i = 0; i < 2; i++) {
@@ -216,15 +291,13 @@ test('page: a failed proof ends the refreshing, with no link or button, also for
     assert.equal(tree(page.panel).filter((n) => n.tag === 'a' || n.tag === 'button').length, 0);
     assert.equal(page.tick, null);
     assert.ok(page.header.removed, 'the links of the header stay');
-    assert.equal(storage.getItem('console-secret'), null);
     await page.press();
   }
   assert.equal(page.requests, 1);
 });
 
 test('page: with no answer it says that the connection is lost and tries again', async () => {
-  const storage = tab({ 'console-secret': SECRET });
-  const page = await open_(storage, async () => { throw new TypeError('Failed to fetch'); });
+  const page = await open_(gone);
   page.tick();
   await settle();
   page.tick();
@@ -232,28 +305,101 @@ test('page: with no answer it says that the connection is lost and tries again',
   assert.equal(page.requests, 2);
   assert.equal(texts(page.main).split(NO_ANSWER).length, 2);
   assert.ok(page.panel.hidden && !page.header.removed);
-  assert.equal(storage.getItem('console-secret'), SECRET);
 });
 
 test('page: once another program answers, nothing says any more that it tries again', async () => {
-  let gone = true;
+  let lost = true;
   const other = genuine(403, '{}', false).send;
-  const page = await open_(tab({ 'console-secret': SECRET }), async (path, init) => {
-    if (gone) throw new TypeError('Failed to fetch');
+  const page = await open_(async (path, init) => {
+    if (lost) throw new TypeError('Failed to fetch');
     return other(path, init);
   });
   page.tick();
   await settle();
-  gone = false;
+  lost = false;
   page.tick();
   await settle();
   assert.ok(!texts(page.main).includes(NO_ANSWER));
 });
 
 test('page: only a tab with no secret is linked to the sign-in page', async () => {
-  const page = await open_(tab(), async () => assert.fail('a request without a secret'));
+  const page = await open_(async () => assert.fail('a request without a secret'), { signedIn: false });
   await page.press();
   assert.deepEqual(links(page).map((a) => a.attributes.href), ['/login']);
+});
+
+// the menu: the tab never leaves its document, so that no other program on the port gets a document of this origin
+test('page: a menu link shows the page in place, and the address changes only after its proof', async () => {
+  const real = genuine(200, pageOf('/governance'));
+  let seen;
+  const page = await open_(async (path, init) => {
+    seen = { address: globalThis.location.pathname, shown: page.shown() };
+    return real.send(path, init);
+  });
+  for (const kind of ['click', 'auxclick']) {
+    assert.equal(await page.menu('/governance', kind), true, 'the browser follows the link');
+    assert.deepEqual(seen, { address: '/', shown: pageOf('/') }, 'changed before the answer');
+    assert.equal(page.shown(), pageOf('/governance'));
+    assert.equal(globalThis.location.pathname, '/governance');
+    assert.equal(real.calls.at(-1).path, '/governance');
+    assert.ok(real.calls.at(-1).headers['X-Console-Challenge']);
+    page.main.replaceChildren(node('p', pageOf('/')));
+    globalThis.location.pathname = '/';
+  }
+  assert.deepEqual(page.moved, ['/governance', '/governance']);
+});
+
+test('page: a menu link answered by another program changes nothing and ends the tab', async () => {
+  const page = await open_(genuine(200, '<main>HOSTILE</main>', false).send);
+  assert.equal(await page.menu('/governance'), true, 'the browser follows the link');
+  assert.equal(page.shown(), pageOf('/'));
+  assert.deepEqual(page.moved, []);
+  assert.ok(texts(page.panel).includes(NOT_OURS) && !texts(page.panel).includes('HOSTILE'));
+  assert.ok(page.header.removed && page.tick === null);
+  // the secret is gone: what is pressed next asks nothing more
+  await page.press();
+  assert.equal(page.requests, 1);
+});
+
+test('page: while the connection is lost the menu is off, and it comes back with a proved answer', async () => {
+  let lost = true;
+  const real = genuine(200, pageOf('/governance'));
+  const page = await open_(async (path, init) => (lost ? gone() : real.send(path, init)));
+  assert.equal(await page.menu('/governance'), true, 'the browser follows the link');
+  assert.equal(page.shown().includes(pageOf('/')), true);
+  assert.ok(texts(page.main).includes(NO_ANSWER));
+  assert.deepEqual(page.moved, []);
+  assert.equal(page.header.hidden, true, 'the links of the header stay live with no connection');
+  assert.ok(!page.header.removed && page.tick);
+  // a link pressed all the same (by the keyboard, say) is still not followed
+  assert.equal(await page.menu('/governance'), true);
+  assert.deepEqual(page.moved, []);
+  lost = false;
+  await page.tick();
+  await settle();
+  assert.equal(page.header.hidden, false);
+  assert.ok(!texts(page.main).includes(NO_ANSWER));
+  assert.equal(await page.menu('/governance'), true);
+  assert.equal(page.shown(), pageOf('/governance'));
+});
+
+test('page: a tab that has not signed in has no secret to lose: its links are the browser\'s', async () => {
+  const page = await open_(async () => assert.fail('a request without a secret'), { signedIn: false });
+  page.header = node('header');
+  page.header.append(Object.assign(node('a'), { attributes: { href: '/governance' } }));
+  assert.equal(await page.menu('/governance'), false);
+});
+
+// a reload, or a document that another program serves on the port, finds no secret: it is in no storage
+test('page: the secret is kept in the script\'s memory alone', async () => {
+  const page = await open_(genuine(200, pageOf('/')).send);
+  assert.equal(page.storage.m.size, 0);
+  assert.ok(!source.includes('sessionStorage') && !source.includes('localStorage'));
+  const held = memory();
+  held.setItem('console-secret', 'x');
+  assert.equal(held.getItem('console-secret'), 'x');
+  held.removeItem('console-secret');
+  assert.equal(held.getItem('console-secret'), null);
 });
 
 test('an answer that the console signed is shown', async () => {

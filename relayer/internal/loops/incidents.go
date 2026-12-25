@@ -27,7 +27,7 @@ const (
 	// commands write incidentsReport: a watchdog step that outlived its cycle and a command could each save the whole
 	// of one report over the other's change, and an acceptance taken back could return (review F3-8).
 	incidentsSeenReport = "incidents/seen"
-	maxReason       = 500
+	maxReason           = 500
 )
 
 // acceptedCheck is a check whose findings stay on chain for good: its findings in the ledger.

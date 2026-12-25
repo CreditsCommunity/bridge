@@ -162,11 +162,12 @@ def test_slashed_terminal_out_of_next_set_keeps_slash_id(deploy, clock):
         r.c.ok(fs[0].node, "updateStatus", cm.L(0))
     assert rec(r, 4)["status"] == "Slashed" and rec(r, 4)["slashId"] == 7
     assert r.c.get("getCertDone", cm.S("Slashed"), cm.S("7")) == "applied"
-    # a Slashed for a key the record never held, or a wallet unknown, is counted and not applied
-    assert r.relay(slashed(r, fs, fs[3], 8, key=5)) == "received"
-    assert rec(r, 3)["status"] == "Active"
+    # a Slashed for a wallet unknown is counted and not applied
     assert r.relay(slashed(r, fs, Relayer("ghost"), 9)) == "received"
     r.relay_refused(slashed(r, fs, fs[3], 10, signers=[0, 1]), "signature")
+    # no key is compared: Bonds slashes for any key of the bond's life, and Registry follows it (review F2 M-5)
+    assert r.relay(slashed(r, fs, fs[3], 8, key=5)) == "applied"
+    assert rec(r, 3)["status"] == "Slashed" and rec(r, 3)["slashId"] == 8
 
 
 def decision(r, fs, pid, kind, key="", value="", seq=1, signers=None, at=None):

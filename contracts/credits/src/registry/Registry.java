@@ -565,16 +565,14 @@
         }
 
         /**
-         * A Slashed certificate applies to the record of its node wallet, terminal: a record that is or was a member (Active,
-         * Inactive, Exiting, Exited) when it holds the key; an application (Applied, Rejected, Cancelled) whatever its keys,
-         * since it is a new life of a wallet whose slashed life is compacted (as rowSlash marks a wallet with no record).
+         * A Slashed certificate makes the record of its node wallet Slashed, terminal, in every status but Slashed and
+         * whatever keys the record holds. No key is compared: Bonds slashes a bond for any key of the bond's life
+         * (bonds/Outer.java FalseClaim: `bonds.current(signer) == b`), and that life can span two records here (a wallet
+         * that left and applied again keeps its bond and binds a new key), so the key may be one that only a compacted
+         * record held; the certificate is a majority's statement about the node wallet, as rowSlash takes it.
          */
-        boolean slash(Relayer r, byte[] signer, long id, long now) {
-            boolean held = r.status == APPLIED || r.status > SLASHED;
-            for (int i = 0; i < r.keys(); i++) {
-                held |= Recs.cmp(r.binds, i * Relayer.BL, signer, 20) == 0;
-            }
-            if (!held || r.status == SLASHED) {
+        boolean slash(Relayer r, long id, long now) {
+            if (r.status == SLASHED) {
                 return false;
             }
             r.slashId = id;

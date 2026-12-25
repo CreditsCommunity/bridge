@@ -898,9 +898,9 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
     published status among rows with no flag data, then among rows with a seq floor but no raised flag; a row with a raised flag is never
     dropped. If every row holds a raised flag (1,024 flagged wallets gone) the compacting record is simply not recorded (never a refusal;
     bounded: no new structure, at most 1,024 rows).
-  - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet that held the signer key and is Active,
-    Inactive, Exiting or Exited becomes Slashed (terminal, never compacted, keeps `slashId`, out of the next set), and so does an
-    application of that wallet (Applied, Rejected, Cancelled: a new life, no key compared); any other is `received`.
+  - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet becomes Slashed in every status
+    but Slashed (terminal, never compacted, keeps `slashId`, out of the next set); no key is compared, since Bonds slashes for any key
+    of the bond's life and that life can span two records; a wallet unknown or already Slashed is `received`.
   - Retired versions are pruned lazily in `begin` once their 14 days pass, with their admit and retire subjects; `verFloor` (the highest
     proposal id of the dropped subjects) keeps old version certificates from applying again, and `decisionWin` only counts (a newer per-subject
     seq of a seen id still applies). A Slashed certificate for a compacted wallet stores SLASHED in its floors row (never evicted; a reapply

@@ -457,10 +457,10 @@ public class CsUsdcRegistry extends SmartContract {
     }
 
     /**
-     * Slashed (majority, from Bonds, once per slashId): the record of the node wallet that holds the signer key becomes
-     * Slashed, terminal, with its slashId, out of the next set, also when it is Exited by then; an application of that
-     * wallet (Applied, Rejected, Cancelled: a new life) becomes Slashed whatever its keys. A slash of a wallet unknown, or
-     * of a member for a key it never held, is counted, not applied (`received`).
+     * Slashed (majority, from Bonds, once per slashId): the record of the node wallet becomes Slashed, terminal, with its
+     * slashId, out of the next set, in every status but Slashed and whatever keys it holds (Registry.slash); a wallet with
+     * no record keeps the mark in its floors row. A slash of a wallet unknown, or of a record already Slashed, is counted,
+     * not applied (`received`).
      */
     private String slashed(Cert c, String sigs, long now) {
         Members m = latest();
@@ -470,7 +470,7 @@ public class CsUsdcRegistry extends SmartContract {
             throw Err.err("done", "slash");
         }
         Relayer r = registry.byNode(c.b32(1));
-        boolean hit = r != null ? registry.slash(r, Enc.bytes(c.addr(2), 20, "mismatch"), id, now)
+        boolean hit = r != null ? registry.slash(r, id, now)
                 : registry.rowSlash(c.b32(1));      // a compacted record: its floors row keeps SLASHED
         ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
         return hit ? "applied" : "received";

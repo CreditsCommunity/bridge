@@ -503,32 +503,36 @@ final class RegistryTest {
     }
 
     /**
-     * A Slashed certificate that arrives late still marks the node wallet (review F2 M-5): the record that is Exited by then
-     * (its keys are still held), and the new application of a wallet whose slashed life is gone (no key to compare).
+     * A Slashed certificate marks the record of its node wallet in every status but Slashed, whatever keys the record holds
+     * (review F2 M-5): Bonds slashes a bond for any key of the bond's life, and a bond's life can span two records of
+     * Registry, so the key may be one that only a compacted record held.
      */
-    static void testLateSlashedIsStillTerminal() {
+    static void testSlashedFollowsBondsWhateverTheRecordHolds() {
         CsUsdcRegistry.Registry g = active(4);
-        CsUsdcRegistry.Relayer r = g.byNode(node(3));
-        g.setStatus(r, CsUsdcRegistry.Registry.EXITED, T0 + DAY);
-        Check.isTrue(!g.slash(r, evm(5555), 7, T0 + 2 * DAY), "a key the record never held");
-        Check.eq(CsUsdcRegistry.Registry.EXITED, r.status);
-        Check.isTrue(g.slash(r, evm(1003), 7, T0 + 2 * DAY), "Exited, its key");
-        Check.eq(CsUsdcRegistry.Registry.SLASHED, r.status);
-        Check.eq(7L, r.slashId);
-        Check.isTrue(r.dirty, "published");
-        Check.isTrue(!g.slash(r, evm(1003), 8, T0 + 3 * DAY), "once");
-        Check.eq(7L, r.slashId);
-        CsUsdcRegistry.Relayer a = apply(g, 9, T0);                       // an application: the keys of the slashed life are gone
-        Check.isTrue(g.slash(a, evm(4242), 9, T0 + DAY), "Applied");
-        Check.eq(CsUsdcRegistry.Registry.SLASHED, a.status);
-        CsUsdcRegistry.Relayer b = apply(g, 10, T0);
-        g.setStatus(b, CsUsdcRegistry.Registry.REJECTED, T0);
-        Check.isTrue(g.slash(b, evm(4243), 10, T0 + DAY), "Rejected");
-        Check.eq(CsUsdcRegistry.Registry.SLASHED, b.status);
-        CsUsdcRegistry.Relayer m = g.byNode(node(0));                     // a member is slashed only for a key it held
-        Check.isTrue(!g.slash(m, evm(4244), 11, T0 + DAY), "Active, another key");
-        Check.eq(CsUsdcRegistry.Registry.ACTIVE, m.status);
-        Check.isTrue(g.slash(m, evm(1000), 11, T0 + DAY), "Active, its key");
+        // a wallet that left, applied again with a new key and is a member again: the Slashed names the key of its former record
+        CsUsdcRegistry.Relayer old = g.byNode(node(3));
+        g.setStatus(old, CsUsdcRegistry.Registry.EXITED, T0 + DAY);
+        g.flush(BRIDGE, statuses());
+        Check.isTrue(g.compact(old), "the former record is gone");
+        CsUsdcRegistry.Relayer again = g.add(node(3), evm(103), evm(7003), cs(3), "https://r3", "api", "1.0", sig(1), sig(2), T0 + 2 * DAY);
+        g.setStatus(again, CsUsdcRegistry.Registry.ACTIVE, T0 + 3 * DAY);
+        Check.isTrue(g.slash(again, 7, T0 + 4 * DAY), "Active again, slashed for the old key");
+        Check.eq(CsUsdcRegistry.Registry.SLASHED, again.status);
+        Check.eq(7L, again.slashId);
+        Check.isTrue(again.dirty, "published");
+        Check.isTrue(!g.isMember(again, T0 + 4 * DAY), "out of the next set");
+        Check.isTrue(!g.slash(again, 8, T0 + 5 * DAY), "once");
+        Check.eq(7L, again.slashId);
+        // every other status
+        int[] st = {CsUsdcRegistry.Registry.APPLIED, CsUsdcRegistry.Registry.INACTIVE, CsUsdcRegistry.Registry.EXITING,
+                CsUsdcRegistry.Registry.EXITED, CsUsdcRegistry.Registry.REJECTED, CsUsdcRegistry.Registry.CANCELLED};
+        for (int k = 0; k < st.length; k++) {
+            CsUsdcRegistry.Relayer r = apply(g, 10 + k, T0);
+            g.setStatus(r, st[k], T0);
+            Check.isTrue(g.slash(r, 20 + k, T0 + DAY), "status " + st[k]);
+            Check.eq(CsUsdcRegistry.Registry.SLASHED, r.status);
+            Check.eq(20L + k, r.slashId);
+        }
     }
 
     /** 3,000 applications that are cancelled consume neither the key cap nor more than the floors bound. */

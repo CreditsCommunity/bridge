@@ -1124,9 +1124,8 @@ func (m *registryModel) slashedCert(c *callCtx, f cert.Fact, sigs [][65]byte) st
 	}
 	hit := false
 	if r := m.byNode(node); r != nil {
-		// an application is a new life of the wallet: the keys of its slashed life are gone
-		applicant := r.status == contracts.RelayerApplied || r.status > contracts.RelayerSlashed
-		if (applicant || r.holds(addr(f, 2))) && r.status != contracts.RelayerSlashed {
+		// no key is compared: Bonds slashes for any key of the bond's life, which can span two records here
+		if r.status != contracts.RelayerSlashed {
 			r.slashID, hit = int64(id), true
 			m.setStatus(r, contracts.RelayerSlashed, c.now)
 		}

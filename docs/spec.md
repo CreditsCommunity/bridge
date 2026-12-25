@@ -1993,10 +1993,11 @@ while it has a reason and `Active` again, with no vote, once none is left. Every
 the set for 7 days, M7), **orphans** (Mint), **conditions** (Attest: 30 decided-false days),
 **participation** (Rewards, since revision 9.9: the `(source, reason)` pair `(10, 1)` and the channel `flags.rewards`; not applied when it would leave fewer than `max(3, T)` `Active` relayers,
 SPEC-AMEND Task 15), **unfounded** (Token, 30 days); a `Slashed` certificate makes the record
-`Slashed` (terminal) and keeps its `slashId`. It does so whenever it arrives: for a record that is `Exited` by then
-(when it holds the signer key, as for a member), and for an application (`Applied`, `Rejected`, `Cancelled`) of the same
-node wallet, which is a new life of a wallet whose slashed life is compacted, so no key is compared; a wallet with no
-record keeps the mark in its floors row. A slashed node wallet is never admitted again. Every status change of a record, its `csReturn` (at
+`Slashed` (terminal) and keeps its `slashId`. It does so whenever it arrives and in every status but `Slashed`
+(`Exited` and a new application included), and no key is compared: Bonds slashes a bond for any key of the bond's life,
+and that life can span two records of Registry (a wallet that left and applied again with a new key keeps its bond), so
+the key may be one that only a compacted record held. The certificate is a majority's statement about the node wallet;
+a wallet with no record keeps the mark in its floors row. A slashed node wallet is never admitted again. Every status change of a record, its `csReturn` (at
 `applyRelayer` and `setRelayerReturn`) and the vote window of an application are published as a
 `RelayerStatus` with the next value of the global counter (M6).
 

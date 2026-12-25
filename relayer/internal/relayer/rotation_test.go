@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -654,5 +655,74 @@ func TestFormerKeySignatureKeptAtTheRestartChecks(t *testing.T) {
 	must(t, err)
 	if common.HexToAddress(f.Signer) != old {
 		t.Errorf("the restart withdrew the signature of %s: the file is by %s", old, f.Signer)
+	}
+}
+
+// onceDown fails one reading of the values, when armed.
+type onceDown struct {
+	contracts.Token
+	armed *atomic.Bool
+}
+
+func (o onceDown) Pause(ctx context.Context) (contracts.PauseState, error) {
+	if o.armed.CompareAndSwap(true, false) {
+		return contracts.PauseState{}, errors.New("down")
+	}
+	return o.Token.Pause(ctx)
+}
+
+// Which copies hold another key is in the values: without them the first attempt after a rotation makes no Restore,
+// which would withdraw the former key's signatures (review night N-2).
+func TestFormerKeySignatureKeptWhenTheValuesAreNotRead(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	g.run(t, 2)
+	x := g.Nodes[0]
+	d := g.W.Deposit(user(1), 100_000_000, 0)
+	g.run(t, 8)
+	if !g.W.Minted(d) {
+		t.Fatal("not minted")
+	}
+	n, err := g.W.BurnForEvm(user(1), 10_000_000, common.Address{19: 7})
+	must(t, err)
+	id := strconv.FormatUint(n, 10)
+	// only node 0 runs, so the Burn never gets its threshold
+	for range 4 {
+		x.cycle(t)
+		g.W.Advance(61 * time.Second)
+	}
+	f, ok, err := x.pub.GetCert(cert.Burn, id)
+	must(t, err)
+	if !ok {
+		t.Fatal("the burn is not signed")
+	}
+	old := common.HexToAddress(f.Signer)
+	key, err := keys.GenerateECKey(filepath.Join(t.TempDir(), "k"))
+	must(t, err)
+	armed := &atomic.Bool{}
+	x.change = func(d *relayer.Deps) {
+		d.Signer = key
+		d.Ten.Token = onceDown{d.Ten.Token, armed}
+	}
+	x.restart(t)
+	signedBy := func() common.Address {
+		f, _, err := x.pub.GetCert(cert.Burn, id)
+		must(t, err)
+		return common.HexToAddress(f.Signer)
+	}
+	armed.Store(true)
+	err = x.r.Recover(ctx)
+	if armed.Load() {
+		t.Fatal("the values were not read")
+	}
+	if err == nil {
+		t.Error("the attempt passed without the values")
+	}
+	if by := signedBy(); by != old {
+		t.Fatalf("withdrew the signature of %s: the file is by %s", old, by)
+	}
+	must(t, x.r.Recover(ctx))
+	if by := signedBy(); by != old {
+		t.Errorf("the next attempt withdrew the signature of %s: the file is by %s", old, by)
 	}
 }

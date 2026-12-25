@@ -180,8 +180,9 @@ func (r *Relayer) recover(ctx context.Context) error {
 	// the pause for a removed burn does not wait for the posts
 	e := r.newEnv("recover", r.d.GuardTen)
 	e.Rotated = len(r.former) > 0
-	if err := e.Refresh(ctx); err != nil {
-		r.log.Warn("restart: values not read", "error", err)
+	errValues := e.Refresh(ctx)
+	if errValues != nil {
+		r.log.Warn("restart: values not read", "error", errValues)
 	} else {
 		// Restore asks it, and the first attempt comes before any cycle's guard has set it
 		r.mu.Lock()
@@ -204,6 +205,11 @@ func (r *Relayer) recover(ctx context.Context) error {
 	}
 
 	if !r.restored {
+		// which copies hold a former key is in the values: without them Restore would withdraw its signatures
+		// (review night N-2)
+		if errValues != nil && len(r.former) > 0 {
+			return fmt.Errorf("relayer: values, needed after a rotation: %w", errValues)
+		}
 		r.took.Store(false) // it queues all that is in the store
 		if err := r.pipe.Restore(whole); err != nil && !onlyFull(err) {
 			return fmt.Errorf("relayer: %w", err)

@@ -146,7 +146,8 @@ func (b *buffered) send() {
 }
 
 // signedBy runs f for a request of a page of this console, with a session and signed by one of its tabs, and signs
-// what f answers. The body of the request is read whole, as its digest is in the proof.
+// what f answers. A request that a tab signed and that is refused (signer) is answered with a signed refusal; any
+// other refusal here cannot be signed, as no secret is known for it. The body of the request is read whole, as its digest is in the proof.
 func (s *Server) signedBy(w http.ResponseWriter, r *http.Request, limit int64,
 	f func(http.ResponseWriter, *session)) {
 	if !sameOrigin(r) {
@@ -163,14 +164,21 @@ func (s *Server) signedBy(w http.ResponseWriter, r *http.Request, limit int64,
 		refuse(w, http.StatusBadRequest, "not a request of this console")
 		return
 	}
-	key := s.signer(x, r, body)
+	key, refused := s.signer(x, r, body)
 	if key == nil {
 		refuse(w, http.StatusForbidden, "this tab has not signed in, or not for a while: give the token again")
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	out := &buffered{ResponseWriter: w, status: http.StatusOK}
-	f(out, x)
+	switch refused {
+	case "":
+		f(out, x)
+	case refusedIdle: // the secret is ended: the page drops it and links to the sign-in
+		answer(out, http.StatusForbidden, map[string]any{"Error": refused, "SignIn": true})
+	default:
+		refuse(out, http.StatusForbidden, refused)
+	}
 	w.Header().Set(proofHeader, proof(key, "response", r.Header.Get(nonceHeader), strconv.Itoa(out.status),
 		digest(out.body.Bytes())))
 	out.send()

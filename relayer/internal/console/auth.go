@@ -2,8 +2,8 @@ package console
 
 // Sign-in: one token from a private file, then a session in memory. A cookie is not bound to a port: any other service
 // the operator's browser opens on 127.0.0.1 receives it, and whoever has it may read the pages. So the cookie alone
-// changes nothing. Each sign-in also gives the tab that made it a secret, which console.js keeps in sessionStorage
-// (separate for each origin, port included). After the sign-in the secret is never sent again: the tab signs its
+// changes nothing. Each sign-in also gives the tab that made it a secret, which console.js keeps in its memory
+// alone (no storage of the browser: a document that another program serves on the port finds none). After the sign-in the secret is never sent again: the tab signs its
 // requests with it and the console its answers (csrf.go). It is in no page, address, cookie or log.
 
 import (

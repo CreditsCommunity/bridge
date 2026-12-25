@@ -573,10 +573,13 @@ func (r *Relayer) Pipeline() *pipeline.Pipeline { return r.pipe }
 // sent.
 func (r *Relayer) WatchOnly() bool { return r.watchOnly.Load() }
 
-// Locked runs f while no cycle runs.
+// Locked runs f while no cycle runs, and not at all once the relayer is closed.
 func (r *Relayer) Locked(f func() error) error {
 	r.cycle.Lock()
 	defer r.cycle.Unlock()
+	if r.closed {
+		return errors.New("relayer: closed")
+	}
 	return f()
 }
 

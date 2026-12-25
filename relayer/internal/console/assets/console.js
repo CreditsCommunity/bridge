@@ -1,8 +1,9 @@
 // The console's page script. It prepares an operation, shows what it would do, and sends the id of that plan back
 // only once the operator has ticked the box and pressed the button. Text is only ever set as text.
 // The cookie alone changes nothing: every change is signed with the secret this tab got when it signed in, kept in
-// sessionStorage, which is this tab's and this origin's (port included). The secret is never sent again, and nothing
-// is believed that the console has not signed with it: another program may hold the port.
+// this script's memory and in no storage of the browser. The secret is never sent again, and nothing is believed that
+// the console has not signed with it: another program may hold the port. Such a program is of the console's origin,
+// so the tab that signed in never loads another document: the menu's pages are put in place of what is shown.
 
 // as the server cleans it: no control or format character, so that no text can pose as a line of its own
 export function clean(s) {
@@ -59,14 +60,26 @@ export function resultText(res, plan) {
 
 const SECRET = 'console-secret';
 
-// An answer that fails its proof is another program's, which holds the port: the secret is dropped, and nothing of the
-// answer is shown or acted on. Such a program is the console's own origin, so nothing here may send the tab to it.
-export const NOT_OURS = 'This answer did not come from your console. Close this tab, check the SSH tunnel, ' +
-  'then open the console in a new tab.';
+// An answer that fails its proof may be another program's, which holds the port: the secret is dropped, and nothing of
+// the answer is shown or acted on. Such a program is the console's own origin, so nothing here may send the tab to it.
+// The console itself cannot sign either once it has forgotten the tab (a restart, a sign-in that ended): the text
+// names both causes, and the way out is the same.
+export const NOT_OURS = 'This answer is not signed by the console this tab signed in to. Either the relayer was ' +
+  'restarted or your sign-in has ended, or another program answers on this port. Close this tab, check that the ' +
+  'relayer runs and that the SSH tunnel is up, then open the console in a new tab and sign in again.';
 // No answer at all proves nothing either way: the secret stays.
 export const NO_ANSWER = 'The connection to the console is lost.';
 
 const noSecret = () => Object.assign(new Error('This tab has not signed in.'), { needSignIn: true });
+
+/**
+ * Where the tab's secret is kept: in the script's memory and nowhere else. A reload, or a document that another
+ * program serves on the console's port, finds none; the cost is a new sign-in after a reload.
+ */
+export function memory() {
+  let held = null;
+  return { getItem: () => held, setItem: (name, value) => { held = value; }, removeItem: () => { held = null; } };
+}
 
 // the answer to a signed request or a challenge: proved(resp, bytes) says whether the console signed it
 async function answered(send, storage, path, init, proved) {
@@ -141,7 +154,11 @@ export async function post(send, storage, path, body) {
   }, async (got, status, sum) => got === await proof(secret, 'response', nonce, String(status), sum));
   const data = bytes.byteLength ? JSON.parse(new TextDecoder().decode(bytes)) : {};
   if (resp.ok) return data;
-  throw new Error(data.Error || `the console answered ${resp.status}`);
+  const refusal = new Error(data.Error || `the console answered ${resp.status}`);
+  if (data.SignIn !== true) throw refusal;
+  // the console's own, proved word that this tab's secret has ended
+  storage.removeItem(SECRET);
+  throw Object.assign(refusal, { needSignIn: true });
 }
 
 // ---- the page ----------------------------------------------------------------------------------
@@ -158,11 +175,41 @@ function element(tag, text, attributes = {}) {
 function start() {
   const panel = document.getElementById('panel');
   const send = (path, init) => fetch(path, init);
-  const change = (path, body) => post(send, sessionStorage, path, body);
+  const storage = memory();
   let asked = 0; // only the answer to the last question is shown
   let sending = false;
   let edited = false;
   let timer;
+  let turn = 0; // of the pages asked for: only the last one is shown
+
+  // With no answer nobody says who holds the port: until an answer is proved, the menu is off.
+  const lost = () => {
+    const header = document.querySelector('header');
+    if (header) header.hidden = true;
+    const main = document.querySelector('main');
+    if (!main.querySelector('#link-lost')) {
+      main.prepend(element('p', `${NO_ANSWER} What is shown is old; trying again.`, { class: 'warn', id: 'link-lost' }));
+    }
+  };
+  const back = () => {
+    const header = document.querySelector('header');
+    if (header) header.hidden = false;
+    document.querySelector('main').querySelector('#link-lost')?.remove();
+  };
+  // an answer of the console: an error that is neither of the three below came with a proof too
+  const proving = async (call) => {
+    try {
+      const out = await call;
+      back();
+      return out;
+    } catch (e) {
+      if (e.offline) lost();
+      else if (!e.foreign && !e.needSignIn) back();
+      throw e;
+    }
+  };
+  const change = (path, body) => proving(post(send, storage, path, body));
+  const page = (path) => proving(ownPage(send, storage, path));
 
   const close = () => {
     asked++;
@@ -187,6 +234,7 @@ function start() {
 
   function distrust() {
     foreign = true;
+    turn++;
     clearInterval(timer);
     document.querySelector('header')?.remove();
     document.querySelector('main').querySelector('#link-lost')?.remove();
@@ -196,6 +244,7 @@ function start() {
   function stop(e) {
     asked++;
     if (e.foreign) distrust();
+    if (!storage.getItem(SECRET)) clearInterval(timer); // nothing more can be asked for
     if (foreign) show('Stopped', element('p', NOT_OURS, { class: 'warn' }));
     else show('Not signed in', element('p', e.message, { class: 'warn' }), signInLink(), button('Close', close));
   }
@@ -313,28 +362,81 @@ function start() {
   const signOut = async () => {
     try {
       await change('/logout', {});
-      sessionStorage.removeItem(SECRET);
+      storage.removeItem(SECRET);
       location.assign('/login');
     } catch (e) {
       if (e.foreign || e.needSignIn) stop(e);
       else show('Not signed out', element('pre', clean(e.message)), button('Close', close));
     }
   };
-  document.getElementById('sign-out')?.addEventListener('click', signOut);
+
+  // one listener for all, as the content of the page is replaced
+  const main = document.querySelector('main');
+
+  const arm = (every) => {
+    clearInterval(timer);
+    timer = undefined;
+    if (every > 0 && storage.getItem(SECRET) && !foreign) {
+      timer = setInterval(() => {
+        if (panel.hidden && !edited) refresh();
+      }, every * 1000);
+    }
+  };
+
+  // Puts a page of the console in place of what is shown. The tab that signed in never loads another document: one
+  // that another program served on this port would be of this origin. So the page is asked for with a challenge,
+  // and what is shown and the address change only once its proof holds. move is the history method to tell it with.
+  async function go(path, move) {
+    if (sending) return;
+    close();
+    const mine = ++turn;
+    try {
+      const got = new DOMParser().parseFromString(await page(path), 'text/html');
+      if (mine !== turn) return;
+      if (!document.querySelector('header')) main.before(got.querySelector('header'));
+      main.replaceChildren(...got.querySelector('main').childNodes);
+      document.title = got.title;
+      edited = false;
+      if (move) history[move](null, '', path);
+      arm(Number(got.body.dataset.refresh));
+    } catch (e) {
+      if (e.foreign || e.needSignIn) stop(e);
+      else if (!e.offline) show('Not shown', element('pre', clean(e.message)), button('Close', close));
+    }
+  }
+
+  // the menu and "Sign out", in a header that signing in puts there
+  const follow = (event) => {
+    const link = event.target.closest('header a');
+    // a tab with no secret has nothing to lose: its links are the browser's, and lead to the sign-in
+    if (!link || (!storage.getItem(SECRET) && !foreign)) return;
+    event.preventDefault();
+    if (!foreign) go(link.getAttribute('href'), 'pushState');
+  };
+  document.addEventListener('click', (event) => {
+    if (event.target.closest('#sign-out')) signOut();
+    else follow(event);
+  });
+  document.addEventListener('auxclick', follow); // the middle button would open the link in a new tab
+  // back and forward among the pages shown in place; the browser has changed the address already
+  globalThis.addEventListener?.('popstate', () => {
+    if (storage.getItem(SECRET)) go(location.pathname, '');
+  });
 
   const login = document.getElementById('sign-in');
   login?.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const trouble = document.getElementById('sign-in-trouble');
+    trouble.textContent = '';
     try {
-      await signIn(send, sessionStorage, login.elements.token.value.trim());
-      location.assign('/');
+      await signIn(send, storage, login.elements.token.value.trim());
     } catch (e) {
-      document.getElementById('sign-in-trouble').textContent = clean(e.message);
+      trouble.textContent = clean(e.message);
+      return;
     }
+    // no new document: the secret lives in this one. The sign-in page leaves the history with it.
+    await go('/', 'replaceState');
   });
-
-  // one listener for all, as the content of the page is replaced
-  const main = document.querySelector('main');
   main.addEventListener('click', (event) => {
     const pressed = event.target.closest('button');
     if (pressed?.classList.contains('prepare')) prepare(pressed.closest('form'), pressed);
@@ -347,16 +449,12 @@ function start() {
   // the page is taken again and put in place of what is shown; it is never loaded again by itself
   async function refresh() {
     try {
-      const html = await ownPage(send, sessionStorage, location.pathname);
-      main.querySelector('#link-lost')?.remove();
-      if (!panel.hidden || edited) return;
+      const mine = turn;
+      const html = await page(location.pathname);
+      if (!panel.hidden || edited || mine !== turn) return;
       main.replaceChildren(...new DOMParser().parseFromString(html, 'text/html').querySelector('main').childNodes);
     } catch (e) {
       if (e.foreign || e.needSignIn) stop(e);
-      else if (!main.querySelector('#link-lost')) {
-        main.prepend(element('p', `${clean(e.message)} What is shown is old; trying again.`,
-          { class: 'warn', id: 'link-lost' }));
-      }
     }
   }
 
@@ -376,12 +474,7 @@ function start() {
     }
   }
 
-  const every = Number(document.body.dataset.refresh);
-  if (every > 0 && sessionStorage.getItem(SECRET)) {
-    timer = setInterval(() => {
-      if (panel.hidden && !edited) refresh();
-    }, every * 1000);
-  }
+  arm(Number(document.body.dataset.refresh));
 }
 
 if (typeof document !== 'undefined') start();

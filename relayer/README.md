@@ -734,6 +734,17 @@ signer set or unpause that has had its signatures for more than an hour and was 
 published at least 5 minutes ago whose deadline is at least 2 minutes away (one signature of a current signer,
 while the vault is not paused).
 
+**Queued claims.** The vault queues a claim that is large without a whitelist majority among its signatures (24
+hours), or that does not fit the rolling daily limit, and pays it only when somebody calls `executeQueued` or
+`executeQueuedFrom`: no relayer does. So the page says before the claim that it will be queued (and, when not all
+relayers have signed yet, that more signatures may avoid it), reads the queue index from the claim's transaction,
+and for a claimed withdrawal shows its entry: index, amount, recipient and state (payable from a time, payable now,
+held back by the daily limit, set aside after a failed payout, paid). When the vault would pay it, the button "Pay
+my queued claim" sends `executeQueuedFrom(index, 1)` from the user's wallet (about 180,000 gas, not refunded),
+after a simulation from that account that pays exactly this entry. To find the entry the page reads at most the
+newest 256 entries of the queue; for an older one it asks for the index, which the `ClaimQueued` event of the claim
+transaction shows. It keeps nothing in the browser.
+
 To serve it: copy the directory (do not link it), set in the copy's `index.html` the three `<meta>` tags
 `bridge-chain-id`, `bridge-vault` and `bridge-registry`, and point `publish.claim_page_dir` at the copy. It is
 then at `/claim/`; it reads `relayers.json` from the same server, one level up. Another static host must give the
@@ -1384,6 +1395,14 @@ One pause per node wallet in 7 days: a second is refused with the date the next 
 `|`. `propose`, `vote proposal` and `execute` warn when the vault would not take the action, and when a raise and a cut
 of the cap both wait (the older one is signed first; if the later one is applied first, the older one is voted again).
 
+Gov checks only the format of a `param` value; its range is checked by the contract that holds the parameter, after
+the vote, and a decision it refuses is lost with its week. So `propose` and `vote proposal` also warn when a `param`
+value is outside the fixed range of its target: `ownerShare` 0.5 to 0.8, `bridgeFeeRate` and `swapFee` 0 to 0.01,
+`bridgeFee` 0 to 1, `conversionRate` 0 to 0.1, `conversionMax` 0 to 100, `delegationMin` 500000 to 100000000,
+`minDonors` 2 to 64, `maxDonorShare` up to 0.9, `creditsConfirmations` 10 to 10000. Rates and shares are fractions
+(0.005 is 0.5 %). Limits that depend on another value (the fee against the smallest deposit or withdrawal,
+`conversionMin` against `conversionMax`) are not checked before the vote.
+
 ### Membership and the bond
 
 ```sh
@@ -1540,8 +1559,13 @@ ssh -o ExitOnForwardFailure=yes -L 8547:127.0.0.1:8547 server   # and open http:
 Sign in with the content of the token file. **Never expose the console**: no port forwarding on the server, no
 reverse proxy, no `0.0.0.0`. It speaks plain HTTP, which only the SSH tunnel protects.
 
-If the tunnel dropped, do not reload the page: close the tab, restore the tunnel and open a new one (a reload is
-loaded from whatever holds the port, and that can read the tab's secret). Close the console's tabs when the tunnel ends, and do not type the token if `ssh` reported that the port was taken, or
+The tab that signed in keeps its secret in the page's memory only, and never loads another document: the menu's
+pages are put in place of what is shown, each after the console has proved that the answer is its own. So a reload
+(F5), a typed address or a bookmark opens a page with no secret, which shows the state and asks you to sign in
+again before it prepares anything; whatever answers on the port then finds nothing of the tab's. While the
+connection is lost the page says so and takes its menu away until the console answers again: restore the tunnel and
+wait, or open a new tab and sign in. Close the console's tabs when the tunnel ends, and do not type the token if
+`ssh` reported that the port was taken, or
 while the relayer raises `console-down`: another program may be answering on the port. Over plain HTTP it can show a
 false sign-in page, which the console cannot prevent. After a doubt, make a new token file.
 
@@ -1553,8 +1577,12 @@ false sign-in page, which the console cannot prevent. After a doubt, make a new 
 - What needs a file or a key on the server (`keygen`, `bond`, `apply`, `lock-bond`, `genesis-sign`) stays on the
   command line.
 - What the pages show is read at most every 30 seconds (the channels: every 5 minutes), and again after an operation.
-  The dashboard updates itself only while the console proves that it is the one answering; on an answer that is not its own the
-  page drops the tab's secret and stops. The token is typed on the sign-in page only.
+  The dashboard updates itself only while the console proves that it is the one answering; on an answer without that
+  proof the page drops the tab's secret, takes away its links and stops. It then says "This answer is not signed by
+  the console this tab signed in to": the relayer was restarted or your sign-in has ended (12 hours), or another
+  program answers on the port. The page cannot tell which, so in each case close the tab, check that the relayer runs
+  and that the tunnel is up, and sign in from a new tab. A tab that was only idle for 30 minutes is told so by the
+  console itself, and gets a link to the sign-in page. The token is typed on the sign-in page only.
 - **Pending** (applications, proposals, decisions, claims) is read with paid calls, so no page reads it by itself:
   "Read again (paid)" does, at most once in 10 minutes, and the pages show its age. After an operation it is marked old.
 - The paid reads of the operator, from the console and `ctl` together, are at most 100 of the day's
@@ -1564,7 +1592,7 @@ false sign-in page, which the console cannot prevent. After a doubt, make a new 
 - Cookies are not bound to a port: a program serving another port of `127.0.0.1` on your computer may receive the
   console's cookie, with which it can read the pages but change nothing and cause no paid read. To change something a
   tab needs the secret it got when you signed in, which it uses to sign its requests and never sends again; a new tab,
-  or a reopened browser, shows the pages and links to the sign-in page before it prepares anything.
+  a reloaded page or a reopened browser shows the pages and links to the sign-in page before it prepares anything.
 - On a shared computer other local programs can reach the tunnel's port: sign out when done.
 - If the console cannot start, the relayer runs all the same, with the alarm `console-down`.
 

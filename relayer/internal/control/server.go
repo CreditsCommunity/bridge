@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -83,6 +84,8 @@ type Server struct {
 	api      API
 	secret   string
 	listener net.Listener
+	// under is held for reading by each request under way: Serve takes it for writing before it returns.
+	under sync.RWMutex
 }
 
 // peers accepts only the connections of one user.
@@ -142,19 +145,29 @@ func NewServer(path string, api API, uid int, secretFile string) (*Server, error
 	return &Server{api: api, secret: secret, listener: peers{l, uid}}, nil
 }
 
-// Serve answers until ctx ends, then closes the socket.
+// Serve answers until ctx ends, then closes the socket. It returns only when no request is under way any more: its
+// caller closes the relayer next, and an execute must not go on with a relayer that is closing.
 func (s *Server) Serve(ctx context.Context) error {
 	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: closeTimeout, ReadTimeout: time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
+	shut := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(shut)
 		c, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		if err := srv.Shutdown(c); err != nil {
 			srv.Close()
 		}
 	})
-	defer stop()
-	if err := srv.Serve(s.listener); !errors.Is(err, http.ErrServerClosed) {
+	err := srv.Serve(s.listener)
+	if !stop() {
+		// http.Server.Serve returns as the shutdown begins, and Shutdown gives up after closeTimeout: the requests
+		// under way end before this does. An execute runs to its end, as what was confirmed is not left half done.
+		<-shut
+		s.under.Lock()
+		s.under.Unlock() //nolint:staticcheck // the lock is only waited for
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("control: %w", err)
 	}
 	return nil
@@ -221,6 +234,8 @@ func (s *Server) handler() http.Handler {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		s.under.RLock()
+		defer s.under.RUnlock()
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		mux.ServeHTTP(w, r)
 	})

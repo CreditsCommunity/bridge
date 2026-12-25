@@ -14,7 +14,8 @@ const page = await import('data:text/javascript;base64,' + Buffer.from(read('./c
 const {
   claimTypedData, collectSignatures, agreeingRecords, encodeClaimCall, claimableNow, urgentUpdates,
   collectUpdate, encodeUpdateCall, readConfig, fetchJson, loadClaim, sendClaim, loadUpdates, sendUpdate,
-  PAUSE_WARNING, VAULT_ABI,
+  PAUSE_WARNING, VAULT_ABI, loadQueued, sendQueued, queuedText, payable, readyText, queuedIndexOf,
+  QUEUE_SCAN,
 } = page;
 
 const vectors = JSON.parse(read('../../testvectors/eip712.json'));
@@ -357,7 +358,8 @@ const vaultIface = () => new ethers.Interface(VAULT_ABI);
 
 function fakeWallet(over = {}) {
   const s = { chain: '0x13882', signers: set(a, b, c), threshold: 2n, migrationTime: 0n, claimed: false, now: NOW,
-    revert: null, paused: false, pauseNonce: 0n, refusePause: null, simulated: [], sent: [], calls: [], ...over };
+    revert: null, paused: false, pauseNonce: 0n, refusePause: null, simulated: [], sent: [], calls: [],
+    queue: [], pays: 1n, queueReads: [], receipt: null, ...over };
   const iface = vaultIface();
   s.request = async ({ method, params }) => {
     s.calls.push(method);
@@ -366,6 +368,7 @@ function fakeWallet(over = {}) {
     if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + s.now.toString(16) };
     if (method === 'eth_requestAccounts') return [d.address];
     if (method === 'eth_sendTransaction') { s.sent.push(params[0]); return '0x' + 'ab'.repeat(32); }
+    if (method === 'eth_getTransactionReceipt') return s.receipt;
     assert.equal(method, 'eth_call');
     assert.equal(params[0].to, config.vault);
     const tx = iface.parseTransaction({ data: params[0].data });
@@ -388,6 +391,16 @@ function fakeWallet(over = {}) {
         if (error) throw Object.assign(new Error('reverted'), { data: iface.encodeErrorResult(error, []) });
         return '0x';
       }
+      case 'queueTail': return out(BigInt(s.queue.length));
+      case 'queueHead': return out(0n);
+      case 'queued': {
+        s.queueReads.push(Number(tx.args[0]));
+        return out(s.queue[Number(tx.args[0])] ?? entryOf({ amount: 0n }));
+      }
+      case 'executeQueuedFrom':
+        s.simulated.push(params[0]);
+        if (s.revert) throw Object.assign(new Error('reverted'), { data: iface.encodeErrorResult(s.revert, []) });
+        return out(s.pays);
       case 'claim':
         if (s.revert) throw Object.assign(new Error('reverted'), { data: iface.encodeErrorResult(s.revert, []) });
         return out(0);
@@ -395,6 +408,13 @@ function fakeWallet(over = {}) {
     }
   };
   return s;
+}
+
+// an entry of the vault's queue, as queued(index) answers it
+function entryOf(over = {}) {
+  return { withdrawalId: 7n, kind: 0, delayed: false, paid: false, unlockTime: NOW - 10n, firstSeen: NOW - 10n,
+    to: '0x' + '0b'.repeat(20), fallbackTo: ethers.ZeroAddress, amount: 1_500_000_000n, creditsTo: ethers.ZeroHash,
+    ...over };
 }
 
 // a web of relayers: host -> {path -> body}
@@ -529,6 +549,106 @@ test('nothing is sent when the simulation fails, the id is claimed or the networ
   }
   const got = await load(fakeWallet({ revert: 'PausedClaimRefused' }), await web());
   assert.match(got.refused, /paused/i);
+});
+
+// --- the vault's queue
+
+const others = (n) => Array.from({ length: n }, (_, i) => entryOf({ withdrawalId: 1000n + BigInt(i) }));
+const queuedOf = (wallet, more = {}) => loadQueued({ config, id: 7n, request: wallet.request, ...more });
+
+test('a queued claim is found with its index, state and unlock time', async () => {
+  const SET_ASIDE = (1n << 64n) - 1n;
+  for (const [entry, over, state, text] of [
+    [{ unlockTime: NOW + 3600n, delayed: true }, {}, 'waiting', /can be paid from .*GMT/],
+    [{}, {}, 'payable', /can be paid now/],
+    [{}, { pays: 0n }, 'limit', /daily limit holds it back/],
+    [{ unlockTime: SET_ASIDE }, { pays: 0n }, 'aside', /set it aside.*fail again/],
+    [{ unlockTime: SET_ASIDE }, {}, 'aside', /set it aside.*would be paid now/],
+    [{ paid: true }, {}, 'paid', /has been paid/],
+    [{}, { revert: 'VaultPaused' }, 'refused', /vault is paused/],
+  ]) {
+    const wallet = fakeWallet({ queue: [...others(3), entryOf(entry), ...others(2)], ...over });
+    const q = await queuedOf(wallet);
+    assert.equal(q.found, true);
+    assert.equal(q.index, 3n);
+    assert.equal(q.state, state);
+    assert.equal(q.amount, 1_500_000_000n);
+    assert.equal(q.unlockTime, entry.unlockTime ?? NOW - 10n);
+    assert.match(queuedText(q), text);
+    assert.match(queuedText(q), /entry 3 of the vault’s queue/);
+    assert.equal(payable(q), state === 'payable' || (state === 'aside' && over.pays !== 0n));
+    assert.equal(wallet.sent.length, 0);
+  }
+});
+
+test('the search of the queue is bounded, newest first, and an index given finds an older entry', async () => {
+  const long = [entryOf(), ...others(QUEUE_SCAN + 40)];
+  const wallet = fakeWallet({ queue: long });
+  const missed = await queuedOf(wallet);
+  assert.deepEqual([missed.found, missed.complete, missed.scanned], [false, false, QUEUE_SCAN]);
+  assert.equal(wallet.queueReads.length, QUEUE_SCAN);
+  assert.equal(Math.min(...wallet.queueReads), long.length - QUEUE_SCAN);
+  assert.match(queuedText(missed), /enter its queue index/);
+  // the index typed, or kept from the claim: one read
+  const hinted = fakeWallet({ queue: long });
+  const q = await queuedOf(hinted, { hint: 0n });
+  assert.deepEqual([q.found, q.index, hinted.queueReads.length], [true, 0n, 1]);
+  // a wrong index is not believed: the entry must be this withdrawal's
+  const wrong = await queuedOf(fakeWallet({ queue: long }), { hint: 5n });
+  assert.equal(wrong.found, false);
+  // a short queue read whole without it: the claim was paid at once
+  const paid = await queuedOf(fakeWallet({ queue: others(5) }));
+  assert.deepEqual([paid.found, paid.complete], [false, true]);
+  assert.match(queuedText(paid), /claimed and paid/);
+  // found near the tail: the search stops there
+  const near = fakeWallet({ queue: [...others(100), entryOf(), ...others(3)] });
+  assert.equal((await queuedOf(near)).index, 100n);
+  assert.ok(near.queueReads.length <= 16);
+});
+
+test('the queue index is read from the claim transaction, of this vault and this withdrawal only', async () => {
+  const iface = vaultIface();
+  const log = (address, id, index) => ({ address,
+    ...iface.encodeEventLog('ClaimQueued', [id, index, NOW, false]) });
+  const of = (logs) => queuedIndexOf({ config, id: 7n, hash: '0x' + 'ab'.repeat(32), tries: 2, waitMs: 1,
+    request: fakeWallet({ receipt: logs && { status: '0x1', logs } }).request });
+  assert.equal(await of([log('0x' + '0e'.repeat(20), 7n, 9n), log(config.vault, 8n, 4n), log(config.vault, 7n, 5n)]), 5n);
+  assert.equal(await of([{ address: config.vault, topics: [ethers.id('Other()')], data: '0x' }]), null);
+  assert.equal(await of(null), null, 'not mined in time');
+});
+
+test('a queued claim is paid from the user’s wallet by its index, simulated first', async () => {
+  const queue = [...others(3), entryOf()];
+  const q = await queuedOf(fakeWallet({ queue }));
+  const wallet = fakeWallet({ queue });
+  assert.equal(await sendQueued({ config, queued: q, request: wallet.request }), '0x' + 'ab'.repeat(32));
+  const data = vaultIface().encodeFunctionData('executeQueuedFrom', [3n, 1n]);
+  assert.deepEqual(wallet.sent, [{ from: d.address, to: config.vault, data }]);
+  assert.deepEqual(wallet.simulated, [{ from: d.address, to: config.vault, data }]);
+  assert.ok(wallet.calls.lastIndexOf('eth_call') < wallet.calls.indexOf('eth_sendTransaction'));
+});
+
+test('nothing is sent for a queued claim the vault would not pay, a changed queue or another network', async () => {
+  const queue = [...others(3), entryOf()];
+  const q = await queuedOf(fakeWallet({ queue }));
+  for (const [over, error] of [[{ pays: 0n }, /would not pay/], [{ revert: 'VaultPaused' }, /paused/],
+    [{ revert: 'LowGas' }, /gas/], [{ queue: [...others(3), entryOf({ paid: true })] }, /paid already/],
+    [{ queue: others(4) }, /queue changed/], [{ chain: '0x1' }, /network/i]]) {
+    const wallet = fakeWallet({ queue, ...over });
+    await assert.rejects(sendQueued({ config, queued: q, request: wallet.request }), error);
+    assert.equal(wallet.sent.length, 0);
+  }
+  await assert.rejects(sendQueued({ config, queued: { found: false }, request: fakeWallet().request }), /No queued/);
+});
+
+test('no text promises a payment that nobody makes', () => {
+  const got = { answered: 3, total: 5, have: 2, outcome: 'queued' };
+  assert.match(readyText(got, 3), /not paid by itself/);
+  assert.match(readyText(got, 3), /2 of 3 relayers have signed: with more signatures the vault may pay at once/);
+  assert.doesNotMatch(readyText({ ...got, have: 3 }, 3), /more signatures/);
+  assert.match(readyText({ ...got, outcome: 'paid' }, 3), /pay this claim at once/);
+  assert.doesNotMatch(js, /pay it later|it is paid, or it waits/);
+  assert.match(html, /id="pay"/);
 });
 
 // --- the page itself

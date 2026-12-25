@@ -220,15 +220,15 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	if i := slices.Index(rest, p.resume); i > 0 {
 		rest = append(slices.Clone(rest[i:]), rest[:i]...)
 	}
-	// reading ends before the step does; the first part has half of the reading
-	read, frontEnd, cancel := ctx, ctx, func() {}
+	// reading ends before the step does; the rest has at most half of the reading
+	read, restEnd, cancel := ctx, ctx, func() {}
 	if end, ok := ctx.Deadline(); ok {
 		left := time.Until(end)
 		readEnd := end.Add(-min(submitReserve, left/3))
-		var cancelFront context.CancelFunc
+		var cancelRest context.CancelFunc
 		read, cancel = context.WithDeadline(ctx, readEnd)
-		frontEnd, cancelFront = context.WithDeadline(read, readEnd.Add(-time.Until(readEnd)/2))
-		defer cancelFront()
+		restEnd, cancelRest = context.WithDeadline(read, readEnd.Add(-time.Until(readEnd)/2))
+		defer cancelRest()
 	}
 	defer cancel()
 
@@ -239,16 +239,21 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	p.rechecks = 0
 	p.reads = map[string]keptRead{}
 	defer func() { p.reads = nil }()
-	for queue := front; len(queue) > 0; {
-		later, started, _ := run.pass(frontEnd, queue, true)
+	// The front goes first, the first of each line with it; the rest is read and sent while those are in the air.
+	// Then the lines go on, one certificate after the other for as long as each one is taken and there is time: a
+	// strict channel takes one id a transaction, and the relayer whose turn it is (turns go by runs of ids, turnRun)
+	// sends the next as soon as the one before it is applied, not a cycle later.
+	later, _, _ := run.pass(read, front, true)
+	_, _, cut := run.pass(restEnd, rest, false)
+	run.finish()
+	for queue := later; len(queue) > 0 && read.Err() == nil; {
+		next, started, _ := run.pass(read, queue, true)
 		run.finish()
-		if started == 0 || frontEnd.Err() != nil {
+		if started == 0 {
 			break
 		}
-		queue = later
+		queue = next
 	}
-	_, _, cut := run.pass(read, rest, false)
-	run.finish()
 	switch {
 	case cut == nil:
 		p.resume, p.behindSince = pair{}, 0

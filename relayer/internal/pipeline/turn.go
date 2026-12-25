@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -20,6 +21,22 @@ const (
 	turnsApart = 4
 	lateSpread = time.Minute
 )
+
+// turnRun is how many consecutive ids of a strict channel share their turns (spec 7.10, revision 9.17). Such a
+// channel takes one id a transaction, each only after the one before it: with a start of its own for every id, the
+// relayer whose turn came learnt in its next cycle that the id before was applied, and the channel moved one id a
+// cycle. With runs, the one that sent an id is the first for the next and sends it at once.
+const turnRun = 16
+
+// turnKey is what gives a certificate its place in the turns: its key, or the run of its id on a strict channel.
+func turnKey(t cert.Type, key string) string {
+	if t == cert.Burn || t == cert.ExchangeDebits {
+		if n, err := strconv.ParseUint(key, 10, 64); err == nil {
+			return "run " + strconv.FormatUint(n/turnRun, 10)
+		}
+	}
+	return key
+}
 
 // Distance is self's place in the turns of a certificate at a target, among the members of its copy in the order of
 // the set: 0 sends first. moved is how often the start has moved on (a refusal or a lost relay). One that is not a
@@ -34,7 +51,7 @@ func Distance(members []cert.Member, self common.Address, t cert.Type, key strin
 	if at < 0 {
 		return len(signers)
 	}
-	h := sha256.Sum256([]byte(t.Name() + "|" + key + "|" + target.String()))
+	h := sha256.Sum256([]byte(t.Name() + "|" + turnKey(t, key) + "|" + target.String()))
 	n := uint64(len(signers))
 	start := (binary.BigEndian.Uint64(h[:])%n + uint64(moved)%n) % n
 	return int((uint64(at) + n - start) % n)

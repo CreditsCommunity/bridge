@@ -47,3 +47,41 @@ func TestStressTurnsHoldInAQueuedStrictChannel(t *testing.T) {
 		t.Fatal("the fourth in turn sent at once what had become relayable only now")
 	}
 }
+
+// Found by stress-load on the first fix of S3-1 (run 51710529389: 35 of 120 withdrawals recorded in 22 minutes): with
+// a turn order of its own for every id, a strict channel moved one id a cycle, since the relayer whose turn came
+// learnt only in its next cycle that the id before was applied. Consecutive ids share their turns (runs of 16), and
+// the one whose turn it is sends them one after the other in a single step.
+func TestStressAStrictChannelMovesMoreThanOneIDAStep(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 5, 0)
+	for _, x := range r.nodes {
+		x.turn = 15 * time.Second
+		x.build()
+	}
+	facts := r.burns(6)
+	for _, f := range facts {
+		r.sign(burnItem(f), seq(5)...)
+	}
+	var members []cert.Member
+	for _, id := range r.w.Identities {
+		members = append(members, cert.Member{Signer: id.Signer.Address()})
+	}
+	var first *node
+	for i, m := range members {
+		if pipeline.Distance(members, m.Signer, cert.Burn, facts[0].Key(), cert.TargetCustody, 0) == 0 {
+			first = r.nodes[i]
+		}
+		for _, f := range facts[1:] {
+			if a, b := pipeline.Distance(members, m.Signer, cert.Burn, facts[0].Key(), cert.TargetCustody, 0),
+				pipeline.Distance(members, m.Signer, cert.Burn, f.Key(), cert.TargetCustody, 0); a != b {
+				t.Fatalf("burn %s has another turn order than burn %s", f.Key(), facts[0].Key())
+			}
+		}
+	}
+	first.collect()
+	first.submit()
+	if got := r.relays(cert.Burn); got != len(facts) {
+		t.Fatalf("one step of the relayer whose turn it is recorded %d of %d withdrawals", got, len(facts))
+	}
+}

@@ -739,21 +739,44 @@ func TestSliceTriggeredOncePerSlot(t *testing.T) {
 	e.run(t, loops.SliceStep)
 }
 
-func TestNoSliceTriggerWhilePaused(t *testing.T) {
+// A paused Token takes no slice, but a replay of its records is confirmed only by a snapshot of a later hour: the
+// call is made once in an hour that has no snapshot, and not again in that hour.
+func TestPausedTokenIsCalledOnlyForTheHourlySnapshot(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
 	e := c.Envs[0]
 	calls := 0
 	e.L.Ten.Token = countedToken{e.Ten.Token, &calls}
 	advanceTo(t, c.W, 0, 3*time.Hour+time.Second)
-	for range 3 {
-		e.freshEpoch(t)
-		e.L.View.TokenPause.Kind = 1
-		must(t, loops.SliceStep(ctx, e.L))
-		c.W.Advance(121 * time.Second)
+	hourOfSnapshot := func() uint64 {
+		snaps, err := e.Ten.Token.Snapshot(ctx)
+		must(t, err)
+		if len(snaps) == 0 {
+			return 0
+		}
+		return snaps[len(snaps)-1].Period
 	}
-	if calls != 0 {
-		t.Fatalf("%d calls while paused", calls)
+	for hour := range 2 {
+		before := calls
+		had := hourOfSnapshot() == uint64(c.W.NowMs())/3_600_000
+		for range 4 {
+			e.freshEpoch(t)
+			e.L.View.TokenPause.Kind = 1
+			must(t, loops.SliceStep(ctx, e.L))
+			c.W.Advance(121 * time.Second)
+		}
+		want := 1
+		if had {
+			want = 0
+		}
+		if calls-before != want || hourOfSnapshot() != uint64(c.W.NowMs())/3_600_000 {
+			t.Fatalf("hour %d: %d calls while paused, want %d; snapshot of hour %d", hour, calls-before, want,
+				hourOfSnapshot())
+		}
+		c.W.Advance(time.Hour - 484*time.Second)
+	}
+	if calls == 0 {
+		t.Fatal("no call in two paused hours")
 	}
 }
 

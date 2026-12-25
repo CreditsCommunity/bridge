@@ -20,6 +20,7 @@ const (
 	mBurn           = "getBurn"
 	mBurnsFrom      = "getBurnsFrom"
 	mNextWithdrawal = "getNextWithdrawalId"
+	mNextCredit     = "getNextCreditId"
 	mCredit         = "getCredit"
 	mCreditsFrom    = "getCreditsFrom"
 	mOpenCredits    = "getOpenCredits"
@@ -137,6 +138,8 @@ type Token interface {
 	NextWithdrawalID(ctx context.Context) (uint64, error)
 	Credit(ctx context.Context, id uint64) (CreditRecord, bool, error)
 	CreditsFrom(ctx context.Context, id uint64, n int) ([]CreditRecord, error)
+	// NextCreditID is the id the next credit takes: the list getters show only the kept ones below it.
+	NextCreditID(ctx context.Context) (uint64, error)
 	OpenCredits(ctx context.Context) (OpenCredits, error)
 	Debits(ctx context.Context) (DebitsState, error)
 	Shortfalls(ctx context.Context) (Shortfalls, error)
@@ -188,6 +191,8 @@ func (t *token) BurnsFrom(ctx context.Context, id uint64, n int) ([]BurnRecord, 
 func (t *token) NextWithdrawalID(ctx context.Context) (uint64, error) {
 	return t.long(ctx, mNextWithdrawal)
 }
+
+func (t *token) NextCreditID(ctx context.Context) (uint64, error) { return t.long(ctx, mNextCredit) }
 
 func fillCredit(r *record, c *CreditRecord) {
 	c.ID, c.Kind, c.Wallet = r.u64(), uint8(r.small(2)), r.word()

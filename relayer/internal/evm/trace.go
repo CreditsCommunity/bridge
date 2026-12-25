@@ -354,7 +354,12 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 			given++
 		}
 	}
-	x.set(AlarmTraceDisagree, differ)
+	// a source whose trace cannot be read is one that gives another answer: without the alarm it could keep every
+	// claim made through a contract "not traced" and nobody would know
+	if malformed != nil {
+		x.log.Error("alarm "+AlarmTraceDisagree, "tx", hash, "error", malformed)
+	}
+	x.set(AlarmTraceDisagree, differ || malformed != nil)
 	enough := given >= 2 || given == 1 && x.trustOne
 	switch {
 	case differ || malformed != nil: // never a guess

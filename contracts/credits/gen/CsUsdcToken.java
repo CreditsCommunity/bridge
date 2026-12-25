@@ -230,8 +230,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         throw Err.err("state", "admin");
     }
 
+    /** Runs the lazy work and nothing else (the hourly snapshot, the buyback slot, the due decisions): open in every state. */
     @Override
     public void register() {
+        begin(OPEN);
     }
 
     /** Token holds no CS: every payment throws, so the node returns it (§5.2). */
@@ -721,6 +723,12 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public long getNextWithdrawalId() {
         return ledger.nextBurn;
+    }
+
+    /** The id the next credit takes: getCreditsFrom shows only the kept ones below it. */
+    @Getter
+    public long getNextCreditId() {
+        return ledger.nextCredit;
     }
 
     /**

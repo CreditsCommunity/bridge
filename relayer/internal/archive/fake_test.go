@@ -5,6 +5,7 @@ package archive
 // the same page).
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -40,8 +41,9 @@ type fakeState struct {
 	Claims                          []contracts.FalseClaimRec
 	NextBurn, NextCredit, NextDebit uint64
 	NextOrder, NextClaim            uint64
-	Acc                             uint64 // the accumulator of the channels: the records as emitted
-	LastMs                          int64  // the contract's clock: the latest block time it has seen
+	Open                            []uint64 // credits that stay open: Token keeps them however old
+	Acc                             uint64   // the accumulator of the channels: the records as emitted
+	LastMs                          int64    // the contract's clock: the latest block time it has seen
 	Periods                         []uint64
 	Words                           [][]uint64
 }
@@ -50,13 +52,17 @@ func (s *fakeState) keep() {
 	if n := len(s.Burns) - kept; n > 0 {
 		s.Burns = s.Burns[n:]
 	}
-	if n := len(s.Credits) - kept; n > 0 {
-		s.Credits = s.Credits[n:]
-	}
+	// a credit is kept while open, and among the last 512 ids (Ledger)
+	s.Credits = slices.DeleteFunc(s.Credits, func(c contracts.CreditRecord) bool {
+		return c.ID+kept < s.NextCredit && !slices.Contains(s.Open, c.ID)
+	})
 	if n := len(s.Debits) - kept; n > 0 {
 		s.Debits = s.Debits[n:]
 	}
+	// Mint drops the order of the lowest deposit id, not the oldest one (Orders.add)
 	if n := len(s.Orders) - 1024; n > 0 {
+		s.Orders = slices.Clone(s.Orders)
+		slices.SortStableFunc(s.Orders, func(a, b contracts.OrderRecord) int { return cmp.Compare(a.DepositID, b.DepositID) })
 		s.Orders = s.Orders[n:]
 	}
 	if n := len(s.Claims) - 256; n > 0 {
@@ -101,7 +107,7 @@ func (s *fakeState) run(caller [32]byte, method string, params []*general.Varian
 			s.Acc += 1000 + s.NextBurn
 			s.NextBurn++
 		}
-	case "toExchange", "relayOrder", "slice", "toExchangeMany":
+	case "toExchange", "relayOrder", "slice", "toExchangeMany", "toExchangeOpen":
 		n := 1
 		if method == "toExchangeMany" {
 			n, _ = strconv.Atoi(arg(0))
@@ -112,6 +118,9 @@ func (s *fakeState) run(caller [32]byte, method string, params []*general.Varian
 		for range n {
 			s.Credits = append(s.Credits, contracts.CreditRecord{ID: s.NextCredit, Kind: kind, Wallet: caller,
 				Amount: units.CsUSDC(2000 + s.NextCredit), Price: 5, TimeMs: timeMs, Residual: units.CsUSDC(s.NextCredit)})
+			if method == "toExchangeOpen" {
+				s.Open = append(slices.Clone(s.Open), s.NextCredit)
+			}
 			s.NextCredit++
 		}
 	case "debit":
@@ -174,10 +183,11 @@ func claimLine(c contracts.FalseClaimRec) string {
 var fakeWords = map[cert.Target]int{cert.TargetToken: 21, cert.TargetMint: 16, cert.TargetCustody: 12,
 	cert.TargetExchange: 15}
 
+// listFrom is a list getter as the contracts answer it: the kept records among the ids id to id+n-1 (n at most 100).
 func listFrom[T any](all []T, id uint64, n int, idOf func(T) uint64, line func(T) string) string {
 	var out []string
 	for _, r := range all {
-		if idOf(r) >= id && len(out) < n {
+		if idOf(r) >= id && idOf(r)-id < uint64(min(n, 100)) {
 			out = append(out, line(r))
 		}
 	}
@@ -221,6 +231,12 @@ func (s *fakeState) get(target cert.Target, method string, params []*general.Var
 				out = claimLine(c)
 			}
 		}
+	case "getNextWithdrawalId":
+		return credits.VLong(int64(s.NextBurn)), nil
+	case "getNextCreditId":
+		return credits.VLong(int64(s.NextCredit)), nil
+	case "getNextDebitId":
+		return credits.VLong(int64(s.NextDebit)), nil
 	case "getMintedBelow":
 		out = fmt.Sprintf("0|%d", s.NextOrder)
 	case "getSnapshot":

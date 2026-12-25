@@ -517,6 +517,20 @@ func (a *Archive) live(ctx context.Context, src Source, id uint64) ([]Record, er
 	return out, nil
 }
 
+// next is the id the next record of src takes in the contract: every id below it was made.
+func (a *Archive) next(ctx context.Context, src Source) (uint64, error) {
+	t := a.ten()
+	switch src {
+	case Burns:
+		return t.Token.NextWithdrawalID(ctx)
+	case Credits:
+		return t.Token.NextCreditID(ctx)
+	case Debits:
+		return t.Exchange.NextDebitID(ctx)
+	}
+	return 0, fmt.Errorf("archive: %s has no list", src)
+}
+
 // one reads the record of id as the contract keeps it now.
 func (a *Archive) one(ctx context.Context, src Source, id uint64) (r Record, ok bool, err error) {
 	t := a.ten()
@@ -603,6 +617,17 @@ func (a *Archive) Step(ctx context.Context, e Depth) error {
 	return errors.Join(errs...)
 }
 
+const (
+	// keptLists is how many of their newest burns, credits and debits Token and Exchange keep (Ledger.KEPT, Exchange's
+	// debits). It only says where to look first: a contract that keeps more or fewer is read rightly, by more
+	// replays.
+	keptLists = 512
+	// keptSets is how many of its newest signer sets Registry keeps in full (Sets.KEEP); a hint, as keptLists is.
+	keptSets = 64
+	// scanPages bounds the pages of 100 ids one Step reads from the cursor before it goes to the newest keptLists.
+	scanPages = 16
+)
+
 func cursorName(src Source) string { return "archive." + string(src) }
 
 // advance moves the cursor of src over the records that are final.
@@ -631,8 +656,29 @@ func (a *Archive) stepList(ctx context.Context, src Source) error {
 	if err != nil {
 		return err
 	}
+	end, err := a.next(ctx, src)
+	if err != nil {
+		return err
+	}
+	// The contract's list shows the kept records among 100 ids, so an id it made and no longer shows is known only
+	// by the next id. Such ids, as far as they follow each other, are one gap; the first gap the store lacks is
+	// replayed, the later ones by the Steps after it.
 	var gapErr error
-	for next := cursor; ; {
+	asked, open, gapFrom := false, false, uint64(0)
+	closeGap := func(to uint64) {
+		if open && !asked && gapErr == nil {
+			asked, gapErr = a.fill(src, gapFrom, to)
+		}
+		open = false
+	}
+	pages := 0
+	for next := cursor; next < end; pages++ {
+		if pages == scanPages && end-next > keptLists {
+			// far behind: the newest records are kept before they leave the contract too, and what lies between is
+			// read as the cursor comes to it
+			closeGap(end - keptLists - 1)
+			next = end - keptLists
+		}
 		l, err := a.live(ctx, src, next)
 		if err != nil {
 			return err
@@ -641,26 +687,33 @@ func (a *Archive) stepList(ctx context.Context, src Source) error {
 		if err != nil {
 			return err
 		}
-		if len(l) == 0 {
-			break
-		}
-		if first := l[0].ID; first > next && gapErr == nil {
-			gapErr = a.fill(src, next, first-1)
-		}
-		for i, r := range l {
-			if r.ID < next || i > 0 && r.ID != l[i-1].ID+1 {
+		at := next
+		for _, r := range l {
+			if r.ID < at || r.ID-next >= txPage {
 				return fmt.Errorf("the contract gave record %d out of order", r.ID)
+			}
+			if r.ID > at && !open {
+				open, gapFrom = true, at
+			}
+			if open {
+				closeGap(r.ID - 1)
 			}
 			r.Seq = head
 			if err := a.see(r); err != nil {
 				return err
 			}
+			at = r.ID + 1
 		}
-		next = l[len(l)-1].ID + 1
-		if len(l) < txPage {
-			break
+		// a record made since the next id was read is no gap before it: the next Step reads it
+		if pageEnd := min(next+txPage, end); at < pageEnd {
+			if !open {
+				open, gapFrom = true, at
+			}
+			at = pageEnd
 		}
+		next = at
 	}
+	closeGap(end - 1)
 	return errors.Join(gapErr, a.advance(src, cursor))
 }
 
@@ -673,26 +726,26 @@ func (a *Archive) held(src Source, id uint64) (bool, error) {
 	return final, err
 }
 
-// fill has the records from..to replayed, those the store does not have yet.
-func (a *Archive) fill(src Source, from, to uint64) error {
+// fill has the records from..to replayed, those the store does not have yet; asked is false when it has them all.
+func (a *Archive) fill(src Source, from, to uint64) (asked bool, err error) {
 	for ; from <= to; from++ {
 		ok, err := a.held(src, from)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !ok {
 			break
 		}
 	}
 	if from > to {
-		return nil
+		return false, nil
 	}
 	// a longer gap is filled by the replays after this one
-	err := a.request(src, from, from, min(to, from+maxRebuild-1))
+	err = a.request(src, from, from, min(to, from+maxRebuild-1))
 	if err != nil && !errors.Is(err, ErrReplaying) && !errors.Is(err, ErrUnverified) { // those are waits
-		return err
+		return true, err
 	}
-	return nil
+	return true, nil
 }
 
 // stepOrders follows Mint's orders, whose ids are deposit ids: sparse, and not created in order. The cursor
@@ -812,7 +865,7 @@ func (a *Archive) stepClaims(ctx context.Context) error {
 					break
 				}
 			}
-			if err := a.fill(FalseClaims, next, first-1); err != nil {
+			if _, err := a.fill(FalseClaims, next, first-1); err != nil {
 				return err
 			}
 			next = first - 1
@@ -870,12 +923,26 @@ func (a *Archive) stepSets(ctx context.Context) error {
 	if err != nil || len(current.Members) == 0 { // none before the genesis
 		return err
 	}
-	for nonce := cursor; nonce <= current.Nonce && nonce <= math.MaxInt64; nonce++ {
+	// Registry keeps its newest sets in full and of older ones the hash or nothing: such a set is never to be had
+	// again, so the cursor passes it. A store far behind starts at the oldest set Registry may still keep.
+	from, gone := cursor, map[uint64]bool{}
+	if current.Nonce >= keptSets && current.Nonce-keptSets+1 > from && current.Nonce <= math.MaxInt64 {
+		oldest := current.Nonce - keptSets + 1
+		v, ok, err := reg.SignerSetRecord(ctx, int64(oldest-1))
+		if err != nil {
+			return err
+		}
+		if !ok || !v.Kept { // sets leave by age: none before it is kept either
+			from = oldest
+		}
+	}
+	for nonce := from; nonce <= current.Nonce && nonce <= math.MaxInt64; nonce++ {
 		v, ok, err := reg.SignerSetRecord(ctx, int64(nonce))
 		if err != nil {
 			return err
 		}
 		if !ok || !v.Kept {
+			gone[nonce] = true
 			continue
 		}
 		head, err := a.head(ctx)
@@ -886,7 +953,21 @@ func (a *Archive) stepSets(ctx context.Context) error {
 			return err
 		}
 	}
-	return a.advance(SignerSets, cursor)
+	next := max(cursor, from)
+	for {
+		_, _, final, ok, err := a.st.Record(storeName(SignerSets), next)
+		if err != nil {
+			return err
+		}
+		if !gone[next] && (!ok || !final) {
+			break
+		}
+		next++
+	}
+	if next == cursor {
+		return nil
+	}
+	return a.st.SetCursor(cursorName(SignerSets), next)
 }
 
 // ---- Get ----------------------------------------------------------------------------------------------------
@@ -930,11 +1011,12 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 	from, to := id, id
 	switch src {
 	case Burns, Credits, Debits:
-		l, err := a.live(ctx, src, id)
+		// the contract shows no record it no longer keeps: only its next id says whether it made this one
+		end, err := a.next(ctx, src)
 		if err != nil {
 			return none, err
 		}
-		if len(l) == 0 {
+		if id >= end {
 			return none, ErrNotFound
 		}
 		cursor, err := a.st.Cursor(cursorName(src))
@@ -948,8 +1030,9 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 				break
 			}
 		}
-		if first := l[0].ID; first > id {
-			to = min(first-1, from+maxRebuild-1)
+		// with it, the later ids that are too old for the contract to keep
+		if end > keptLists && id < end-keptLists {
+			to = min(end-keptLists-1, from+maxRebuild-1)
 		}
 	}
 	return none, a.request(src, id, from, to)

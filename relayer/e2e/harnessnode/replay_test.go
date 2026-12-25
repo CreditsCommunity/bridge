@@ -113,7 +113,7 @@ func TestReplayHarnessNodeHistory(t *testing.T) {
 		})
 	}
 	// Before the genesis Token takes register only ("state: closed" else): two of them succeed, around a call that
-	// throws and a payment Token refuses. No snapshot exists yet, so the replay is held to the outcomes: the replayer
+	// throws and a payment Token refuses. The replayer is given no snapshot here, so the replay is held to the outcomes: the replayer
 	// stops with an error when a call that succeeded on chain fails on its executor.
 	if r := call("register"); r.Code != 0 {
 		t.Fatalf("register: %+v", r)

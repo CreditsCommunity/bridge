@@ -21,9 +21,11 @@ type liveToken struct {
 	w *world
 }
 
+// pick is a list getter as the contracts answer it: the kept records among the ids id to id+n-1 (n at most 100), not
+// the next n kept ones (Token's from, Exchange's getDebitsFrom).
 func pick[T any](all []T, id uint64, n int, idOf func(T) uint64) (out []T) {
 	for _, r := range all {
-		if idOf(r) >= id && len(out) < n {
+		if idOf(r) >= id && idOf(r)-id < uint64(min(n, 100)) {
 			out = append(out, r)
 		}
 	}
@@ -56,6 +58,8 @@ func (l liveToken) Credit(_ context.Context, id uint64) (contracts.CreditRecord,
 func (l liveToken) CreditsFrom(_ context.Context, id uint64, n int) ([]contracts.CreditRecord, error) {
 	return pick(l.w.state.Credits, id, n, creditID), nil
 }
+func (l liveToken) NextWithdrawalID(context.Context) (uint64, error)       { return l.w.state.NextBurn, nil }
+func (l liveToken) NextCreditID(context.Context) (uint64, error)           { return l.w.state.NextCredit, nil }
 func (l liveToken) Snapshot(context.Context) ([]contracts.Snapshot, error) { return snapshotsOf(l.w) }
 
 func snapshotsOf(w *world) ([]contracts.Snapshot, error) {
@@ -77,6 +81,7 @@ func (l liveExchange) Debit(_ context.Context, id uint64) (contracts.DebitRecord
 func (l liveExchange) DebitsFrom(_ context.Context, id uint64, n int) ([]contracts.DebitRecord, error) {
 	return pick(l.w.state.Debits, id, n, debitID), nil
 }
+func (l liveExchange) NextDebitID(context.Context) (uint64, error) { return l.w.state.NextDebit, nil }
 func (l liveExchange) Snapshot(context.Context) ([]contracts.Snapshot, error) {
 	return snapshotsOf(l.w)
 }
@@ -544,6 +549,7 @@ func TestRebuildMismatchAlarm(t *testing.T) {
 		"a record the source keeps": func(r *rig) { r.w.state.Burns[2].Amount++ }, // burn 90: the first kept is 88
 		"a record the contract never made": func(r *rig) {
 			r.w.state.Burns = r.w.state.Burns[:len(r.w.state.Burns)-1]
+			r.w.state.NextBurn-- // the next id says what the contract made: it drops old records
 		},
 		"the own archive": func(r *rig) {
 			rec := *r.get(Burns, 3).Burn
@@ -661,6 +667,59 @@ func TestArchiveDigestsAndSignerSets(t *testing.T) {
 		t.Errorf("period 7: %+v", rec.Digest)
 	}
 	r.get(SignerSets, 2)
+}
+
+// agedRegistry keeps its sets as Registry does: the newest 64 in full, of the 256 before them the hash alone.
+type agedRegistry struct {
+	contracts.Registry
+	nonce *uint64
+	reads *int
+}
+
+func (l agedRegistry) CopySet(context.Context, int64) (contracts.CopySet, error) {
+	return contracts.CopySet{Nonce: *l.nonce, Members: []cert.Member{{}}}, nil
+}
+
+func (l agedRegistry) SignerSetRecord(_ context.Context, nonce int64) (contracts.SetRecord, bool, error) {
+	*l.reads++
+	n := uint64(nonce)
+	if n > *l.nonce || n+64+256 <= *l.nonce {
+		return contracts.SetRecord{}, false, nil
+	}
+	return contracts.SetRecord{Nonce: n, Kept: n+64 > *l.nonce, Hash: [32]byte{byte(n + 1)}}, true, nil
+}
+
+// A store that begins when Registry has dropped old sets does not read every nonce again in every Step.
+func TestSignerSetCursorPassesTheSetsRegistryNoLongerKeeps(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	nonce, reads := uint64(500), 0
+	ten := contracts.Ten{Registry: agedRegistry{nonce: &nonce, reads: &reads}}
+	r.a = New(r.st, r.pub, r.peers, func() contracts.Ten { return ten }, Options{Chain: r.w, Bridge: bridgeKey})
+	r.settle()
+	r.w.deepen(10)
+	r.step()
+	if cur, err := r.st.Cursor(cursorName(SignerSets)); err != nil || cur != 501 {
+		t.Fatalf("cursor %d, %v", cur, err)
+	}
+	for _, id := range []uint64{437, 500} {
+		if rec := r.get(SignerSets, id); rec.Set == nil || rec.Set.Nonce != id {
+			t.Errorf("set %d: %+v", id, rec)
+		}
+	}
+	reads = 0
+	r.step()
+	if reads > 2 {
+		t.Errorf("%d sets read in a Step with nothing new", reads)
+	}
+	// and one whose cursor stopped among sets that have left since
+	must(t, r.st.SetCursor(cursorName(SignerSets), 300))
+	nonce = 520
+	r.settle()
+	r.w.deepen(10)
+	r.step()
+	if cur, _ := r.st.Cursor(cursorName(SignerSets)); cur != 521 {
+		t.Errorf("cursor %d", cur)
+	}
 }
 
 func TestGetWithoutTheContractIsAnError(t *testing.T) {

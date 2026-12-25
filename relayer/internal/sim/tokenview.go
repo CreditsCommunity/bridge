@@ -80,6 +80,11 @@ func (v *tokenView) NextWithdrawalID(context.Context) (out uint64, err error) {
 	return out, nil
 }
 
+func (v *tokenView) NextCreditID(context.Context) (out uint64, err error) {
+	v.read(func(t *tokenModel) { out = t.nextCredit })
+	return out, nil
+}
+
 func (v *tokenView) Credit(_ context.Context, id uint64) (out contracts.CreditRecord, ok bool, err error) {
 	v.read(func(t *tokenModel) {
 		if _, ok = t.credits[id]; ok {
@@ -193,7 +198,8 @@ func (v *tokenView) VaultView(context.Context) (out cert.VaultValues, hour uint6
 
 func (v *tokenView) Register(context.Context) error {
 	defer v.lock()()
-	return v.send("register", nil, func(c *callCtx, m model) { m.begin(c); m.(*tokenModel).gate(false, false) })
+	// as the contract: the lazy work and nothing else, open in every state (begin(OPEN) in token/Outer.java)
+	return v.send("register", nil, func(c *callCtx, m model) { m.begin(c) })
 }
 
 func (v *tokenView) TotalSupply(context.Context) (out units.CsUSDC, err error) {

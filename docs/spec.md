@@ -1292,7 +1292,13 @@ with no time. Every `getCertDone` answer set is in the README's "Relayer interfa
 
 Token methods as in revision 8: `getName()`, `getSymbol()`, `getDecimal()`, `totalSupply()`,
 `balanceOf(owner)`, `allowance(owner, spender)` (`@Getter`); `transfer`, `transferFrom`, `approve`;
-`burn` always throws `use burnForEvm`; `setFrozen` always throws (no admin); `register()` is a no-op.
+`burn` always throws `use burnForEvm`; `setFrozen` always throws (no admin); `register()` changes
+no ledger: it runs the lazy work ([§5.2](#52-rules-common-to-the-ten-contracts): the hourly snapshot, the buyback slot,
+the due decisions) and nothing else, in every state, also while paused or blocked. It is the call a relayer makes
+in an hour in which nobody else called Token, so that the slice of the hour is sent and the snapshot exists
+(a replay of Token's records is confirmed only by a later snapshot). `getNextCreditId()` is
+the id the next credit takes: the list getters show only the kept records, so an id below it that they do not show
+has left the contract.
 
 **Holder policy (D24, as built).** `transfer`/`transferFrom` create a new holder only with a resulting
 balance of at least 1 csUSDC and while fewer than `MAX_HOLDERS` entries exist (`limit`); an existing

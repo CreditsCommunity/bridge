@@ -17,6 +17,10 @@ const URGENT_AFTER = 3600n; // seconds an update waits before the page offers it
 const PAUSE_AFTER = 300n;
 const PAUSE_MARGIN = 120n;
 const URGENT_KINDS = ['signerset', 'pause', 'unpause'];
+// The queue is looked through from its newest entry, this many at most: an older one is found by its index.
+export const QUEUE_SCAN = 256;
+const QUEUE_BATCH = 16;
+const SET_ASIDE = MAX_U64; // the unlock time of an entry whose payout failed (spec 6.3)
 
 export const VAULT_ABI = [
   'function claim((uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallbackTo) c, bytes[] sigs) returns (uint8)',
@@ -34,6 +38,10 @@ export const VAULT_ABI = [
   'function nonces(uint8) view returns (uint64)',
   'function pauseNonces(address) view returns (uint64)',
   'function paused() view returns (bool)',
+  'function queueTail() view returns (uint256)',
+  'function queued(uint256 index) view returns ((uint64 withdrawalId,uint8 kind,bool delayed,bool paid,uint64 unlockTime,uint64 firstSeen,address to,address fallbackTo,uint256 amount,bytes32 creditsTo))',
+  'function executeQueuedFrom(uint256 from, uint256 count) returns (uint256 paid)',
+  'event ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime, bool delayed)',
   'error AlreadyClaimed()',
   'error BadClaim()',
   'error FullyPaused()',
@@ -50,6 +58,8 @@ export const VAULT_ABI = [
   'error PauseCooldown()',
   'error AlreadyPausedInEpisode()',
   'error NotPaused()',
+  'error VaultPaused()',
+  'error LowGas()',
 ];
 
 const REFUSALS = {
@@ -60,6 +70,8 @@ const REFUSALS = {
   NotSigner: 'The signer set of the vault changed. Look the withdrawal up again.',
   NotEnoughSignatures: 'The vault needs more signatures. Look the withdrawal up again.',
   BadNonce: 'This update has already been applied.',
+  VaultPaused: 'The vault is paused: queued claims are paid again after the pause.',
+  LowGas: 'The transaction has too little gas for the payout: let the wallet estimate it.',
 };
 
 export const PAUSE_WARNING = 'This button stops the bridge for everyone: new deposits and large withdrawals are refused until the relayers lift the pause (small claims may still be paid). You pay the gas, and the vault does not refund it to you.';
@@ -431,7 +443,7 @@ export async function loadClaim({ config, id, request, root, fetch, timeoutMs })
   const [signers, need, claimed] = await Promise.all(
     [['signers'], ['threshold'], ['claimed', id]].map((c) => read(request, config, ...c)));
   const out = {
-    status: claimed ? 'claimed' : 'waiting', id, need: Number(need), total: trees.length,
+    status: claimed ? 'claimed' : 'waiting', id, need: Number(need), total: trees.length, signers: signers.length,
     answered: answers.filter((a) => a.claim !== undefined || a.record !== undefined).length,
   };
   out.have = Math.max(0, ...signatureGroups(files, [...signers]).map((g) => g.sigs.size));
@@ -466,6 +478,158 @@ async function send(config, request, data) {
   await simulate(request, tx);
   await checkVault(request, config); // the account prompt takes time: the network may have changed
   return request({ method: 'eth_sendTransaction', params: [tx] });
+}
+
+// --- the vault's queue: a queued claim is paid only when somebody calls the vault for it
+
+/**
+ * The queue index of the ClaimQueued event of transaction hash for withdrawal id, null when it has none (paid at
+ * once, or not mined in the time given). Only a log of the configured vault counts.
+ */
+export async function queuedIndexOf({ config, id, hash, request, tries = 30, waitMs = 2000 }) {
+  const iface = vaultInterface();
+  for (let i = 0; i < tries; i++) {
+    const receipt = await request({ method: 'eth_getTransactionReceipt', params: [hash] });
+    if (receipt) {
+      for (const log of receipt.logs ?? []) {
+        if (String(log.address).toLowerCase() !== config.vault.toLowerCase()) continue;
+        let event;
+        try {
+          event = iface.parseLog(log);
+        } catch {
+          continue;
+        }
+        if (event?.name === 'ClaimQueued' && event.args.withdrawalId === BigInt(id)) return event.args.index;
+      }
+      return null;
+    }
+    await new Promise((done) => setTimeout(done, waitMs));
+  }
+  return null;
+}
+
+async function simulatePay(request, config, index, from) {
+  const data = vaultInterface().encodeFunctionData('executeQueuedFrom', [index, 1n]);
+  const result = await simulate(request, { ...(from ? { from } : {}), to: config.vault, data });
+  return { data, pays: vaultInterface().decodeFunctionResult('executeQueuedFrom', result)[0] === 1n };
+}
+
+/**
+ * The entry of withdrawal id in the vault's queue. hint is an index to try first (typed, or read from the claim's
+ * transaction). Nothing is kept in the browser.
+ * The search is bounded: the hint, then the newest QUEUE_SCAN entries. found false with complete true says that the
+ * queue does not hold it (the claim was paid at once); with complete false, that older entries were not read.
+ * state is 'paid', 'waiting' (until unlockTime), 'payable', 'limit' (unlocked, the daily limit holds it back now),
+ * 'aside' (its payout failed; retry says that it would be paid now) or 'refused' (why says it).
+ */
+export async function loadQueued({ config, id, request, hint = null }) {
+  await checkVault(request, config);
+  const want = BigInt(id);
+  const tail = await read(request, config, 'queueTail');
+  const entry = async (i) => {
+    const q = await read(request, config, 'queued', i);
+    return q.withdrawalId === want && q.amount > 0n ? q : null;
+  };
+  let index = null;
+  let q = null;
+  if (hint !== null && BigInt(hint) < tail) {
+    q = await entry(BigInt(hint));
+    if (q) index = BigInt(hint);
+  }
+  const low = tail > BigInt(QUEUE_SCAN) ? tail - BigInt(QUEUE_SCAN) : 0n;
+  for (let top = tail; !q && top > low;) {
+    const from = top - low > BigInt(QUEUE_BATCH) ? top - BigInt(QUEUE_BATCH) : low;
+    const batch = await Promise.all(Array.from({ length: Number(top - from) }, (_, k) => entry(top - 1n - BigInt(k))));
+    const at = batch.findIndex((e) => e !== null);
+    if (at >= 0) {
+      q = batch[at];
+      index = top - 1n - BigInt(at);
+    }
+    top = from;
+  }
+  if (!q) return { found: false, complete: low === 0n, scanned: Number(tail - low), tail };
+  const out = { found: true, index, withdrawalId: want, kind: Number(q.kind), to: q.to, amount: q.amount,
+    unlockTime: q.unlockTime, delayed: q.delayed };
+  if (q.paid) return { ...out, state: 'paid' };
+  const aside = q.unlockTime === SET_ASIDE;
+  if (!aside && q.unlockTime > await blockTime(request)) return { ...out, state: 'waiting' };
+  try {
+    const { pays } = await simulatePay(request, config, index);
+    if (aside) return { ...out, state: 'aside', retry: pays };
+    return { ...out, state: pays ? 'payable' : 'limit' };
+  } catch (err) {
+    return { ...out, state: 'refused', why: err.message };
+  }
+}
+
+/**
+ * Pays the queued claim of a loadQueued result from the user's wallet: executeQueuedFrom(index, 1). The entry is
+ * read again, and nothing is sent unless the simulation, from the user's account, pays exactly that entry.
+ */
+export async function sendQueued({ config, queued, request }) {
+  await checkVault(request, config);
+  if (!queued?.found) throw new Error('No queued claim to pay.');
+  const q = await read(request, config, 'queued', queued.index);
+  if (q.withdrawalId !== queued.withdrawalId || q.amount !== queued.amount) {
+    throw new Error('The queue changed. Look the withdrawal up again.');
+  }
+  if (q.paid) throw new Error('This queued claim has been paid already.');
+  const [from] = await request({ method: 'eth_requestAccounts' });
+  const { data, pays } = await simulatePay(request, config, queued.index, from);
+  if (!pays) throw new Error('The vault would not pay this claim now. Look the withdrawal up again.');
+  await checkVault(request, config); // the account prompt takes time: the network may have changed
+  return request({ method: 'eth_sendTransaction', params: [{ from, to: config.vault, data }] });
+}
+
+const utc = (seconds) => new Date(Number(seconds) * 1000).toUTCString();
+
+/** What the page says of a claimed withdrawal, from its loadQueued result. */
+export function queuedText(q) {
+  if (!q.found) {
+    return q.complete
+      ? 'This withdrawal has been claimed and paid: it is not in the vault’s queue.'
+      : `This withdrawal has been claimed. It is not among the newest ${q.scanned} entries of the vault’s queue: it `
+        + 'was paid at once, or it is queued further back. If your claim was queued, enter its queue index (the '
+        + 'ClaimQueued event of your claim transaction shows it) and look it up again.';
+  }
+  const where = `It is entry ${q.index} of the vault’s queue. `;
+  const nobody = 'The vault pays a queued claim only when somebody asks it to: ';
+  switch (q.state) {
+    case 'paid':
+      return `This withdrawal has been paid. ${where}`;
+    case 'waiting':
+      return `This claim is queued and not paid yet. ${where}It can be paid from ${utc(q.unlockTime)}. ${nobody}`
+        + 'come back then and press “Pay my queued claim”.';
+    case 'payable':
+      return `This claim is queued and can be paid now. ${where}${nobody}press “Pay my queued claim” (you pay the gas).`;
+    case 'limit':
+      return `This claim is queued and not paid yet. ${where}Its wait is over, but the vault’s daily limit holds it `
+        + 'back now: the limit counts the last 24 hours of all withdrawals, and an older queued claim comes first. '
+        + `${nobody}look it up again in a few hours and press “Pay my queued claim” once it is offered.`;
+    case 'aside':
+      return `The payout of this queued claim failed and the vault set it aside. ${where}`
+        + (q.retry ? 'It would be paid now: press “Pay my queued claim”.'
+          : 'It would fail again now (the USDC token refuses the recipient or the transfer, or the daily limit is '
+            + 'reached). It stays yours: look it up again later.');
+    default:
+      return `This claim is queued and not paid yet. ${where}${q.why}`;
+  }
+}
+
+/** Whether the page offers to pay the queued claim of q now. */
+export const payable = (q) => Boolean(q?.found) && (q.state === 'payable' || (q.state === 'aside' && q.retry));
+
+/** What the page says of a claim that is ready to send; signers is how many the vault has. */
+export function readyText(got, signers) {
+  const found = `${got.answered} of ${got.total} relayers answered.`;
+  if (got.outcome !== 'queued') return `Ready. The vault will pay this claim at once. ${found}`;
+  const more = got.have < signers
+    ? ` ${got.have} of ${signers} relayers have signed: with more signatures the vault may pay at once. Look it up `
+      + 'again in a few minutes, or claim now and wait.'
+    : '';
+  return 'Ready, but the vault will queue this claim (a large amount, or the daily limit), not pay it at once. A '
+    + 'queued claim is not paid by itself: after you claim, look the withdrawal up here again and press “Pay my '
+    + `queued claim” when it is offered. ${found}${more}`;
 }
 
 /** Sends the claim of a loadClaim result: the very claim and signatures that were shown. */
@@ -568,17 +732,26 @@ function boot() {
   const root = new URL('../', location.href).href; // the page is served under /claim/
 
   let loaded = null;
+  let queued = null;
   let turn = 0; // a late answer of an older lookup is dropped
   const reset = () => {
     turn++;
     loaded = null;
+    queued = null;
     $('result').hidden = true;
     $('send').disabled = true;
+    $('pay').hidden = true;
+    $('pay').disabled = true;
   };
 
-  const show = (got) => {
+  const show = (got, q = null) => {
     const c = got.claim;
     const pairs = [['Withdrawal id', String(got.id)]];
+    if (q?.found) {
+      pairs.push(['Queue index', String(q.index)], ['Queued amount', `${lib().formatUnits(q.amount, 6)} USDC`],
+        ['Queued for', q.to]);
+      if (q.state === 'waiting') pairs.push(['Payable from', new Date(Number(q.unlockTime) * 1000).toUTCString()]);
+    }
     if (c) {
       pairs.push(['Amount', `${lib().formatUnits(c.amount, 6)} USDC`], ['Recipient', c.to], ['Network', network],
         ['Token', got.token], ['Signatures', `${got.have} from current vault signers (${got.need} required)`]);
@@ -588,12 +761,15 @@ function boot() {
       }
     }
     rows($('details'), pairs);
-    $('result').hidden = !c; // no record without the signatures
+    $('result').hidden = !c && !q?.found; // no record without the signatures, or the vault's own entry
     $('send').hidden = got.status !== 'ready' || Boolean(got.refused);
     $('send').disabled = $('send').hidden;
+    $('pay').hidden = !payable(q);
+    $('pay').disabled = $('pay').hidden;
+    $('index-row').hidden = !(q && !q.found && !q.complete);
     const found = `${got.answered} of ${got.total} relayers answered.`;
     if (got.status === 'claimed') {
-      say('This withdrawal has already been claimed: it is paid, or it waits in the vault’s queue.');
+      say(q ? queuedText(q) : 'This withdrawal has been claimed. The vault’s queue could not be read: try again.');
     } else if (got.status === 'waiting') {
       say(`Not ready: ${got.have} of ${got.need} signatures so far. ${found} Try again later.`);
     } else if (got.status === 'held') {
@@ -603,9 +779,23 @@ function boot() {
     } else if (got.refused) {
       say(got.refused, true);
     } else {
-      say(got.outcome === 'queued'
-        ? `Ready. The vault will queue this claim (large amount or daily limit) and pay it later. ${found}`
-        : `Ready. The vault will pay this claim at once. ${found}`);
+      say(readyText(got, got.signers));
+    }
+  };
+
+  // the queue index typed by the user, or read from the claim's transaction
+  const hintOf = () => {
+    try {
+      return decimal($('index').value.trim(), MAX_U256);
+    } catch {
+      return null;
+    }
+  };
+  const queueOf = async (id) => {
+    try {
+      return await loadQueued({ config, id, request, hint: hintOf() });
+    } catch {
+      return null;
     }
   };
 
@@ -622,15 +812,19 @@ function boot() {
     say('Looking the withdrawal up…');
     try {
       const got = await loadClaim({ config, id, request, root });
+      const q = got.status === 'claimed' ? await queueOf(id) : null;
       if (mine !== turn) return;
       loaded = got;
-      show(got);
+      queued = q;
+      show(got, q);
     } catch (err) {
       if (mine === turn) say(err.message, true);
     }
   });
   $('id').addEventListener('input', () => {
     reset();
+    $('index').value = '';
+    $('index-row').hidden = true;
     say('');
   });
 
@@ -639,11 +833,39 @@ function boot() {
     $('send').disabled = true;
     say('Check the transaction in your wallet.');
     try {
-      const hash = await sendClaim({ config, loaded, request });
-      say(`Sent. Transaction ${hash}. Your wallet shows when it is confirmed.`);
+      const sent = loaded;
+      const mine = turn;
+      const hash = await sendClaim({ config, loaded: sent, request });
+      say(`Sent. Transaction ${hash}. Waiting for it to be confirmed…`);
+      // a claim the vault queued is paid only by a second call: say so, and keep its index
+      const index = await queuedIndexOf({ config, id: sent.id, hash, request }).catch(() => null);
+      if (mine !== turn) return;
+      if (index === null) {
+        say(`Sent. Transaction ${hash}. Your wallet shows when it is confirmed; look the withdrawal up again to see `
+          + 'whether the vault paid it or queued it.');
+        return;
+      }
+      $('index').value = String(index);
+      const q = await queueOf(sent.id);
+      if (mine !== turn) return;
+      queued = q;
+      show({ ...sent, status: 'claimed' }, q);
     } catch (err) {
       say(err.message, true);
       $('send').disabled = false;
+    }
+  });
+
+  $('pay').addEventListener('click', async () => {
+    if (!queued) return;
+    $('pay').disabled = true;
+    say('Check the transaction in your wallet.');
+    try {
+      const hash = await sendQueued({ config, queued, request });
+      say(`Sent. Transaction ${hash}. Your wallet shows when it is confirmed; look the withdrawal up again to see it paid.`);
+    } catch (err) {
+      say(err.message, true);
+      $('pay').disabled = false;
     }
   });
 

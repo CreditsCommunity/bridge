@@ -30,13 +30,18 @@ dd { margin: 0; overflow-wrap: anywhere; }
 <main>
 <h1>Claim your USDC</h1>
 <p>After a withdrawal on Credits, this page collects the relayers’ signatures and lets you send the claim to the
-bridge vault from your own wallet. You pay the Polygon gas (in POL).</p>
+bridge vault from your own wallet. You pay the Polygon gas (in POL). A large claim, or one above the vault’s daily
+limit, is queued by the vault: it is paid by a second transaction, which this page offers when the claim can be paid.</p>
 <noscript><p class="error">This page needs JavaScript.</p></noscript>
 <dl id="about"></dl>
 
 <form id="lookup">
 <label for="id">Withdrawal id</label>
 <input id="id" name="id" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="20" required>
+<div id="index-row" hidden>
+<label for="index">Queue index (only for a claim the vault queued long ago)</label>
+<input id="index" name="index" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="20">
+</div>
 <button id="check" type="submit" disabled>Look up</button>
 </form>
 
@@ -47,6 +52,7 @@ bridge vault from your own wallet. You pay the Polygon gas (in POL).</p>
 <p>Check the amount and the recipient. Your wallet sends the claim to the vault shown above; the USDC goes to the
 recipient, whoever sends the claim.</p>
 <button id="send" type="button" disabled>Claim</button>
+<button id="pay" type="button" hidden disabled>Pay my queued claim</button>
 </section>
 
 <section id="urgent" class="note" hidden aria-labelledby="urgent-title">

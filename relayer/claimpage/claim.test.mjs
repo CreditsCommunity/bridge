@@ -14,7 +14,7 @@ const page = await import('data:text/javascript;base64,' + Buffer.from(read('./c
 const {
   claimTypedData, collectSignatures, agreeingRecords, encodeClaimCall, claimableNow, urgentUpdates,
   collectUpdate, encodeUpdateCall, readConfig, fetchJson, loadClaim, sendClaim, loadUpdates, sendUpdate,
-  PAUSE_WARNING, VAULT_ABI, loadQueued, sendQueued, queuedText, payable, readyText, queuedIndexOf, rememberedIndex,
+  PAUSE_WARNING, VAULT_ABI, loadQueued, sendQueued, queuedText, payable, readyText, queuedIndexOf,
   QUEUE_SCAN,
 } = page;
 
@@ -604,17 +604,6 @@ test('the search of the queue is bounded, newest first, and an index given finds
   const near = fakeWallet({ queue: [...others(100), entryOf(), ...others(3)] });
   assert.equal((await queuedOf(near)).index, 100n);
   assert.ok(near.queueReads.length <= 16);
-});
-
-test('the index found is kept for the next lookup, per vault and withdrawal', async () => {
-  const kept = new Map();
-  const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) };
-  assert.equal(rememberedIndex(storage, config, 7n), null);
-  await queuedOf(fakeWallet({ queue: [...others(2), entryOf()] }), { storage });
-  assert.equal(rememberedIndex(storage, config, 7n), 2n);
-  assert.equal(rememberedIndex(storage, config, 8n), null);
-  kept.set([...kept.keys()][0], '<script>');
-  assert.equal(rememberedIndex(storage, config, 7n), null);
 });
 
 test('the queue index is read from the claim transaction, of this vault and this withdrawal only', async () => {

@@ -19,8 +19,7 @@ import (
 // holder is a relayer whose user holds csUSDC, with a burn of it and a deposit waiting.
 func (l laneRig) burnAndDeposit(t *testing.T) (burn, deposit uint64) {
 	t.Helper()
-	l.deposits(t, 1)
-	l.g.run(t, 4)
+	l.funded(t)
 	burn, err := l.g.W.BurnForEvm(user(1), 10_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a1"))
 	must(t, err)
 	deposit = l.g.W.Deposit(user(1), 100_000_000, 0)
@@ -44,8 +43,9 @@ func (l laneRig) hangGuard(t *testing.T) (end func()) {
 	done := make(chan error, 1)
 	go func() { done <- l.x.r.GuardRun(ctx) }()
 	<-l.s.entered
+	giveUp := l.waiting()
 	return func() {
-		l.m.expire(l.g)
+		giveUp()
 		must(t, <-done)
 	}
 }
@@ -53,7 +53,7 @@ func (l laneRig) hangGuard(t *testing.T) (end func()) {
 // T1: a deposit and a burn go through while a run of the watchdog that lasts 20 s is under way.
 func TestTheLaneGoesOnDuringAGuardRun(t *testing.T) {
 	t.Parallel()
-	l := newLane(t, nil)
+	l := newLaneOf(t, 3, nil)
 	burn, deposit := l.burnAndDeposit(t)
 	l.guard(t)
 	end := l.hangGuard(t)
@@ -68,7 +68,7 @@ func TestTheLaneGoesOnDuringAGuardRun(t *testing.T) {
 // T3: a getter of the watchdog fails: the verdict is not complete, and of the two only the Burn is signed.
 func TestIncompleteWatchdogLetsOnlyTheBurnThrough(t *testing.T) {
 	t.Parallel()
-	l := newLane(t, nil)
+	l := newLaneOf(t, 3, nil)
 	burn, deposit := l.burnAndDeposit(t)
 	l.broken.Store(true)
 	l.guard(t)
@@ -336,21 +336,21 @@ func TestTheFirstFailureDropsTheVerdict(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- l.x.r.GuardRun(ctx) }()
 	<-s.entered
+	giveUp := l.waiting()
 	before := signedRecords(t, l.x)
 	l.lane(t)
 	if n := signedRecords(t, l.x); n != before {
 		t.Fatal("signed after the watchdog found a failure", n-before)
 	}
-	l.m.expire(l.g)
+	giveUp()
 	must(t, <-done)
 }
 
 // A lane whose reading is above the verdict's head signs no Credits fact above that head.
 func TestTheLaneVouchesForNothingAboveTheVerdictsHead(t *testing.T) {
 	t.Parallel()
-	l := newLane(t, nil)
-	l.deposits(t, 1)
-	l.g.run(t, 4) // the user holds csUSDC
+	l := newLaneOf(t, 3, nil)
+	l.funded(t)
 	l.guard(t)
 	burn, err := l.g.W.BurnForEvm(user(1), 10_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a1"))
 	must(t, err)

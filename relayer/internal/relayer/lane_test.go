@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,10 +57,17 @@ type laneRig struct {
 	slowly    *atomic.Pointer[func()]
 }
 
-// newLane is one relayer, restart checks made, whose watchdog can be made to fail or to hang.
+// newLane is one relayer, restart checks made, whose watchdog can be made to fail or to hang. It is one of three of
+// the set: alone it signs and sends nothing that needs a second signature (newLaneOf).
 func newLane(t *testing.T, change func(*relayer.Deps)) laneRig {
 	t.Helper()
-	l := laneRig{g: newRig(t, sim.Options{}, 1), bad: &atomic.Bool{}, hang: &atomic.Bool{}, s: newStuck(t), m: &timers{},
+	return newLaneOf(t, 1, change)
+}
+
+// newLaneOf runs n of the three relayers; the lane is the first.
+func newLaneOf(t *testing.T, n int, change func(*relayer.Deps)) laneRig {
+	t.Helper()
+	l := laneRig{g: newRig(t, sim.Options{}, n), bad: &atomic.Bool{}, hang: &atomic.Bool{}, s: newStuck(t), m: &timers{},
 		broken: &atomic.Bool{}, slowly: &atomic.Pointer[func()]{}}
 	l.x = l.g.Nodes[0]
 	l.x.change = func(d *relayer.Deps) {
@@ -86,6 +92,31 @@ func (l laneRig) deposits(t *testing.T, n int) {
 		l.g.W.Deposit(user(1), 100_000_000, 0)
 	}
 	l.g.jump(t, 30*time.Second)
+}
+
+// funded has the three relayers of the set mint a deposit of user 1, so that it has csUSDC to burn.
+func (l laneRig) funded(t *testing.T) {
+	t.Helper()
+	d := l.g.W.Deposit(user(1), 100_000_000, 0)
+	l.g.jump(t, 30*time.Second)
+	l.g.run(t, 8)
+	if !l.g.W.Minted(d) {
+		t.Fatal("not minted", l.x.r.Alarms())
+	}
+}
+
+// waiting takes the timer started last, that of the step just entered; the function it returns lets that wait run out.
+func (l laneRig) waiting() func() {
+	l.m.mu.Lock()
+	x := l.m.list[len(l.m.list)-1]
+	l.m.mu.Unlock()
+	return func() {
+		l.g.W.Advance(x.d)
+		select {
+		case x.c <- l.g.W.Clock.Now():
+		default: // fired already
+		}
+	}
 }
 
 // within runs f and fails the test when it does not end.
@@ -117,9 +148,8 @@ func pauseAt(r *relayer.Relayer, n int32) (entered, release chan struct{}) {
 // number of signatures is fixed, and after the run only Burn moves.
 func TestFailingWatchdogStopsTheLaneInTheMiddleOfAStep(t *testing.T) {
 	t.Parallel()
-	l := newLane(t, nil)
-	l.deposits(t, 1)
-	l.g.run(t, 4) // the user holds csUSDC to burn
+	l := newLaneOf(t, 3, nil)
+	l.funded(t)
 	burn, err := l.g.W.BurnForEvm(user(1), 10_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a1"))
 	must(t, err)
 	l.deposits(t, 50)
@@ -173,8 +203,9 @@ func TestHungWatchdogStopsTheLane(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- l.x.r.GuardRun(ctx) }()
 			<-l.s.entered
+			giveUp := l.waiting()
 			if how == "gives up" {
-				l.m.expire(l.g)
+				giveUp()
 				must(t, <-done)
 				before := signedRecords(t, l.x)
 				l.lane(t)
@@ -195,7 +226,7 @@ func TestHungWatchdogStopsTheLane(t *testing.T) {
 			if n := signedRecords(t, l.x); n != before {
 				t.Fatal("signed under an old verdict", n-before)
 			}
-			l.m.expire(l.g)
+			giveUp()
 			must(t, <-done)
 		})
 	}
@@ -280,21 +311,35 @@ func TestHeadThatGoesBackStopsTheLane(t *testing.T) {
 func TestStuckSubmitDoesNotHoldThePause(t *testing.T) {
 	t.Parallel()
 	s := newStuck(t)
-	l := newLane(t, func(d *relayer.Deps) { d.Ten.Mint = hungRelay{d.Ten.Mint, s} })
+	l := newLaneOf(t, 3, func(d *relayer.Deps) { d.Ten.Mint = hungRelay{d.Ten.Mint, s} })
 	l.deposits(t, 1)
-	l.guard(t)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		l.lane(t)
-	}()
-	<-s.entered
+	for _, x := range l.g.Nodes[1:] { // they sign and publish, and send nothing
+		x.change = holdWallet
+		x.restart(t)
+		x.cycle(t)
+	}
+	var done chan error
+	for n := 0; done == nil; n++ {
+		if n == 10 {
+			t.Fatal("the lane never sent", l.x.r.Alarms())
+		}
+		l.g.jump(t, 20*time.Second)
+		l.guard(t)
+		ran := make(chan error, 1)
+		go func() { ran <- l.x.r.LaneRun(ctx) }()
+		select {
+		case <-s.entered:
+			done = ran
+		case err := <-ran:
+			must(t, err)
+		}
+	}
+	giveUp := l.waiting()
 	l.bad.Store(true)
 	within(t, "the guard", func() { l.guard(t) })
 	if l.g.W.PauseState().Kind == 0 {
 		t.Fatal("no pause while the pipeline is held", l.x.r.Alarms())
 	}
-	l.m.expire(l.g)
-	wg.Wait()
+	giveUp()
+	must(t, <-done)
 }

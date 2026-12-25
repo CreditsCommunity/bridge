@@ -167,7 +167,7 @@ func (r *Relayer) runSteps(ctx context.Context, l *loop) {
 			r.log.Warn("the cycle's budget is spent; the next one starts here", "step", t.name)
 			return
 		}
-		if l == r.whole && t.signs {
+		if l == r.whole && (t.signs || t.name == "QueuePay") {
 			r.renew(ctx)
 		}
 		r.freshHead(ctx, l)

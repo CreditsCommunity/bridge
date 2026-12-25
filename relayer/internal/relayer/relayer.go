@@ -659,9 +659,10 @@ func (r *Relayer) Verdict() bool {
 	return ok && v.ok
 }
 
-// current are the values of the verdict in force, for what is asked right before USDC is sent.
+// current are the values of the verdict in force, for what is asked right before USDC is sent. Unlike a signature such
+// a send passes no gate, so the age is asked here: with the guard stuck nothing revokes.
 func (r *Relayer) current() (*loops.Env, bool) {
-	v, ok := r.gate.last()
+	v, ok := r.gate.current()
 	if !ok {
 		return nil, false
 	}

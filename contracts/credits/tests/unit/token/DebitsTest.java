@@ -385,5 +385,11 @@ final class DebitsTest {
         Check.eq(222L, t.migrationAt);
         Check.eq(token, Keys.base58(t.migrationToken));
         Check.throwsPrefix("state", () -> t.risk(10, token, vault));       // set once
+        // a second migration that arrived while Token was paused applies after the first: skipped (F1-6)
+        String other = Keys.wallet(4, 2);
+        t.apply(10, other, "0x" + "cd".repeat(20), 6, 333L, 444L);
+        Check.eq(222L, t.migrationAt);
+        Check.eq(token, Keys.base58(t.migrationToken));
+        Check.eq((byte) 0xab, t.migrationVault[0]);
     }
 }

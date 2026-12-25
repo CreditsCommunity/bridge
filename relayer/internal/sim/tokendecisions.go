@@ -153,7 +153,7 @@ func (t *tokenModel) apply(c *callCtx, kind uint8, key, value string, _ uint64, 
 		if !t.blocked {
 			t.blocked, t.blockedAt = true, executedAt
 		}
-		if kind == kindMigration {
+		if kind == kindMigration && t.migrationAt == 0 { // set once: a second one that waited is skipped
 			t.migrationToken, t.migrationVault = decisionKey(key), common.HexToAddress(value)
 			t.migrationAt = c.now
 		}

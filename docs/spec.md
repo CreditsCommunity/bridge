@@ -1419,7 +1419,7 @@ revision 8's checks as built, and burn at once in Token:
 From the `Decision` kinds `block` and `migration` ([§5.9](#593-gov)), as built in Task 17: `blocked` at
 once, `blockedAt`; no bridge fee on burns from then on (SPEC-AMEND §8.10), and a mint order is credited in full to
 its `to`, its fee and conversion included (revision 9.7, review C-2); `toExchange` refuses `blocked`; the remaining `buybackFund` keeps leaving as slices (the
-buyback CS then go to the relayers as rewards, [§5.7.4](#574-buyback-and-rewards)), so nothing is stranded.
+buyback CS then go to the relayers as rewards, [§5.7.4](#574-buyback-and-rewards)), so nothing is stranded. A `migration` is set **once**: a second one is refused `state` at arrival, and one that arrived while Token was paused and waited is skipped when it would apply after another (the target and the 7 days of `migrate` never move).
 `blockDepositLimit` lives in Mint since revision 9.6 ([§5.5b](#55b-mint)).
 
 ### 5.5b Mint

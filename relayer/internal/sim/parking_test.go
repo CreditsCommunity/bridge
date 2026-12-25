@@ -246,7 +246,7 @@ func TestParkingTakesTheSmallest(t *testing.T) {
 	}
 }
 
-// relay, relayMany and register park, once a call; nothing else does, and a refused call parks nothing.
+// relay, relayMany, register and unpark park, once a call; nothing else does, and a refused call parks nothing.
 func TestWhichCallsPark(t *testing.T) {
 	w := NewWorld(Options{HolderCap: 300})
 	w.ForceMint(wallet(whale), 1_000*usdc)
@@ -288,6 +288,22 @@ func TestWhichCallsPark(t *testing.T) {
 	buckets(1, "relay")
 	answers(t, w)(w.Token(0).RelayMany(bctx, cert.MintOrder, signed(w, both, o[1], o[2])))
 	buckets(2, "relayMany")
+	list, _, err := w.Token(0).Parked(bctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leaves [][32]byte
+	for _, r := range list.Rows {
+		leaves = append(leaves, rowLeaf(r.Wallet, int64(r.Amount)))
+	}
+	k, path := list.Rows[0].Wallet, mk.Path(leaves, 0)
+	// a refused unpark keeps nothing of its parking
+	mustRefuse(t, w, unpark(w, k, k, 0, 0, 20_001, path, nil), "proof")
+	buckets(2, "a refused unpark")
+	if err := unpark(w, k, k, 0, 0, 20_000, path, nil); err != nil {
+		t.Fatal(w.LastRefusal())
+	}
+	buckets(3, "unpark")
 }
 
 // A parked wallet has no row: a transfer below 1 csUSDC to it is refused as to a new holder; a mint order and a debit

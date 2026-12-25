@@ -273,7 +273,7 @@ def test_the_scenarios_ledger_sum_counts_what_is_parked(deploy, clock):
 
     bridge = Bridge(Token=t.c, Exchange=NoDebits())
     a = invariants.accounts(bridge)
-    total = sum(invariants.dec(t.c.get("balanceOf", cm.S(w))) for w in invariants.holders(bridge, None))
+    total = sum(invariants.dec(t.c.get("balanceOf", cm.S(w))) for w in sorted(invariants.holders(bridge, None)))
     assert a["parked"] == PARK * CENT and total + a["exchange"] + a["fund"] + a["dust"] == a["supply"] - a["parked"]
     invariants.check_i5(bridge, None)
 
@@ -373,7 +373,7 @@ def full_token(deploy, clock):
     rows = b"".join(sorted(rows[i:i + 40] for i in range(0, len(rows), 40)))
     state = splice(state, rows, rows * 4)
     root = bytes.fromhex(listed(t, 0)[0][2:])
-    state = splice(state, root, root + os.urandom(32 * 8190))
+    state = splice(state, root, root + b"".join(cm.key(f"p-root-{i}") for i in range(8190)))   # the same on both executors
     t.c.contract.state = state
     assert holders(t) == CAP and info(t)[0] == 8191
     n = 0

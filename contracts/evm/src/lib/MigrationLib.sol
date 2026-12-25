@@ -12,11 +12,17 @@ library MigrationLib {
     using SafeERC20 for IERC20;
 
     uint256 internal constant MIGRATION_FALLBACK = 30 days;
+    /// @dev Gas given to the target's `depositFromMigration`: fixed, so that the outcome of a payout does not depend
+    ///      on the gas its caller sends (F1-4). A target that needs more pulls nothing and the fallback is paid.
+    uint256 internal constant TARGET_GAS = 1_000_000;
+    /// @dev Least gas left before the target is called: TARGET_GAS by the 63/64 rule, and the rest of the payout.
+    uint256 internal constant GAS_BEFORE_TARGET = 1_250_000;
 
     /// @dev Pays a `kind 1` claim whose effects (user funds, rolling window) the vault has already applied.
     ///      To the target through `depositFromMigration(amount, creditsTo)` when `q.to` is the registered target,
     ///      `migrationTime` has passed and the claim was first seen less than MIGRATION_FALLBACK ago. The allowance
-    ///      is set to `amount` for the call only and reset to 0; the pull is measured on the vault balance:
+    ///      is set to `amount` for the call only and reset to 0; the target is called with TARGET_GAS, never less
+    ///      (`LowGas`); the pull is measured on the vault balance:
     ///      all of it → `MigratedToTarget`; nothing (target unset, not effective, refusing, reverting, approve
     ///      refused) → paid to `fallbackTo` as a normal claim, `MigrationFallbackPaid`; part of it → reverts
     ///      `MigrationPartialPull`. A refused fallback transfer reverts. The vault runs this in a call frame of its
@@ -30,9 +36,10 @@ library MigrationLib {
             uint256 before = usdc.balanceOf(address(this));
             if (_tryCall(usdc, abi.encodeCall(IERC20.approve, (target, amount)))) {
                 bytes memory data = abi.encodeCall(IUsdcVaultSuccessor.depositFromMigration, (amount, q.creditsTo));
+                if (gasleft() < GAS_BEFORE_TARGET) revert IUsdcVault.LowGas();
                 assembly ("memory-safe") {
                     // no return data copied: a target cannot grief with a large revert payload
-                    pop(call(gas(), target, 0, add(data, 32), mload(data), 0, 0))
+                    pop(call(TARGET_GAS, target, 0, add(data, 32), mload(data), 0, 0))
                 }
                 usdc.forceApprove(target, 0);
             }

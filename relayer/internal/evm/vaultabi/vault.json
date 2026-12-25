@@ -2829,6 +2829,11 @@
   },
   {
     "type": "error",
+    "name": "TokenRefusesAll",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "TooFewSigners",
     "inputs": []
   },

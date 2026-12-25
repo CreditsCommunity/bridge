@@ -256,6 +256,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 fix 1 | **66,147** | 22 | **67,955** (68,033 / 67,955) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 10 | **66,321** | 22 | **68,129** (68,207 / 68,129) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`; complete) | 11 | **73,262** | 23 | **75,104** (75,182 / 75,104) |
+| **`CsUsdcExchange`** (pruned; second Fable review: a stale claim gives way from 768 claims, `BUY_WINDOW`) | fix/contracts-money | **73,896** | 23 | **75,738** (75,816 / 75,738) |
 | `CsUsdcBonds` (unpruned text, for comparison; `build.py` Polygon constants) | 12 | 87,404 | 33 | 89,381 |
 | **`CsUsdcBonds`** (pruned, the deployable `gen/`) | 12 | **81,431** | 31 | **83,465** (83,543 / 83,465) |
 | `CsUsdcBonds` (pruned; security fixes: owner-only binding, inert keys freed) | 12 fix | 81,893 | 31 | 83,927 (84,005 / 83,927) |
@@ -1348,7 +1349,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getDebitsFrom(long id, int n)` | `String` | The kept debits from id, at most n (≤ 100), one getDebit line each. |
 | `getNextDebitId()` | `long` | The id the next debit takes (the next `ExchangeDebits` `fromId` Token must apply). |
 | `getCreditApplied(long creditId)` | `String` | amount\|spent\|fromDebit\|toDebit of an applied credit still kept, or "". |
-| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. |
+| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. A buy (kind 0) can spend `room` − 50,000 csUSDC, a conversion all of it (`BUY_WINDOW`). |
 | `getPot(long epoch)` | `String` | epoch\|pot\|paid\|parts\|closed. |
 | `getEpoch()` | `long` | The current reward epoch (a number). |
 

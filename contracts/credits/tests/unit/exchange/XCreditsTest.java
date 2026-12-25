@@ -60,28 +60,64 @@ final class XCreditsTest {
         x.credit(5, 0, w(1), CsUsdcExchange.MAX_CREDIT, 0, T0);
         Check.eq(CsUsdcExchange.CONVERSION_MAX_HARD, x.applied.get(3L)[1]);
         Check.eq(CsUsdcExchange.SLICE_MAX, x.applied.get(4L)[1]);
-        Check.eq(CsUsdcExchange.MAX_CREDIT - CsUsdcExchange.CONVERSION_MAX_HARD, x.applied.get(5L)[1]);
+        Check.eq(CsUsdcExchange.BUY_WINDOW - CsUsdcExchange.CONVERSION_MAX_HARD, x.applied.get(5L)[1]);
     }
 
-    /** H2: hourly buckets of the last 24 hours; a partial spend returns the rest; the getter text rolls by hour. */
+    /**
+     * H2: hourly buckets of the last 24 hours; a partial spend returns the rest; the getter text rolls by hour. Buys
+     * (kind 0) spend only while the window holds less than BUY_WINDOW (three quarters); conversions use all of it.
+     */
     static void testWindowPartialAndRoll() {
         CsUsdcExchange x = exchange();
         x.book.add(w(9), 20_000_000_000_000L, 50_000L, T0);
-        x.credit(0, 0, w(1), 150_000 * U, 0, T0);
+        Check.eq(150_000 * U, CsUsdcExchange.BUY_WINDOW);
+        x.credit(0, 0, w(1), 100_000 * U, 0, T0);
         x.credit(1, 0, w(1), 100_000 * U, 0, T0 + 12 * H);
         Check.eq(50_000 * U, x.applied.get(1L)[1]);
         long[][] d = debits(x, 1);
         Check.eq(2, d.length);
         Check.eq(50_000 * U, d[1][2]);
-        Check.eq("200000.000000|0.000000", x.window(T0 / H + 23));
-        Check.eq("50000.000000|150000.000000", x.window(T0 / H + 24));
-        Check.eq("0.000000|200000.000000", x.window(T0 / H + 36));
-        x.credit(2, 1, w(1), 10 * U, 0, T0 + 12 * H + 1);
+        Check.eq("150000.000000|50000.000000", x.window(T0 / H + 23));
+        x.credit(2, 0, w(1), 10 * U, 0, T0 + 12 * H + 1);                 // a buy: the buys' share is used
         Check.eq(0L, x.applied.get(2L)[1]);
-        x.credit(3, 0, w(1), 200_000 * U, 0, T0 + 24 * H);
-        Check.eq(150_000 * U, x.applied.get(3L)[1]);
-        x.credit(4, 0, w(1), 200_000 * U, 0, T0 + 60 * H);
-        Check.eq(200_000 * U, x.applied.get(4L)[1]);
+        x.credit(3, 1, w(2), 100 * U, 0, T0 + 12 * H + 1);                // a conversion still spends
+        Check.eq(100 * U, x.applied.get(3L)[1]);
+        Check.eq("150100.000000|49900.000000", x.window(T0 / H + 23));
+        Check.eq("50100.000000|149900.000000", x.window(T0 / H + 24));
+        Check.eq("0.000000|200000.000000", x.window(T0 / H + 36));
+        x.credit(4, 0, w(1), 200_000 * U, 0, T0 + 24 * H);
+        Check.eq(99_900 * U, x.applied.get(4L)[1]);
+        x.credit(5, 0, w(1), 200_000 * U, 0, T0 + 60 * H);
+        Check.eq(150_000 * U, x.applied.get(5L)[1]);
+    }
+
+    /**
+     * F1-3: buys of one's own asks cannot use up the conversions' part. With the buys' share spent, 500 conversions
+     * of 100 csUSDC still go through; then the window is full for both, and the total stays MAX_CREDIT (item 17).
+     */
+    static void testBuysLeaveAQuarterToConversions() {
+        CsUsdcExchange x = exchange();
+        x.book.add(w(9), 20_000_000_000_000L, 50_000L, T0);
+        x.credit(0, 0, w(9), 200_000 * U, 0, T0);                          // the maker buys its own asks
+        Check.eq(150_000 * U, x.applied.get(0L)[1]);
+        x.credit(1, 0, w(9), 200_000 * U, 0, T0 + H);
+        Check.eq(0L, x.applied.get(1L)[1]);
+        long id = 2;
+        for (int i = 0; i < 500; i++, id++) {
+            x.credit(id, 1, w(100 + i % 50), 100 * U, 0, T0 + H);
+            Check.eq(100 * U, x.applied.get(id)[1]);
+        }
+        Check.eq("200000.000000|0.000000", x.window(T0 / H + 1));
+        x.credit(id, 1, w(1), 100 * U, 0, T0 + H);
+        Check.eq(0L, x.applied.get(id)[1]);
+        // conversions first: they take from the whole window, and buys get what is left below BUY_WINDOW
+        CsUsdcExchange y = exchange();
+        y.book.add(w(9), 20_000_000_000_000L, 50_000L, T0);
+        for (int i = 0; i < 10; i++) {
+            y.credit(i, 1, w(100 + i), 100 * U, 0, T0);
+        }
+        y.credit(10, 0, w(1), 200_000 * U, 0, T0);
+        Check.eq(149_000 * U, y.applied.get(10L)[1]);
     }
 
     /** A slice: no price limit, at most 25 fills, the CS to the pot, its rest one debit of kind 2 (to the fund). */

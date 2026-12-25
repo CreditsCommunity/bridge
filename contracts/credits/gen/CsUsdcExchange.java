@@ -23,6 +23,8 @@ public class CsUsdcExchange extends SmartContract {
     static final String USDC_TOKEN = "";
     /** Hard caps (spec §5.7.2, §11): 10^-6 csUSDC units; the band ratchet in percent. */
     static final long MAX_CREDIT = 200_000_000_000L;
+    /** Buys (kind 0) spend only while the rolling window holds less than this; the rest of MAX_CREDIT is for conversions (F1-3). */
+    static final long BUY_WINDOW = MAX_CREDIT / 4 * 3;
     static final long SLICE_MAX = 1_000_000_000L;
     static final long CONVERSION_MAX_HARD = 100_000_000L;
     static final int BAND_DOWN_MAX = 20;
@@ -233,7 +235,8 @@ public class CsUsdcExchange extends SmartContract {
 
     /**
      * Applies credit id (§5.7.2): kind 0 buy, 1 conversion, 2 buyback slice. A credit above its per-credit cap,
-     * or for a wallet with no claim room, buys nothing; kinds 0 and 1 spend at most the window's room; a buy
+     * or for a wallet with no claim room, buys nothing; kind 1 spends at most the window's room, kind 0 at most what
+     * is left of it below BUY_WINDOW (self-trades cannot stop the conversions of new users, F1-3); a buy
      * that would open a claim below 1 CS is skipped. The asks are taken inside the band, at most price (kinds 0
      * and 1, 0 = none); the CS go to the wallet's claim, or to the epoch's pot for a slice (taker: the zero
      * wallet). One debit of kind 1 per maker; the rest one debit of kind 0 to the wallet, or of kind 2 for a slice
@@ -243,7 +246,7 @@ public class CsUsdcExchange extends SmartContract {
         long cap = kind == 0 ? MAX_CREDIT : kind == 1 ? CONVERSION_MAX_HARD : SLICE_MAX;
         long budget = amount > cap || kind < 2 && !claims.room(wallet, now) ? 0 : amount;
         if (kind < 2) {
-            budget = Math.min(budget, room(now));
+            budget = Math.min(budget, Math.max(0, room(now) - (kind == 0 ? MAX_CREDIT - BUY_WINDOW : 0)));
         }
         long[] fc = band.floorCeil();
         long hi = kind < 2 && price > 0 ? Math.min(fc[1], price) : fc[1];
@@ -2413,10 +2416,11 @@ public class CsUsdcExchange extends SmartContract {
      * CS owed to wallets (spec §5.7.3; legacy CsBook without return addresses: CS go to the claim's own
      * wallet). Storage (D24): sorted byte[] of CLM-byte records wallet32 ‖ units ‖ untouchedSince, at most MAX
      * claims, amounts at scale 6 (10^-6 CS units). A claim is untouched since its last credit or its last
-     * successful delivery (N8, R4). Room for a new claim in a full table, before any change: the smallest
+     * successful delivery (N8, R4). A new claim in a table of MAX - RESERVED claims or more, before any change: the smallest
      * claim below 0.001 CS (never deliverable; ties: the lowest key) goes to the CS dust; else the claim untouched longest (ties: the
      * lowest key), if untouched for CLAIM_EVICT_MS (180 days: relayers deliver every claim untouched for 30 days, so it cannot
-     * be delivered); else none. A claim of at least 0.001 CS is otherwise never dropped or displaced.
+     * be delivered) gives way to it; else none, and the new claim needs a free slot. So claims nobody can deliver hold
+     * new wallets out for at most 180 days (S1-1). A claim of at least 0.001 CS is otherwise never dropped or displaced.
      */
     static final class CsClaims implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -2440,7 +2444,7 @@ public class CsUsdcExchange extends SmartContract {
             return i < 0 ? 0 : Recs.getLong(claims, i * CLM + 32);
         }
 
-        /** The index of the claim that gives way to a new one in a full table at now, or -1 (see the class). */
+        /** The index of the claim that gives way to a new one at now, or -1 (see the class). */
         private int victim(long now) {
             int small = -1;
             int old = -1;
@@ -2459,11 +2463,11 @@ public class CsUsdcExchange extends SmartContract {
 
         /**
          * True when a buy or conversion can credit wallet at now: it has a claim, or the table is below MAX - RESERVED,
-         * or it is full and a claim gives way (an insertion into the table's last RESERVED slots is for credit() by
+         * or a claim gives way (an insertion into the table's last RESERVED slots is for credit() by
          * rewards and returned asks alone, so claims no one can deliver never starve a payout). Changes nothing.
          */
         boolean room(byte[] wallet, long now) {
-            return Recs.find(claims, CLM, wallet, 32) >= 0 || count() < MAX - RESERVED || count() >= MAX && victim(now) >= 0;
+            return Recs.find(claims, CLM, wallet, 32) >= 0 || count() < MAX - RESERVED || victim(now) >= 0;
         }
 
         /**
@@ -2482,11 +2486,11 @@ public class CsUsdcExchange extends SmartContract {
                 Recs.putLong(claims, i * CLM + 40, now);
                 return true;
             }
-            if (!exempt && u < ONE_CS || count() >= MAX && victim(now) < 0) {
+            int v = count() >= MAX - RESERVED ? victim(now) : -1;
+            if (!exempt && u < ONE_CS || count() >= MAX && v < 0) {
                 return false;
             }
-            if (count() >= MAX) {
-                int v = victim(now);
+            if (v >= 0) {
                 dust += Recs.getLong(claims, v * CLM + 32);
                 claims = Recs.remove(claims, CLM, v);
                 i = Recs.find(claims, CLM, wallet, 32);

@@ -19,6 +19,7 @@ import (
 
 const (
 	maxCredit     = 200_000_000_000
+	buyWindow     = maxCredit / 4 * 3 // buys (kind 0) spend only while the window holds less
 	conversionCap = 100_000_000
 	maxFills      = 50
 	sliceFills    = 25
@@ -120,7 +121,7 @@ func (m *exchangeModel) claimOf(w [32]byte) int64 {
 	return 0
 }
 
-// victim is the claim that gives way to a new one in a full table.
+// victim is the claim that gives way to a new one in a table of maxClaims-reservedSlots claims or more.
 func (m *exchangeModel) victim(now int64) int {
 	small, old := -1, -1
 	for i, c := range m.claims {
@@ -140,7 +141,7 @@ func (m *exchangeModel) victim(now int64) int {
 func (m *exchangeModel) room(w [32]byte, now int64) bool {
 	_, has := m.claimIndex(w)
 	n := len(m.claims)
-	return has || n < maxClaims-reservedSlots || n >= maxClaims && m.victim(now) >= 0
+	return has || n < maxClaims-reservedSlots || m.victim(now) >= 0
 }
 
 func (m *exchangeModel) creditClaim(w [32]byte, u, now int64, exempt bool) bool {
@@ -152,11 +153,14 @@ func (m *exchangeModel) creditClaim(w [32]byte, u, now int64, exempt bool) bool 
 		m.claims[i].at = now
 		return true
 	}
-	if !exempt && u < oneCS || len(m.claims) >= maxClaims && m.victim(now) < 0 {
+	v := -1
+	if len(m.claims) >= maxClaims-reservedSlots {
+		v = m.victim(now)
+	}
+	if !exempt && u < oneCS || len(m.claims) >= maxClaims && v < 0 {
 		return false
 	}
-	if len(m.claims) >= maxClaims {
-		v := m.victim(now)
+	if v >= 0 {
 		m.dust += m.claims[v].units
 		m.claims = slices.Delete(m.claims, v, v+1)
 	}
@@ -337,7 +341,11 @@ func (m *exchangeModel) applyCredit(c *callCtx, id uint64, kind uint8, wallet [3
 		budget = 0
 	}
 	if kind < 2 {
-		budget = min(budget, m.windowRoom(c.now))
+		room := m.windowRoom(c.now)
+		if kind == 0 { // buys spend only below buyWindow: the rest of the window is for conversions (F1-3)
+			room = max(0, room-(maxCredit-buyWindow))
+		}
+		budget = min(budget, room)
 	}
 	lo, hi := m.band.floor, m.band.ceil
 	if kind < 2 && price > 0 {

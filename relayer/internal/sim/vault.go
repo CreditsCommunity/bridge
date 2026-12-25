@@ -352,7 +352,7 @@ func (w *World) claim(c eip712.Claim, sigs [][65]byte) error {
 		}
 		majority := whitelisted > 0 && wl >= whitelisted/2+1
 		overUndelayed := !majority && s.undelayed.total(now)+amount > vaultDelayThreshold
-		overCap := s.window.total(now)+amount+s.reservedHead(now) > s.dailyCap
+		overCap := s.window.total(now)+amount+s.claimReserve(now, paused) > s.dailyCap
 		if paused && (overUndelayed || overCap) {
 			vthrow("PausedClaimRefused")
 		}
@@ -418,6 +418,15 @@ func (s *vaultState) reservedHead(now int64) int64 {
 		}
 	}
 	return 0
+}
+
+// claimReserve is what a direct claim must leave of the daily cap: the reserved head, and nothing while paused, when
+// the queue cannot be paid and only small claims go on (D2, F1-2).
+func (s *vaultState) claimReserve(now int64, paused bool) int64 {
+	if paused {
+		return 0
+	}
+	return s.reservedHead(now)
 }
 
 // ExecuteQueued pays up to count queued claims from the head, as the vault's executeQueued.

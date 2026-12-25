@@ -58,6 +58,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint64 internal constant SET_ASIDE = type(uint64).max;
     /// @dev Least gas left when a queued payout is tried: running out of gas is not taken for a refusal.
     uint256 public constant PAYOUT_GAS = 500_000;
+    /// @dev The same for a kind 1 payout, direct or queued: its target is called with a fixed 1,000,000 gas
+    ///      (MigrationLib), so a caller chooses neither the fallback nor a set-aside by the gas it sends.
+    uint256 internal constant MIGRATION_GAS = 1_500_000;
 
     uint256 public constant MAX_GAS_FEE = GasPoolLib.MAX_GAS_FEE;
     uint256 public constant MAX_GAS_POOL_TARGET = GasPoolLib.MAX_GAS_POOL_TARGET;
@@ -372,7 +375,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         // H3: no whitelist majority above the undelayed allowance
         bool overUndelayed = !wlMajority && _undelayedWindow.total(block.timestamp) + c.amount > DELAY_THRESHOLD;
         // M4/F10: over the rolling daily cap, or would eat the oldest unlocked claim's room
-        (uint256 reserve,) = _reservedHead();
+        // while paused the queue cannot be paid, so its head reserves nothing against a small claim (D2, F1-2)
+        uint256 reserve;
+        if (!isPaused) (reserve,) = _reservedHead();
         bool overCap = _window.total(block.timestamp) + c.amount + reserve > dailyCap;
         if (isPaused && (overUndelayed || overCap)) revert PausedClaimRefused();
         claimed[c.withdrawalId] = true;
@@ -519,6 +524,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @dev `payMigration` in its own frame: false when it reverted, with all of its effects undone.
     function _tryMigrate(uint256 index, QueuedClaim memory q) internal returns (bool) {
+        if (gasleft() < MIGRATION_GAS) revert LowGas();
         try this.payMigration(index, q) {
             return true;
         } catch {
@@ -527,15 +533,15 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @dev Pays a queued entry without reverting on a refused transfer: effects first, then the transfer; on
-    ///      failure the effects are undone exactly, the entry is set aside and `QueuedClaimFailed` is emitted. A
-    ///      kind 1 entry is paid by a call to `payMigration`, whose revert undoes its effects.
+    ///      failure the effects are undone exactly, the entry is set aside and `QueuedClaimFailed` is emitted, unless
+    ///      the token refuses every transfer of the vault (`TokenRefusesAll`: the call reverts). A kind 1 entry is
+    ///      paid by a call to `payMigration`, whose revert undoes its effects.
     function _tryPayQueued(uint256 index, QueuedClaim storage q) internal returns (bool ok) {
         // a caller cannot have a good entry set aside by sending too little gas for its payout
         if (gasleft() < PAYOUT_GAS) revert LowGas();
         if (q.kind != 0) {
             if (_tryMigrate(index, q)) return true;
-            q.unlockTime = SET_ASIDE;
-            emit QueuedClaimFailed(index, q.withdrawalId);
+            _setAside(index, q);
             return false;
         }
         uint256 amount = q.amount;
@@ -552,11 +558,20 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             emit Claimed(q.withdrawalId, q.kind, to, amount);
         } else {
             q.paid = false;
-            q.unlockTime = SET_ASIDE;
             userUsdc += amount;
             _window.sub(block.timestamp, amount);
-            emit QueuedClaimFailed(index, q.withdrawalId);
+            _setAside(index, q);
         }
+    }
+
+    /// @dev Sets aside a queued entry whose payout failed, of either kind. The failure must be about this entry: when
+    ///      the token refuses even a transfer of 0 from the vault to itself (all transfers paused, the vault
+    ///      blacklisted, or no gas left) the call reverts `TokenRefusesAll` and nothing is set aside.
+    function _setAside(uint256 index, QueuedClaim storage q) internal {
+        (bool any,) = address(usdc).call(abi.encodeCall(IERC20.transfer, (address(this), 0)));
+        if (!any) revert TokenRefusesAll();
+        q.unlockTime = SET_ASIDE;
+        emit QueuedClaimFailed(index, q.withdrawalId);
     }
 
     function _enqueue(Claim calldata c, bool delayed) internal {

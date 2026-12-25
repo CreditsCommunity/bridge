@@ -39,10 +39,10 @@ def test_untouched_definition(deploy, clock):
     assert x.c.get("getClaims", cm.I(0), cm.I(10)) == ""
 
 
-def test_buys_stop_before_the_reserved_slots_even_after_180_days(deploy, clock):
-    """Final review I-2: with 768 claims nobody delivers, a buy or conversion for a new wallet buys nothing at 179 days
-    and at 200 (claims are evicted only to make room in a table that is full, and only rewards and returned asks fill
-    its last 256 slots: ClaimsTest), and the claims stay."""
+def test_buys_stop_before_the_reserved_slots_until_a_claim_is_180_days_old(deploy, clock):
+    """Final review I-2 and S1-1: with 768 claims nobody delivers, a buy or conversion for a new wallet buys nothing at
+    179 days (only rewards and returned asks fill the last 256 slots: ClaimsTest); at 200 days the claim untouched
+    longest gives way to it, to the CS dust, and the table still holds 768."""
     x = xenv.setup(deploy, clock, n=2)
     t0 = clock.now
     fill_claims(x)
@@ -52,12 +52,13 @@ def test_buys_stop_before_the_reserved_slots_even_after_180_days(deploy, clock):
     assert x.credit(768, 0, BUYER, 1_000_000) == "applied"
     assert x.claimable(BUYER) == 0
     assert x.c.get("getCreditApplied", cm.L(768)).startswith("1.000000|0.000000|")
+    assert x.c.get("getClaims", cm.I(0), cm.I(100)) == before
+    assert x.c.get("getAccounts").split("|")[2] == "0.000000"
     clock.set(t0 + 200 * DAY)
     assert x.credit(769, 1, BUYER, 1_000_000) == "applied"
-    assert x.claimable(BUYER) == 0
-    assert x.c.get("getClaims", cm.I(0), cm.I(100)) == before
+    assert x.claimable(BUYER) == Decimal("20")
     assert x.c.get("getBounds").split("|")[1] == "768/1024"
-    assert x.claimable(cm.key("x-claim-5")) == Decimal("0.002")
+    assert x.c.get("getAccounts").split("|")[2] == "0.002000"      # one claim of 0.002 CS went to the dust
 
 
 def test_claim_at_least_0001_never_dropped(deploy, clock):

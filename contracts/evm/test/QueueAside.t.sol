@@ -4,7 +4,10 @@ pragma solidity 0.8.28;
 import {VaultTestBase} from "./utils/VaultTestBase.sol";
 import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
 import {BlacklistUsdc, CostlyUsdc} from "./mocks/BlacklistUsdc.sol";
-import {Claim, VaultHashes} from "../src/lib/VaultTypes.sol";
+import {Block, Claim, Migration, VaultHashes} from "../src/lib/VaultTypes.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {GasCheckingSuccessor, MockSuccessorVault} from "./mocks/MockSuccessorVault.sol";
+import {PartialSuccessor} from "./mocks/PartialSuccessor.sol";
 
 /// @notice A queued claim whose payout fails is set aside, and `executeQueuedFrom` reaches any entry (spec 6.3;
 ///         stress findings S1-2 and S1-3). Setup: `_setupSeven` (cap 10,000, dailyCap 2,000, whitelist R1..R3), a token
@@ -467,5 +470,250 @@ contract QueueAsideTest is VaultTestBase {
         // nothing to pay: no gas is asked for
         assertEq(vault.executeQueued{gas: 2_000_000}(1), 1);
         assertEq(vault.executeQueued{gas: 200_000}(1), 0);
+    }
+
+    // ------------------------------------------------ the token refuses everything: nothing is set aside (F1-1)
+
+    /// @dev Four entries of 1,500 at a daily cap of 2,000, unlocked, the window empty.
+    function _fourQueued() internal {
+        _start();
+        _refuse(false);
+        _paid(_wl(mallory, 2_000 * USDC));
+        for (uint256 i = 0; i < 4; i++) {
+            _queued(_wl(i % 2 == 0 ? alice : bob, 1_500 * USDC));
+        }
+        vm.warp(T0 + 24 hours);
+    }
+
+    /// @dev While the token refuses every transfer the walk reverts; afterwards the queue is as it was: the plain call
+    ///      pays the head, and the next entry still reserves.
+    function _refusesAllThenPaysInOrder() internal {
+        vm.prank(mallory);
+        vm.expectRevert(IUsdcVault.TokenRefusesAll.selector);
+        vault.executeQueued(10);
+        vm.expectRevert(IUsdcVault.TokenRefusesAll.selector);
+        vault.executeQueuedFrom(0, 1);
+        for (uint256 i = 0; i < 4; i++) {
+            assertEq(vault.queued(i).unlockTime, uint64(T0), "set aside");
+        }
+        assertEq(vault.queueHead(), 0);
+    }
+
+    function test_RefusesAll_tokenPausedSetsNothingAside() public {
+        _fourQueued();
+        BlacklistUsdc(address(usdc)).setPaused(true);
+        _refusesAllThenPaysInOrder();
+        BlacklistUsdc(address(usdc)).setPaused(false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.queueHead(), 1);
+        // entry 1 is still in the line: a later claim that would take its room is queued behind it
+        vm.warp(T0 + 36 hours);
+        _queued(_wl(mallory, 600 * USDC));
+        vm.warp(T0 + 48 hours);
+        assertEq(vault.executeQueued(10), 1);
+        assertTrue(vault.queued(1).paid);
+    }
+
+    function test_RefusesAll_vaultBlacklistedSetsNothingAside() public {
+        _fourQueued();
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), true);
+        _refusesAllThenPaysInOrder();
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.queueHead(), 1);
+    }
+
+    /// @dev One blacklisted recipient is still set aside, and the walk goes on to the next entry.
+    function test_RefusesAll_oneRecipientIsStillSetAside() public {
+        _start();
+        _paid(_wl(mallory, 2_000 * USDC));
+        _queued(_wl(refused, 1_500 * USDC));
+        _queued(_wl(bob, 1_500 * USDC));
+        vm.warp(T0 + 24 hours);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.queued(0).unlockTime, SET_ASIDE);
+        assertTrue(vault.queued(1).paid);
+        assertEq(vault.queueHead(), 2);
+    }
+
+    /// @dev At the edge of LowGas a refused payout has enough gas left for the probe: for every gas limit the call
+    ///      either reverts (LowGas, or out of gas) and changes nothing, or sets the refused entry aside. Never
+    ///      `TokenRefusesAll` for one blacklisted recipient.
+    function test_RefusesAll_probeAtTheLowGasEdge() public {
+        _start();
+        _paid(_wl(mallory, 2_000 * USDC));
+        _queued(_wl(refused, 100 * USDC));
+        vm.warp(T0 + 24 hours);
+        uint256 snap = vm.snapshotState();
+        uint256 asideAt;
+        for (uint256 g = 400_000; g <= 700_000; g += 2_000) {
+            vm.revertToState(snap);
+            _cool();
+            try vault.executeQueued{gas: g}(1) returns (uint256 p) {
+                assertEq(p, 0);
+                assertEq(vault.queued(0).unlockTime, SET_ASIDE);
+                if (asideAt == 0) asideAt = g;
+            } catch (bytes memory err) {
+                assertTrue(err.length == 0 || bytes4(err) == IUsdcVault.LowGas.selector, "TokenRefusesAll at the edge");
+                assertEq(vault.queued(0).unlockTime, uint64(T0));
+            }
+        }
+        assertGt(asideAt, vault.PAYOUT_GAS());
+    }
+
+    /// @dev A token whose transfer needs more gas than is left after a failed one: the probe fails too, so an
+    ///      out-of-gas payout is never taken for a refusal, whatever the caller sends.
+    function test_RefusesAll_outOfGasIsNotARefusal() public {
+        _start();
+        CostlyUsdc(address(usdc)).setTransferWork(460_000);
+        _paid(_nonWl(mallory, 1_000 * USDC));
+        _queueOverCap(bob, 100 * USDC);
+        for (uint256 g = 500_000; g <= 640_000; g += 2_000) {
+            try vault.executeQueued{gas: g}(1) returns (uint256 p) {
+                assertEq(p, 1, "an out-of-gas payout was taken for a refusal");
+                break;
+            } catch {}
+            assertEq(vault.queued(0).unlockTime, uint64(T0));
+        }
+    }
+
+    // ------------------------------------------------ the same for a kind 1 (migration) entry
+
+    /// @dev The vault blocked, `target` registered and effective, one kind 1 entry of 1,500 to it queued (index 0,
+    ///      fallback bob), at T0 + 8 days.
+    function _queuedMigration(address target) internal {
+        Block memory b = Block(vault.nonces(IUsdcVault.MsgKind.Block) + 1);
+        vault.permanentBlock(b, _sigs(VaultHashes.hash(b), _r(1, 2, 3, 4)));
+        Migration memory m = Migration(vault.nonces(IUsdcVault.MsgKind.Migration) + 1, target);
+        vault.setMigration(m, _sigs(VaultHashes.hash(m), _r(1, 2, 3, 4)));
+        vm.warp(T0 + 8 days);
+        Claim memory c = Claim(nextId++, 1, target, 1_500 * USDC, bytes32(uint256(7)), bob);
+        vault.h_setCaps(10_000 * USDC, 1);
+        _queued(vault.claim(c, _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6))));
+        vault.h_setCaps(10_000 * USDC, 2_000 * USDC);
+    }
+
+    function _migrationKeepsItsPlace(MockSuccessorVault successor) internal {
+        vm.expectRevert(IUsdcVault.TokenRefusesAll.selector);
+        vault.executeQueued(10);
+        assertEq(vault.queued(0).unlockTime, uint64(T0 + 8 days), "set aside");
+        assertEq(vault.queueHead(), 0);
+        assertEq(successor.received(), 0);
+    }
+
+    function test_RefusesAll_migrationWhileTheTokenIsPaused() public {
+        _start();
+        MockSuccessorVault successor = new MockSuccessorVault(IERC20(address(usdc)), address(vault));
+        _queuedMigration(address(successor));
+        BlacklistUsdc(address(usdc)).setPaused(true);
+        _migrationKeepsItsPlace(successor);
+        BlacklistUsdc(address(usdc)).setPaused(false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(successor.received(), 1_500 * USDC);
+        assertEq(usdc.balanceOf(bob), 0);
+    }
+
+    function test_RefusesAll_migrationWhileTheVaultIsBlacklisted() public {
+        _start();
+        MockSuccessorVault successor = new MockSuccessorVault(IERC20(address(usdc)), address(vault));
+        _queuedMigration(address(successor));
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), true);
+        _migrationKeepsItsPlace(successor);
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(successor.received(), 1_500 * USDC);
+    }
+
+    /// @dev A successor that alone fails (a partial pull) is not the token refusing everything: set aside as before.
+    function test_RefusesAll_migrationToABrokenSuccessorIsStillSetAside() public {
+        _start();
+        _queuedMigration(address(new PartialSuccessor(IERC20(address(usdc)))));
+        assertEq(vault.executeQueued(10), 0);
+        assertEq(vault.queued(0).unlockTime, SET_ASIDE);
+        assertEq(vault.queueHead(), 1);
+    }
+
+    /// @dev A direct kind 1 claim while the token is paused is queued, not set aside: it keeps a place and reserves.
+    function test_RefusesAll_directMigrationWhilePausedIsQueued() public {
+        _start();
+        MockSuccessorVault successor = new MockSuccessorVault(IERC20(address(usdc)), address(vault));
+        Block memory b = Block(vault.nonces(IUsdcVault.MsgKind.Block) + 1);
+        vault.permanentBlock(b, _sigs(VaultHashes.hash(b), _r(1, 2, 3, 4)));
+        Migration memory m = Migration(vault.nonces(IUsdcVault.MsgKind.Migration) + 1, address(successor));
+        vault.setMigration(m, _sigs(VaultHashes.hash(m), _r(1, 2, 3, 4)));
+        vm.warp(T0 + 8 days);
+        BlacklistUsdc(address(usdc)).setPaused(true);
+        Claim memory c = Claim(nextId++, 1, address(successor), 1_500 * USDC, bytes32(uint256(7)), bob);
+        _queued(vault.claim(c, _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6))));
+        assertEq(vault.queued(0).unlockTime, uint64(T0 + 8 days));
+        BlacklistUsdc(address(usdc)).setPaused(false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(successor.received(), 1_500 * USDC);
+    }
+
+    // ------------------------------------------------ the gas of a migration payout is not the caller's (F1-4)
+
+    /// @dev A successor that refuses below 900,000 gas. Whatever gas the caller of `executeQueued` sends, the entry
+    ///      is paid to the successor or the call reverts: never the fallback, never set aside.
+    function test_MigrationGas_queuedPayoutDoesNotDependOnTheCaller() public {
+        _start();
+        GasCheckingSuccessor successor = new GasCheckingSuccessor(IERC20(address(usdc)), address(vault), 900_000);
+        _queuedMigration(address(successor));
+        uint256 snap = vm.snapshotState();
+        uint256 paidAt;
+        for (uint256 g = 300_000; g <= 2_400_000; g += 25_000) {
+            vm.revertToState(snap);
+            _cool();
+            try vault.executeQueued{gas: g}(1) returns (uint256 p) {
+                assertEq(p, 1, "a migration payout short of gas was set aside");
+                assertEq(successor.received(), 1_500 * USDC, "paid to the fallback");
+                if (paidAt == 0) paidAt = g;
+            } catch (bytes memory err) {
+                assertTrue(err.length == 0 || bytes4(err) == IUsdcVault.LowGas.selector);
+            }
+            assertEq(usdc.balanceOf(bob), 0, "paid to the fallback");
+        }
+        assertGt(paidAt, 1_500_000);
+        assertLt(paidAt, 2_400_000);
+    }
+
+    /// @dev The same for a direct claim: paid to the successor or reverted, never the fallback, never queued.
+    function test_MigrationGas_directClaimDoesNotDependOnTheCaller() public {
+        _start();
+        GasCheckingSuccessor successor = new GasCheckingSuccessor(IERC20(address(usdc)), address(vault), 900_000);
+        Block memory b = Block(vault.nonces(IUsdcVault.MsgKind.Block) + 1);
+        vault.permanentBlock(b, _sigs(VaultHashes.hash(b), _r(1, 2, 3, 4)));
+        Migration memory m = Migration(vault.nonces(IUsdcVault.MsgKind.Migration) + 1, address(successor));
+        vault.setMigration(m, _sigs(VaultHashes.hash(m), _r(1, 2, 3, 4)));
+        vm.warp(T0 + 8 days);
+        Claim memory c = Claim(nextId++, 1, address(successor), 1_500 * USDC, bytes32(uint256(7)), bob);
+        bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
+        uint256 snap = vm.snapshotState();
+        uint256 paidAt;
+        for (uint256 g = 300_000; g <= 2_600_000; g += 25_000) {
+            vm.revertToState(snap);
+            _cool();
+            try vault.claim{gas: g}(c, sigs) returns (IUsdcVault.ClaimOutcome o) {
+                assertTrue(o == IUsdcVault.ClaimOutcome.Paid, "queued by a caller short of gas");
+                assertEq(successor.received(), 1_500 * USDC, "paid to the fallback");
+                if (paidAt == 0) paidAt = g;
+            } catch (bytes memory err) {
+                assertTrue(err.length == 0 || bytes4(err) == IUsdcVault.LowGas.selector);
+            }
+            assertEq(usdc.balanceOf(bob), 0, "paid to the fallback");
+        }
+        assertGt(paidAt, 1_500_000);
+        assertLt(paidAt, 2_600_000);
+    }
+
+    /// @dev A successor that needs more than the fixed 1,000,000 gas never gets the payout, whatever the caller
+    ///      sends: the claim goes to the fallback address, as for any refusing target (spec 6.3).
+    function test_MigrationGas_aSuccessorAboveTheFixedGasGetsNothing() public {
+        _start();
+        GasCheckingSuccessor successor = new GasCheckingSuccessor(IERC20(address(usdc)), address(vault), 1_000_001);
+        _queuedMigration(address(successor));
+        assertEq(vault.executeQueued{gas: 20_000_000}(1), 1);
+        assertEq(successor.received(), 0);
+        assertEq(usdc.balanceOf(bob), 1_500 * USDC);
     }
 }

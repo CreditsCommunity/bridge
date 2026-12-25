@@ -499,7 +499,12 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    blacklisted vault can neither pay claims nor accept deposits: users' USDC would be frozen until
    Circle lifts it, and the bridge cannot prevent or undo it. The same holds for a blacklisted
    user address (its claim reverts; the claim page should warn). Accepted: USDC is the only
-   MiCA-compliant dollar token reachable by EU users.
+   MiCA-compliant dollar token reachable by EU users. A **queued** claim whose recipient is blacklisted when its
+   payout is tried is set aside ([§6.3](#63-methods)) and from then on **reserves nothing**: if Circle clears the
+   address later, the claim is paid only when somebody names it while the rolling window has room for it, and for
+   an amount close to `dailyCap` ordinary traffic can keep that room away without a bound (accepted: giving it its
+   place back would let a refused claim hold the cap again, S1-2). A pause of all transfers or a blacklisting of
+   the vault sets nothing aside.
 14. **The Polygon PoS chain** (D23). Polygon PoS has its own validator set (stake in POL), not
    Ethereum's security; a reorganisation beyond `finalized` or a halt of the chain is outside the
    bridge's control. Relayers read only `finalized` blocks (measured 1–3 s), so a deep fork would
@@ -655,7 +660,7 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    credited to it and no delivery succeeded since its last change. `deliverCs` succeeds for any wallet key, so a
    claim still untouched at 180 days (1,024 claims at 16 per hourly cycle take under 3 days, so the margin over
    the 30-day duty is wide even when cycles slow down) is one whose deliveries fail: its wallet is a contract (a conversion to a contract `creditsTo`, an owner
-   share to a contract `csReturn`). When the table is full, Exchange evicts such a claim to its CS dust, and the
+   share to a contract `csReturn`). When the table holds 768 claims or more and a new wallet needs a claim, Exchange evicts such a claim to its CS dust, and the
    CS dust joins the next epoch's reward pot. Mint skips the conversion when `to` is one of the ten genesis
    addresses.
 30. **Unbound keys** (N5). A relayer whose key in Bonds' copy is not bound to it in Bonds 7 days after
@@ -792,6 +797,25 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    [§7.10](#710-certificates-and-relays); if the replay is missing or wrong, the strict `Burn` or `ExchangeDebits`
    channel waits (nothing moves wrongly). The node API's history of contract calls is TO VERIFY
    ([§13.2](#132-to-verify) item 22).
+40. **The vault's queue is not strictly first in, first out.** `executeQueuedFrom(from, count)` pays an entry by its
+   index, so a later claim can be paid before earlier ones. What protects the earlier ones is the reservation
+   ([§6.3](#63-methods)), not the order: the oldest unlocked unpaid claim among the first 16 from `queueHead`
+   keeps its amount of the rolling window, and a claim paid by its index must leave that room. Earlier claims
+   that are still locked, more than 16 places behind the head, or set aside reserve nothing and can be passed.
+   Accepted: without the call by index one refused or locked claim would hold everybody behind it (S1-3).
+41. **The Exchange window can be used up on purpose.** The 200,000 csUSDC per rolling 24 hours of item 17 count
+   every applied buy and conversion, whoever makes them. A wallet that buys its own asks with `toExchange` gets
+   its CS and its csUSDC back and pays only the swap fee (0.1 %): for about 150 csUSDC a day it uses up the buys'
+   part (`BUY_WINDOW`, 150,000), and every other buy of that day returns its whole amount, less the swap fee
+   where one is due. The conversions of deposits keep the last 50,000 for themselves, enough for 500 conversions
+   of 100 csUSDC a day, so a new user still gets the CS for its fees; to use that part up as well takes 500
+   deposits with conversion a day, each paying the bridge fee (0.5 %) and the Polygon costs. Accepted: a share
+   per wallet would need a table, and the window is first of all the bound of item 17, which is unchanged.
+42. **Holders beyond the cap and the node's executor.** `HOLDER_CAP` (22,000) stops transfers from opening new
+   holders; mint orders and Exchange's debits are exempt (N1), so Token's state can grow beyond it, and a contract
+   executor needs memory in proportion. **Before Token reaches 50,000 holders, a node should run the community
+   executor or give its executor more heap than the 768 MB of the node packages** (measured with margin on the
+   stress runs of S1-4; relayers watch `holders` in Token's `getState`).
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18
@@ -1408,7 +1432,7 @@ revision 8's checks as built, and burn at once in Token:
 From the `Decision` kinds `block` and `migration` ([§5.9](#593-gov)), as built in Task 17: `blocked` at
 once, `blockedAt`; no bridge fee on burns from then on (SPEC-AMEND §8.10), and a mint order is credited in full to
 its `to`, its fee and conversion included (revision 9.7, review C-2); `toExchange` refuses `blocked`; the remaining `buybackFund` keeps leaving as slices (the
-buyback CS then go to the relayers as rewards, [§5.7.4](#574-buyback-and-rewards)), so nothing is stranded.
+buyback CS then go to the relayers as rewards, [§5.7.4](#574-buyback-and-rewards)), so nothing is stranded. A `migration` is set **once**: a second one is refused `state` at arrival, and one that arrived while Token was paused and waited is skipped when it would apply after another (the target and the 7 days of `migrate` never move).
 `blockDepositLimit` lives in Mint since revision 9.6 ([§5.5b](#55b-mint)).
 
 ### 5.5b Mint
@@ -1860,7 +1884,8 @@ executed in the call that applies the credit, and every csUSDC it pays is a debi
   ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (the hard cap of `conversionMax`, revision 9.6, [§3.3](#33-what-is-not-protected) item 36); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC (code); kind 0 ≤ the `dailyCap` carried in Token's
   `toExchange` rule, read here as the hard cap `MAX_CREDIT` = 200,000 csUSDC (the vault's maximum daily cap);
   the kind-0 and kind-1 volume **applied** (spent on asks, not the amounts refused) in any rolling 24 hours ≤
-  `MAX_CREDIT`. A credit that would exceed the window spends up to the window's room and returns the rest; a
+  `MAX_CREDIT`; a buy (kind 0) spends only while that volume is below `BUY_WINDOW` = 150,000 csUSDC (three quarters), so the
+  last 50,000 of every 24 hours are for conversions alone ([§3.3](#33-what-is-not-protected) item 41). A credit that would exceed the window spends up to the window's room and returns the rest; a
   credit above a per-credit cap is **applied as a credit that buys nothing** (P5): its whole amount goes back as a debit (N1: a cap never holds a
   deposit's conversion or a user's csUSDC). A false credit therefore buys at
   most `MAX_CREDIT` of asks per 24 hours ([§3.3](#33-what-is-not-protected) item 17).
@@ -1894,9 +1919,11 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
 - **Small CS returns** (Task 15): an eviction that would open a claim below 1 CS for a wallet
   without one emits the CS directly when at least 0.001 CS can be emitted, else to the CS dust; a cancel always does (above).
 - **Claim slots for payouts** (revision 9.10, review I-2): a buy or a conversion opens a claim for a new wallet only while the table holds
-  fewer than 768 claims (or, in a full table, when a claim gives way); the last 256 slots are taken only by reward payouts and by asks
-  returned by an eviction. Claims no one can deliver (a contract address as `creditsTo`) therefore never shut rewards out: at most 768
-  of them, and each is evicted after 180 days untouched.
+  fewer than 768 claims, or when a claim gives way; the last 256 slots are taken only by reward payouts and by asks
+  returned by an eviction. From 768 claims up, every new claim (of a buy, a conversion or a payout) first sends to the CS dust the smallest
+  claim below 0.001 CS, else the claim untouched longest if that is 180 days or more, and takes its place. Claims no one can deliver
+  (a contract address as `creditsTo`) therefore never shut rewards out, and shut new buyers out for at most 180 days: at most 768
+  of them, and each is evicted after 180 days untouched, when the next new wallet comes.
 - **Band** (D11, D17; SPEC-AMEND Task 13; by certificate since revision 9.6): every ask price within the held
   `[floor, ceil]`. Matching starts at the first ask ≥ the floor and stops at the ceiling; asks outside a new band
   stay parked. The band opens at `conservativePrice` from the genesis (`ref` = that price, `floor` and `ceil` by the
@@ -1943,8 +1970,8 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
 - CS leave through `deliverCs(wallet)` and `claimCs()` as revision 8 §5.6, always to the claim's own wallet,
   with the built full-claim-table rules, plus (N8, P4, R4): a claim is **untouched** while nothing was credited to
   it and no delivery succeeded since its last change; relayers deliver **every** claim untouched for 30 days, up
-  to 16 per cycle, oldest first ([§7.6](#76-state-digests)); when the table is full, a claim untouched for
-  **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room; **Exchange's CS dust joins the next
+  to 16 per cycle, oldest first ([§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
+  **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room for a new one; **Exchange's CS dust joins the next
   epoch's reward pot** at each roll (I4 holds throughout: dust and pots are CS liabilities of Exchange); (Task 8b: at most 1,024 claims; a claim of at least 0.001 CS is never
   dropped or displaced; the smallest claim below 0.001 CS may go to the dust to make room; else `limit`
   before any change).
@@ -2637,8 +2664,8 @@ duplicates; every signer MUST be in the current signer set.
 | Method | Who | Rules |
 |---|---|---|
 | `deposit(amount, creditsTo, maxCsPrice)` payable | user | `maxCsPrice` is `uint64` in units of 10⁻⁶ csUSDC per CS, 0 = no limit, **at most 10¹²** (`MAX_CS_PRICE`, Credits' `Amt.MAX_PRICE` of 1,000,000 csUSDC per CS; above it `MaxPriceTooHigh`, revision 9.10, C-1: Credits cannot represent it and one such deposit would strand every later mint). `currentGasFee() ≤ msg.value ≤ gasFee` (`currentGasFee()` is `gasFee`, or 0 while `gasPool ≥ gasPoolTarget`), else revert; all of it is added to `gasPool` (D13, F5). The deposit page sends `gasFee` unless the pool is at least 1.5 × the target. Not paused, not `withdrawOnly`; `signers.length ≥ 3` (L5); `amount` > 0 and ≥ `minDeposit`; `creditsTo ≠ 0`; `userUsdc + amount ≤ cap`. Pulls USDC measuring the balance delta. Emits `Deposit(id, from, amount, creditsTo, maxCsPrice)` |
-| `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it; otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]`. An id already claimed (paid or queued) reverts `AlreadyClaimed` in every mode, paused included (not `PausedClaimRefused`), and changes nothing |
-| `executeQueued(count)`, `executeQueuedFrom(from, count)` | anyone | Not paused. `executeQueued(count)` is `executeQueuedFrom(queueHead, count)`. Walks at most `count` entries of the queue from index `from` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap. Any entry is so paid without a walk over the entries before it, whatever they are (revision 9.15, S1-3): before the walk, the oldest unlocked unpaid claim among the first 16 entries from `queueHead` (`RESERVE_SCAN`) reserves its amount, as it does in `claim`, until the walk reaches it. In the walk the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed` and **sets the entry aside** (`unlockTime` = 2⁶⁴ − 1, not `paid`; revision 9.15, S1-2 and S1-3). An entry set aside has left the FIFO order: it reserves nothing, in `claim` too, a walk skips it and `queueHead` passes it, so it holds back nobody. It stays claimed and is not lost: a call that names it as `from`, or that starts behind `queueHead` and reaches it, tries it again under the same cap and reservation, and it is paid, once, when the token accepts it. A payout is tried only while at least 500,000 gas is left (`PAYOUT_GAS`), else the call reverts `LowGas`: nobody can have a good entry set aside by sending too little gas for its transfer. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. When `from ≤ queueHead`, `queueHead` then advances over the leading paid and set-aside entries among those examined. Returns how many it paid. Limits: a refused entry reserves like any other until its first payout is tried, which needs room in the window (for an entry of `dailyCap`, an empty window: up to 24 hours in which later claims are queued, not refused); the reservation looks at 16 entries, so 16 locked entries at the head switch it off until they unlock, as before |
+| `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it (`window + amount ≤ dailyCap`: the queue cannot be paid while paused, so its head reserves nothing against these claims, and a queued claim of any size cannot stop them for the time of the pause); otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]`. An id already claimed (paid or queued) reverts `AlreadyClaimed` in every mode, paused included (not `PausedClaimRefused`), and changes nothing |
+| `executeQueued(count)`, `executeQueuedFrom(from, count)` | anyone | Not paused. `executeQueued(count)` is `executeQueuedFrom(queueHead, count)`. Walks at most `count` entries of the queue from index `from` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap. Any entry is so paid without a walk over the entries before it, whatever they are (revision 9.15, S1-3): before the walk, the oldest unlocked unpaid claim among the first 16 entries from `queueHead` (`RESERVE_SCAN`) reserves its amount, as it does in `claim`, until the walk reaches it. In the walk the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed` and **sets the entry aside** (`unlockTime` = 2⁶⁴ − 1, not `paid`; revision 9.15, S1-2 and S1-3). The refusal must be about that recipient: after a failed payout of either kind (a refused `kind 0` transfer, a failed `kind 1` migration payout) the vault tries a transfer of 0 from itself to itself, and when the token refuses that too (Circle has paused all transfers or blacklisted the vault, or the gas ran out) the whole call reverts `TokenRefusesAll` and nothing is set aside, so the queue keeps its order and its reservations until the token works again. An entry set aside has left the FIFO order: it reserves nothing, in `claim` too, a walk skips it and `queueHead` passes it, so it holds back nobody. It stays claimed and is not lost: a call that names it as `from`, or that starts behind `queueHead` and reaches it, tries it again under the same cap and reservation, and it is paid, once, when the token accepts it. A payout is tried only while at least 500,000 gas is left (`PAYOUT_GAS`), else the call reverts `LowGas`: nobody can have a good entry set aside by sending too little gas for its transfer. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. When `from ≤ queueHead`, `queueHead` then advances over the leading paid and set-aside entries among those examined. Returns how many it paid. Limits: a refused entry reserves like any other until its first payout is tried, which needs room in the window (for an entry of `dailyCap`, an empty window: up to 24 hours in which later claims are queued, not refused); the reservation looks at 16 entries, so 16 locked entries at the head switch it off until they unlock, as before |
 | `updateSigners(SignerSet, sigs)` | anyone | a **majority** (`signers.length / 2 + 1`, not `threshold()`: revision 9.10, C-3) of the current signers; `nonce = signerNonce + 1`; new set of at least 2 signers (with 1, every threshold action would be locked for ever, since `threshold()` is at least 2), sorted, ≤ 64, with a node wallet and a Polygon wallet per signer; updates `nodeWalletOf`, `signerOf` and `evmWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set (once frozen it must be empty); `freezeFounders` sets `foundersFrozen`, and `true` on an already frozen vault is a no-op (Credits sends it on every set from nonce 1). Founders are signer keys: a founder that rotates its key after the freeze stops counting as a founder, on both chains. Founders leave the founder set only by their own `FounderRemoval` or a matured removal. A key, once bound to a node wallet in `nodeWalletOf`, can never be bound to another |
 | `requestFounderRemoval(FounderRemoval, sigs)` | anyone | Signed by the founder alone: immediate. Signed by `threshold()` instead: effective after 30 days unless cancelled |
 | `cancelFounderRemoval(FounderRemovalCancel, sigs)` | anyone | A majority of `foundersInSet()`; cancels a pending threshold removal |
@@ -2670,7 +2697,12 @@ paid to `fallback` once 30 days have passed since it was queued. Every claim's `
 the vault or the USDC token, and a `kind 1` `creditsTo` is never zero: such a claim reverts
 `BadClaim` for ever, so Token refuses these addresses before burning ([§5.5.4](#554-burn-requests-and-migration)). The new vault's `depositFromMigration` MUST
 accept calls only from its registered predecessor and MUST pull the USDC with `transferFrom`
-measuring the balance delta (M9).
+measuring the balance delta (M9). The vault calls it with **exactly 1,000,000 gas**, whatever its own caller sent, so
+that nobody chooses between the target and `fallback` by the gas of a transaction: a `kind 1` payout, direct or
+queued, is tried only with 1,500,000 gas left and reverts `LowGas` below that, changing nothing. A successor therefore
+MUST complete `depositFromMigration` within 1,000,000 gas at any state it can reach (its own bookkeeping and one
+`transferFrom` of USDC; no loop over a growing list) and MUST NOT make its result depend on `gasleft()`: a successor
+that needs more pulls nothing, and every migration claim is then paid to its `fallback`.
 
 **Events.** `Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo,
 uint64 maxCsPrice)`; `Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256
@@ -2713,7 +2745,7 @@ refunds are paid from it only, and `address(this).balance ≥ gasPool` (POL forc
 
 ### 6.4 Reentrancy and tokens
 
-Native USDC on Polygon (`0x3c49…3359`) is an upgradeable proxy controlled by Circle, which can blacklist addresses (the vault included) and pause transfers; it has no transfer fee and no callbacks. A queued claim to a blacklisted recipient is set aside ([§6.3](#63-methods)); so is every queued claim somebody tries while Circle has paused all transfers, and each is then paid by a call that starts behind `queueHead`. The vault still uses
+Native USDC on Polygon (`0x3c49…3359`) is an upgradeable proxy controlled by Circle, which can blacklist addresses (the vault included) and pause transfers; it has no transfer fee and no callbacks. A queued claim to a blacklisted recipient is set aside ([§6.3](#63-methods)). While Circle has paused all transfers or blacklisted the vault, no queued claim is set aside: a walk of the queue reverts `TokenRefusesAll` and the queue waits as it is. The vault still uses
 `nonReentrant` on every external function that moves tokens, and checks balance deltas on
 deposits.
 
@@ -3755,13 +3787,13 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Bond deposits (Bonds) | 64 unbound; stale eviction after 7 days (Task 3) | code | — |
 | Certificate windows | 256 ids above each watermark; burn, credit and debit records kept 512 in full, with no roots since revision 9.6 (archives and replay); withdrawal records 256–511 with bucket roots of 256 folded every 1,024 (≤ 256 folds); no throttle (C1, N2, N4) | code | — |
 | `toExchange` | 1 csUSDC to `dailyCap` per credit; swap fee on the whole amount, at least 0.05 csUSDC (P2, R1); ≤ 1,024 open credits (P3), ≤ 8 per wallet, the last 256 only for wallets with no open credit (R1; mints and slices take any free slot) | code | — |
-| Exchange credit caps (H2) | kind 0 and 1: `MAX_CREDIT` = 200,000 csUSDC per credit and per rolling 24 hours; kind 1 ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (revision 9.6); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC | code | — |
+| Exchange credit caps (H2) | kind 0 and 1: `MAX_CREDIT` = 200,000 csUSDC per credit and per rolling 24 hours, kind 0 only below `BUY_WINDOW` = 150,000 of it; kind 1 ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (revision 9.6); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC | code | — |
 | Mint order caps (Token, revision 9.6) | `net + fee + conversion ≤ MAX_DEPOSIT` = 1,000,000 USDC; `fee ≤ MAX_ORDER_FEE` (2 csUSDC) `+ floor(1 % × (net + fee + conversion))`; `conversion ≤ CONVERSION_MAX_HARD`; while Token is blocked the whole amount goes to `to` (revision 9.7); beyond the window `limit`, relayed again | code | — |
 | `BondClear` (Bonds, revision 9.6) | `ceil(2N/3)`; the canonical `at = ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ closed pauses the node wallet started)` (revision 9.7; Bonds checks `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the signers the pauses; review L-e of revision 9.8) | code / relayer software | — |
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | only after a bug: the debit range is refused and counted, the channel stops until `EXCHANGE` covers it or `voidShortfall` (two thirds, 7 days; ≤ 64 debit ids) voids the named debits (C1, N3, P3; revision 9.6) | code | — |
-| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first; a claim untouched for 180 days may be evicted to the CS dust when the table is full; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
+| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
 | Channel checksums | one counter and order-independent accumulator per channel end; alarm when the accumulators differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate ([§7.11](#711-channel-checksums)) | code / relayer software | — |
 | `slashUnbound` grace | 7 days after Bonds applied the set (N5) | code | — |
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |
@@ -3774,7 +3806,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 **Where each governable parameter lives** (the `Decision` of a `param` goes to that contract; Gov keeps the
 master copy; revision 9.6): Token: `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (for `toExchange`); Mint: `bridgeFee`,
 `bridgeFeeRate`, `minDeposit`, `conversionRate`/`Min`/`Max`, `swapFee` (for the conversion's fee); `bridgeFee`, `bridgeFeeRate` and `swapFee` live in
-both Token and Mint, and a `param` on either goes to both (R2 as amended); Custody: `creditsConfirmations` (and so
+both Token and Mint, and a `param` on either goes to both (R2 as amended). The two check a value each against its own state (Token also that the fee leaves 1 csUSDC of `minWithdrawal`, Mint that `bridgeFee` stays below `minDeposit`), so one of them can refuse `cap` a value the other took and the two then hold different fees until a value both accept is decided: relayers propose a fee value only when both would take it, and `minWithdrawal` below 1.02 csUSDC, the only range where Token refuses a rate Mint takes, is never proposed; Custody: `creditsConfirmations` (and so
 `proofDepth`); Bonds: none (`bondAmount` comes only from a decision of kind `bond`, D21); Exchange: none, it receives
 no decision; the band parameters (`bandDown`, `bandUp`, `bandMinTrade`, `bandIdleDays`) and `conservativePrice` are
 executed in Gov and read by the relayers for `BandDay`; Attest: delegation minimum, donors, maximum donor share;

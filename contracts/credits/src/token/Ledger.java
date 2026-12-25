@@ -384,7 +384,7 @@
                     blocked = true;
                     blockedAt = executedAt;
                 }
-                if (kind == K_MIGRATION) {
+                if (kind == K_MIGRATION && migrationAt == 0) { // set once: a second one that waited is skipped
                     migrationToken = Enc.key(key);
                     migrationVault = Enc.evm20(value);
                     migrationAt = now;

@@ -36,3 +36,15 @@ func (r *Relayer) InForceSafe() bool {
 	e, ok := r.current()
 	return ok && e.ReleaseAllowed()
 }
+
+// Settle waits for the steps that a cycle left running in the background.
+func (r *Relayer) Settle() {
+	for _, t := range r.steps {
+		t.mu.Lock()
+		done := t.done
+		t.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
+}

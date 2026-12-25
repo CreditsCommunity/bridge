@@ -90,6 +90,16 @@ func TestAnEarlierVerdictIsSignedUnder(t *testing.T) {
 			}
 		})
 	}
+	t.Run("its own at 61 s, the newer one published before that", func(t *testing.T) {
+		b := newBench()
+		own := b.publish(t, true, nil)
+		b.now = 30 * time.Second
+		b.publish(t, true, nil)
+		b.now = 61 * time.Second
+		if b.signs(own, b.r.allows(loops.ForNothing)) || b.signs(own, b.r.allows(loops.ForSignerSet)) {
+			t.Error("signed")
+		}
+	})
 	t.Run("its own had a suspicion", func(t *testing.T) {
 		b := newBench()
 		own := b.publish(t, true, holdBack["suspicion"])

@@ -525,6 +525,48 @@ func TestResendRequeuesMissing(t *testing.T) {
 	}
 }
 
+// A certificate stored without a signature is signed by `ctl resend`, under the verdict of the gate.
+func TestResendSignsACertificateStoredWithoutASignature(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	funded(t, g)
+	x := g.Nodes[0]
+	id, err := g.W.BurnForEvm(user(1), 10_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a1"))
+	must(t, err)
+	g.jump(t, 30*time.Second)
+	// another member records the certificate; this one has the same fact and no signature, as after a refusal
+	other := g.Nodes[1]
+	key := strconv.FormatUint(id, 10)
+	var rec store.CertRecord
+	var ok bool
+	for range 8 {
+		must(t, other.r.Cycle(ctx))
+		if rec, ok, err = other.st.Cert(cert.Burn, key); ok || err != nil {
+			break
+		}
+		g.W.Advance(61 * time.Second)
+	}
+	must(t, err)
+	if !ok {
+		t.Fatal("no record", other.r.Alarms())
+	}
+	rec.Sig = [65]byte{}
+	must(t, x.st.RecordFact(rec))
+	signed := func() bool {
+		rec, ok, err := x.st.Cert(cert.Burn, key)
+		must(t, err)
+		return ok && rec.Sig != ([65]byte{})
+	}
+	must(t, x.r.GuardRun(ctx))
+	if signed() {
+		t.Fatal("signed already")
+	}
+	r := g.do(t, control.Op{Kind: "resend", Channel: "burns", Keys: []string{key}})
+	if !signed() {
+		t.Fatalf("not signed: %+v %v", r, x.r.Alarms())
+	}
+}
+
 func TestRotateSignerSwitchesKey(t *testing.T) {
 	t.Parallel()
 	g := three(t)

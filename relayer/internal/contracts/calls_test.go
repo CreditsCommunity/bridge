@@ -2,6 +2,8 @@ package contracts_test
 
 import (
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -66,5 +68,19 @@ func TestCallEntries(t *testing.T) {
 		if !reflect.DeepEqual(applied, c.applied) {
 			t.Errorf("%s: applied %v, want %v", name, applied, c.applied)
 		}
+	}
+}
+
+// A text as long as the contract takes, in characters of three bytes, is read.
+func TestCallEntriesAtTheContractsBounds(t *testing.T) {
+	lines := make([]string, 16)
+	for i := range lines {
+		lines[i] = strconv.Itoa(i) + "|a#"
+	}
+	text := strings.Join(lines, "\n")
+	text += strings.Repeat("\u20ac", 20_480-len(text))
+	row := callRow(credits.StateSuccess, "mintMany", credits.VString(text))
+	if got := contracts.CallEntries(cert.TargetMint, row, ""); len(got) != 16 || got[15].ID != "15" {
+		t.Fatal(len(got), len(text))
 	}
 }

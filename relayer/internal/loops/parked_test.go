@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -123,12 +127,25 @@ func fileLeaves(t *testing.T, f publish.ParkedFile) [][32]byte {
 
 func (e *env) indexed(t *testing.T, w [32]byte) [][2]uint64 {
 	t.Helper()
-	x, ok, err := e.Pub.GetParkedIndex("")
+	x, _, err := e.Pub.GetParkedPart(publish.ParkedPart(w))
 	must(t, err)
-	if !ok {
-		t.Fatal("no index")
-	}
 	return x.Wallets[base58.Encode(w[:])]
+}
+
+// head is the buckets parked/index.json lists.
+func (e *env) head(t *testing.T) (out []uint64) {
+	t.Helper()
+	h, ok, err := e.Pub.GetParkedHead()
+	must(t, err)
+	if !ok || h.Parts != 4096 {
+		t.Fatal("no head", ok, h.Parts)
+	}
+	for _, r := range h.Buckets {
+		for b := r[0]; b <= r[1]; b++ {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func (p clusterPeers) Parked(_ context.Context, base string, bucket uint64) (publish.ParkedFile, error) {
@@ -361,8 +378,8 @@ func hidden(c credits.Chain) credits.Chain {
 	return shownChain{c, func(r credits.ContractTx) bool { return r.Method == "unpark" }}
 }
 
-// A list that does not give Token's root once what explains it should be deep is an alarm, and is not served until it
-// does again.
+// A list that does not give Token's root once what explains it should be deep is an alarm, and is not served: not
+// even when the history shows the call again, which was passed.
 func TestParkedListThatDiffersIsNotServed(t *testing.T) {
 	t.Parallel()
 	c := parkingCluster(t, 300)
@@ -712,5 +729,342 @@ func TestParkedReplayIsAskedForAllMissingAtOnce(t *testing.T) {
 	}
 	for b := range uint64(25) {
 		e.served(t, b)
+	}
+}
+
+// ---- fewer buckets, the index, and what a step costs ------------------------------------------------------------------
+
+// fewerToken shows n buckets.
+type fewerToken struct {
+	contracts.Token
+	n uint64
+}
+
+func (f fewerToken) ParkedInfo(ctx context.Context) (contracts.ParkedInfo, error) {
+	out, err := f.Token.ParkedInfo(ctx)
+	out.Buckets, out.FirstKept = f.n, min(out.FirstKept, f.n)
+	return out, err
+}
+
+// A bucket above Token's count is no longer served, once that is deep; its list and its take-backs stay, and it is
+// served again when the bucket is back.
+func TestParkedBucketAboveTheCountIsKept(t *testing.T) {
+	t.Parallel()
+	c := old(t)
+	e := c.Envs[0]
+	c.takeBack(t, 0, 4)
+	deepen(c.W)
+	e.parkedStep(t)
+	real := e.L.Ten.Token
+	e.L.Peers = noPeers{}
+	e.L.Ten.Token = fewerToken{real, 0}
+	e.parkedStep(t)
+	for b := range uint64(5) {
+		if _, ok, _ := e.Pub.GetParked(b); ok {
+			t.Fatal("served", b)
+		}
+	}
+	if got := e.head(t); len(got) != 0 || e.indexed(t, smallWallet(5)) != nil {
+		t.Fatal(got, e.indexed(t, smallWallet(5)))
+	}
+	e.L.Ten.Token = real
+	e.parkedStep(t)
+	e.served(t, 0, 4)
+	for b := range uint64(4) {
+		e.served(t, b+1)
+	}
+	if got := e.head(t); !slices.Equal(got, []uint64{0, 1, 2, 3, 4}) || e.indexed(t, smallWallet(4)) != nil {
+		t.Fatal(got)
+	}
+	if got := e.indexed(t, smallWallet(5)); !slices.Equal(got, [][2]uint64{{0, 5}}) {
+		t.Fatal(got)
+	}
+}
+
+// A list unserved with the alarm comes back when another relayer's explains the root.
+func TestParkedListServedAgainAfterTheAlarm(t *testing.T) {
+	t.Parallel()
+	c := old(t)
+	e := c.Envs[0]
+	e.L.Peers = noPeers{}
+	e.L.Chain = hidden(e.L.Chain)
+	c.takeBack(t, 0, 4)
+	e.parkedStep(t)
+	deepen(c.W)
+	for range 3 {
+		e.parkedStep(t)
+	}
+	if _, ok, _ := e.Pub.GetParked(0); ok || !alarmed(e, loops.AlarmParkedListDiffers) {
+		t.Fatal("still served")
+	}
+	c.Envs[1].parkedStep(t)
+	e.members()
+	e.L.Peers = clusterPeers{c: c}
+	for range 3 {
+		e.parkedStep(t)
+	}
+	e.served(t, 0, 4)
+	if got := e.indexed(t, smallWallet(5)); !slices.Equal(got, [][2]uint64{{0, 5}}) || !slices.Contains(e.head(t), 0) {
+		t.Fatal(got, e.head(t))
+	}
+}
+
+// A bucket made again with other rows, which Token shows no more: a peer's list replaces ours, the taken leaves too.
+func TestParkedBucketMadeAgainIsTakenFromAPeer(t *testing.T) {
+	t.Parallel()
+	c := missed(t)
+	e := c.Envs[0]
+	// what we hold is of a parking that was replaced: wallets 1 to 256
+	var rows []contracts.ParkedRow
+	leaves := make([][32]byte, 256)
+	for i := range 256 {
+		rows = append(rows, contracts.ParkedRow{Wallet: smallWallet(i + 1), Amount: smallAmount(i + 1)})
+		leaves[i] = leafOf(smallWallet(i+1), smallAmount(i+1))
+	}
+	real := e.L.Ten.Token
+	e.L.Ten.Token = fewerToken{formerList{real, contracts.ParkedList{Rows: rows, Root: merkle.Root(leaves)}}, 1}
+	e.L.Peers = noPeers{}
+	e.parkedStep(t)
+	e.L.Ten.Token, e.L.Peers = real, clusterPeers{c: c}
+	e.members()
+	e.L.Chain = hidden(e.L.Chain)
+	for range 4 {
+		deepen(c.W)
+		e.parkedStep(t)
+	}
+	f := e.served(t, 0, 9, 10)
+	wantRow(t, f, 8)
+	if f.Rows[9] != (publish.ParkedRow{}) || f.Rows[10] != (publish.ParkedRow{}) {
+		t.Fatal("rows of the replaced bucket", f.Rows[9], f.Rows[10])
+	}
+}
+
+// Pending calls, which their senders pay once each, add only so many buckets to a step.
+func TestParkedPendingCallsAreBounded(t *testing.T) {
+	t.Parallel()
+	c := parkingCluster(t, 300)
+	for n := range 60 {
+		c.park(t, n)
+	}
+	e := c.Envs[0]
+	for range 4 {
+		e.parkedStep(t)
+	}
+	deepen(c.W)
+	for range 4 {
+		e.parkedStep(t)
+	}
+	asked := 0
+	e.L.Ten.Token = countedToken{e.Ten.Token, &asked}
+	chain := e.L.Chain
+	for b := range 50 {
+		chain = neverApplied(chain, uint64(b), 1, smallWallet(b*256+1), smallAmount(b*256+1))
+	}
+	e.L.Chain = chain
+	e.parkedStep(t)
+	// the newest 4, 16 older open ones, 4 in turn, and 16 that pending calls name
+	if asked > 40 {
+		t.Fatal(asked, "buckets looked at")
+	}
+}
+
+type countedToken struct {
+	contracts.Token
+	n *int
+}
+
+func (c countedToken) Parked(ctx context.Context, b uint64) (contracts.ParkedList, bool, error) {
+	*c.n++
+	return c.Token.Parked(ctx, b)
+}
+
+// deafPeers answer nothing, and count who was asked.
+type deafPeers struct {
+	publish.PeerFetcher
+	mu    *sync.Mutex
+	asked map[string]int
+}
+
+func (p deafPeers) Parked(_ context.Context, base string, _ uint64) (publish.ParkedFile, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked[base]++
+	return publish.ParkedFile{}, context.DeadlineExceeded
+}
+
+// A member that does not answer is waited for once a step, and rows the replay has handed over are used before the
+// others are asked.
+func TestParkedDeafPeerIsAskedOnceAStep(t *testing.T) {
+	t.Parallel()
+	c := parkingCluster(t, 300)
+	for n := range 10 {
+		c.park(t, n)
+	}
+	e := c.Envs[0]
+	e.members()
+	peers := deafPeers{mu: &sync.Mutex{}, asked: map[string]int{}}
+	e.L.Peers = peers
+	e.parkedStep(t)
+	if len(peers.asked) != 2 {
+		t.Fatal(peers.asked)
+	}
+	for url, n := range peers.asked {
+		if n != 1 {
+			t.Fatal(url, "asked", n, "times")
+		}
+	}
+	rows := map[uint64][]contracts.ParkedRow{}
+	for b := range 10 {
+		rows[uint64(b)] = bucketRows(b)
+	}
+	clear(peers.asked)
+	e.L.Records = replayed{rows: rows}
+	e.parkedStep(t)
+	for b := range uint64(10) {
+		e.served(t, b)
+	}
+}
+
+// wideWallet is the i-th wallet of rows whose keys differ in their first three hex digits, i below 4,096.
+func wideWallet(i int) [32]byte { return [32]byte{0: byte(i >> 4), 1: byte(i << 4), 31: 1} }
+
+// wide is a cluster where every relayer holds two buckets of wide wallets.
+func wide(t *testing.T) *cluster {
+	t.Helper()
+	c := parkingCluster(t, 300)
+	for n := range 2 {
+		for i := n * 256; i < (n+1)*256; i++ {
+			c.W.ForceMint(wideWallet(i), smallAmount(i))
+		}
+		must(t, c.W.Token(0).Register(ctx))
+		for _, e := range c.Envs {
+			e.parkedStep(t)
+		}
+	}
+	return c
+}
+
+// takeWide unparks leaf index of bucket 0 of wide.
+func (c *cluster) takeWide(t *testing.T, index int) [32]byte {
+	t.Helper()
+	leaves := make([][32]byte, 256)
+	for i := range leaves {
+		leaves[i] = leafOf(wideWallet(i), smallAmount(i))
+	}
+	w := wideWallet(index)
+	must(t, c.W.Unpark(w, w, 0, index, smallAmount(index), merkle.Path(leaves, index), nil))
+	return w
+}
+
+// partFiles are the published parts of the index with the times they were written.
+func (e *env) partFiles(t *testing.T) map[string]time.Time {
+	t.Helper()
+	out := map[string]time.Time{}
+	must(t, filepath.WalkDir(e.PubDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Base(filepath.Dir(path)) != "index" {
+			return err
+		}
+		i, err := d.Info()
+		out[path] = i.ModTime()
+		return err
+	}))
+	return out
+}
+
+func changedFiles(a, b map[string]time.Time) (n int) {
+	for path, at := range b {
+		if !a[path].Equal(at) {
+			n++
+		}
+	}
+	return n
+}
+
+// A change writes the parts of the leaves that changed and no other, and a start writes none.
+func TestParkedIndexWritesOnlyWhatChanged(t *testing.T) {
+	t.Parallel()
+	c := wide(t)
+	e := c.Envs[0]
+	first := e.partFiles(t)
+	if len(first) != 512 {
+		t.Fatal(len(first), "parts")
+	}
+	time.Sleep(20 * time.Millisecond)
+	e.restart()
+	for range 3 {
+		e.parkedStep(t)
+	}
+	if n := changedFiles(first, e.partFiles(t)); n != 0 {
+		t.Fatal("a start rewrote", n)
+	}
+	w := c.takeWide(t, 4)
+	e.parkedStep(t)
+	if n := changedFiles(first, e.partFiles(t)); n != 1 {
+		t.Fatal("a take-back rewrote", n)
+	}
+	if e.indexed(t, w) != nil || !slices.Equal(e.indexed(t, wideWallet(300)), [][2]uint64{{1, 44}}) {
+		t.Fatal(e.indexed(t, w), e.indexed(t, wideWallet(300)))
+	}
+}
+
+// The parts are written again from what is stored when what was published is gone.
+func TestParkedIndexIsBuiltAgain(t *testing.T) {
+	t.Parallel()
+	c := wide(t)
+	e := c.Envs[0]
+	c.takeWide(t, 4)
+	deepen(c.W)
+	e.parkedStep(t)
+	must(t, removeParkedTree(e.PubDir))
+	e.restart()
+	e.parkedStep(t)
+	for _, i := range []int{5, 200, 256 + 7, 511} {
+		if got := e.indexed(t, wideWallet(i)); !slices.Equal(got, [][2]uint64{{uint64(i / 256), uint64(i % 256)}}) {
+			t.Fatal(i, got)
+		}
+	}
+	if got := e.head(t); !slices.Equal(got, []uint64{0, 1}) || e.indexed(t, wideWallet(4)) != nil {
+		t.Fatal(got)
+	}
+}
+
+func removeParkedTree(root string) error {
+	var trees []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && d.Name() == "parked" {
+			trees = append(trees, path)
+			return fs.SkipDir
+		}
+		return err
+	})
+	for _, p := range trees {
+		err = errors.Join(err, os.RemoveAll(p))
+	}
+	return err
+}
+
+// The parts cannot be written while their directory is a file: what a crash between a list and its parts leaves.
+func TestParkedIndexIsRepairedAfterACrash(t *testing.T) {
+	t.Parallel()
+	c := wide(t)
+	e := c.Envs[0]
+	var part string
+	for path := range e.partFiles(t) {
+		part = filepath.Dir(path)
+		break
+	}
+	must(t, os.Rename(part, part+".away"))
+	must(t, os.WriteFile(part, nil, 0o644))
+	w := c.takeWide(t, 4)
+	e.refresh(t)
+	if err := loops.ParkedStep(ctx, e.L); err == nil {
+		t.Fatal("no error")
+	}
+	must(t, os.Remove(part))
+	must(t, os.Rename(part+".away", part))
+	e.restart()
+	e.parkedStep(t)
+	if got := e.indexed(t, w); got != nil {
+		t.Fatal("not repaired", got)
 	}
 }

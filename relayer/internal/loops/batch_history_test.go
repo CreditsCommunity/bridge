@@ -2,6 +2,8 @@ package loops_test
 
 import (
 	"context"
+	"encoding/json"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"slices"
 	"strings"
 	"testing"
@@ -380,4 +382,41 @@ func TestBatchAboveTheDeepRowsDoesNotHoldAnEpochBack(t *testing.T) {
 		}
 	}
 	t.Fatal("not signed", e.L.Alarms)
+}
+
+// A successful batch whose text cannot be read is never passed over: its epoch is marked as one with an answer that
+// cannot be read.
+func TestBatchThatCannotBeReadMarksItsEpoch(t *testing.T) {
+	t.Parallel()
+	for name, params := range map[string][]*general.Variant{
+		"not a text":  {credits.VInt(1)},
+		"no argument": {},
+		"seventeen":   {credits.VString(strings.Repeat("1|a#\n", 16) + "1|a#")},
+	} {
+		c := newCluster(t, 3)
+		ids := c.newDeposits(t, 2)
+		c.mintMany(t, c.mintSigned(ids, 0, 1, 2), "applied", "applied")
+		deepen(c.W)
+		e := c.Envs[0]
+		e.L.Chain = editedChain{e.L.Chain, func(rows []credits.ContractTx) []credits.ContractTx {
+			for i := range rows {
+				if rows[i].Method == "mintMany" {
+					rows[i].Params = params
+				}
+			}
+			return rows
+		}}
+		for range 5 {
+			e.run(t, participate)
+		}
+		raw, _, err := e.Store.Report("rewards-inputs/mint")
+		must(t, err)
+		var st struct {
+			Now struct{ Unreadable map[uint64]bool }
+		}
+		must(t, json.Unmarshal(raw, &st))
+		if len(st.Now.Unreadable) == 0 {
+			t.Fatal(name, "passed over")
+		}
+	}
 }

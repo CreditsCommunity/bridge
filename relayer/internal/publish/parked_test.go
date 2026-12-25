@@ -84,42 +84,41 @@ func TestPeerParkedList(t *testing.T) {
 	}
 }
 
-// The index is one file up to 1 MB, then one file for each first character of the wallets.
-func TestParkedIndex(t *testing.T) {
+// The index is 4,096 parts, by the first three hex digits of the wallet's key, and a head with the served buckets.
+func TestParkedIndexParts(t *testing.T) {
 	p := newPub(t)
-	small := map[string][][2]uint64{"2abc": {{0, 1}}, "3abc": {{0, 2}, {4, 9}}}
-	must(t, p.PutParkedIndex(small))
-	x, ok, err := p.GetParkedIndex("")
+	k := [32]byte{0: 0xab, 1: 0xcd}
+	if got := ParkedPart(k); got != "abc" {
+		t.Fatal(got)
+	}
+	w := base58.Encode(k[:])
+	must(t, p.PutParkedPart("abc", map[string][][2]uint64{w: {{3, 7}}}))
+	x, ok, err := p.GetParkedPart("abc")
 	must(t, err)
-	if !ok || len(x.Wallets) != 2 || len(x.Split) != 0 {
+	if !ok || !slices.Equal(x.Wallets[w], [][2]uint64{{3, 7}}) {
 		t.Fatalf("%+v", x)
 	}
+	// a part as large as it comes is still read
 	big := map[string][][2]uint64{}
 	for i := range 30_000 {
-		k := [32]byte{0: byte(i % 200), 30: byte(i >> 8), 31: byte(i)}
-		big[base58.Encode(k[:])] = [][2]uint64{{uint64(i / 256), uint64(i % 256)}}
+		k := [32]byte{0: 0xab, 1: 0xc0, 30: byte(i >> 8), 31: byte(i)}
+		big[base58.Encode(k[:])] = [][2]uint64{{1, uint64(i % 256)}}
 	}
-	must(t, p.PutParkedIndex(big))
-	x, ok, err = p.GetParkedIndex("")
+	must(t, p.PutParkedPart("abc", big))
+	x, _, err = p.GetParkedPart("abc")
 	must(t, err)
-	if !ok || len(x.Wallets) != 0 || len(x.Split) < 2 {
-		t.Fatalf("%d wallets, split %d", len(x.Wallets), len(x.Split))
+	if len(x.Wallets) != len(big) {
+		t.Fatal(len(x.Wallets))
 	}
-	n := 0
-	for _, c := range x.Split {
-		part, ok, err := p.GetParkedIndex(c)
-		must(t, err)
-		if !ok {
-			t.Fatal("no part", c)
-		}
-		for w, at := range part.Wallets {
-			if w[:1] != c || len(at) != 1 || at[0] != big[w][0] {
-				t.Fatal(c, w, at)
-			}
-			n++
+	for _, bad := range []string{"ab", "ABC", "abcd", "../a", "xyz"} {
+		if err := p.PutParkedPart(bad, nil); err == nil {
+			t.Error(bad, "was written")
 		}
 	}
-	if n != len(big) {
-		t.Fatal(n, "wallets")
+	must(t, p.PutParkedHead([][2]uint64{{0, 5}, {7, 7}}))
+	h, ok, err := p.GetParkedHead()
+	must(t, err)
+	if !ok || h.Parts != 4096 || !slices.Equal(h.Buckets, [][2]uint64{{0, 5}, {7, 7}}) {
+		t.Fatalf("%+v", h)
 	}
 }

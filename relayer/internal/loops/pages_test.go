@@ -662,6 +662,86 @@ func TestAppliedOrderInTheMiddleOfAPageIsFound(t *testing.T) {
 	c.pausedFor(t, e, "order-differs")
 }
 
+// I1 adds back what Token minted for deposits the finalized block does not have yet: the ids applied, read from a page
+// of getCertsDone, and their mints, from a page of getMintsFrom. With the source held before three deposits, the sum
+// holds only with all three; a node that does not show the middle one breaks it.
+func TestYoungMintsInTheMiddleOfAPage(t *testing.T) {
+	t.Parallel()
+	for name, wire := range map[string]func(*env){
+		"all shown": func(*env) {},
+		"the applied order not shown": func(e *env) {
+			e.L.Ten.Token = withoutOrder{e.L.Ten.Token, "2"}
+		},
+		"the mint not shown": func(e *env) {
+			e.L.Ten.Mint = withoutMint{e.L.Ten.Mint, 2}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := funded(t, 3)
+			e := c.Envs[0]
+			c.lag(t, e)
+			for range 3 {
+				c.W.Deposit(user(2), 10*usd, 0)
+			}
+			c.finalize()
+			for range 3 {
+				for _, x := range c.Envs[1:] {
+					x.cycle(t)
+				}
+				c.pipe(t)
+			}
+			// every applied mint is asked by its key
+			e.L.Ten.Token = noWatermark{e.L.Ten.Token}
+			wire(e)
+			c.jump(t, 20*time.Second)
+			watch(t, e)
+			if holds := e.L.Invariant == loops.InvariantHolds; holds != (name == "all shown") {
+				t.Fatal(e.L.Invariant, e.L.Alarms)
+			}
+		})
+	}
+}
+
+// noWatermark is a Token whose applied mint orders are known only key by key.
+type noWatermark struct{ contracts.Token }
+
+func (n noWatermark) OrdersApplied(ctx context.Context) (contracts.Window, error) {
+	w, err := n.Token.OrdersApplied(ctx)
+	w.MintedBelow = 0
+	return w, err
+}
+
+// withoutOrder is a Token that says it has not applied one mint order.
+type withoutOrder struct {
+	contracts.Token
+	key string
+}
+
+func (w withoutOrder) CertsDone(ctx context.Context, t cert.Type, keys []string) ([]contracts.CertDone, error) {
+	list, err := w.Token.CertsDone(ctx, t, keys)
+	if i := slices.Index(keys, w.key); err == nil && t == cert.MintOrder && i >= 0 {
+		list[i] = contracts.CertDone{State: "none"}
+	}
+	return list, err
+}
+
+// withoutMint is a Mint whose page shows one id as not minted.
+type withoutMint struct {
+	mintTen
+	id uint64
+}
+
+func (w withoutMint) MintsFrom(ctx context.Context, id uint64, n int) ([]contracts.MintRecord, error) {
+	page, err := w.mintTen.MintsFrom(ctx, id, n)
+	for i := range page {
+		if page[i].ID == w.id {
+			page[i] = contracts.MintRecord{ID: w.id}
+		}
+	}
+	return page, err
+}
+
 // countedBurns counts the burn requests WithdrawalStep reads one by one, and the pages it reads.
 type countedBurns struct {
 	contracts.Token

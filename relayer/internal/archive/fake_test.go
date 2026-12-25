@@ -5,6 +5,7 @@ package archive
 // the same page).
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -41,8 +42,8 @@ type fakeState struct {
 	NextBurn, NextCredit, NextDebit uint64
 	NextOrder, NextClaim            uint64
 	Open                            []uint64 // credits that stay open: Token keeps them however old
-	Acc                             uint64 // the accumulator of the channels: the records as emitted
-	LastMs                          int64  // the contract's clock: the latest block time it has seen
+	Acc                             uint64   // the accumulator of the channels: the records as emitted
+	LastMs                          int64    // the contract's clock: the latest block time it has seen
 	Periods                         []uint64
 	Words                           [][]uint64
 }
@@ -58,7 +59,10 @@ func (s *fakeState) keep() {
 	if n := len(s.Debits) - kept; n > 0 {
 		s.Debits = s.Debits[n:]
 	}
+	// Mint drops the order of the lowest deposit id, not the oldest one (Orders.add)
 	if n := len(s.Orders) - 1024; n > 0 {
+		s.Orders = slices.Clone(s.Orders)
+		slices.SortStableFunc(s.Orders, func(a, b contracts.OrderRecord) int { return cmp.Compare(a.DepositID, b.DepositID) })
 		s.Orders = s.Orders[n:]
 	}
 	if n := len(s.Claims) - 256; n > 0 {

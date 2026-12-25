@@ -58,8 +58,8 @@ func (l liveToken) Credit(_ context.Context, id uint64) (contracts.CreditRecord,
 func (l liveToken) CreditsFrom(_ context.Context, id uint64, n int) ([]contracts.CreditRecord, error) {
 	return pick(l.w.state.Credits, id, n, creditID), nil
 }
-func (l liveToken) NextWithdrawalID(context.Context) (uint64, error) { return l.w.state.NextBurn, nil }
-func (l liveToken) NextCreditID(context.Context) (uint64, error)     { return l.w.state.NextCredit, nil }
+func (l liveToken) NextWithdrawalID(context.Context) (uint64, error)       { return l.w.state.NextBurn, nil }
+func (l liveToken) NextCreditID(context.Context) (uint64, error)           { return l.w.state.NextCredit, nil }
 func (l liveToken) Snapshot(context.Context) ([]contracts.Snapshot, error) { return snapshotsOf(l.w) }
 
 func snapshotsOf(w *world) ([]contracts.Snapshot, error) {

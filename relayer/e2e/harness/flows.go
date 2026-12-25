@@ -50,7 +50,7 @@ func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error
 			return err
 		}
 		total -= d
-		if err := e.cycled(ctx); err != nil {
+		if err := e.cycled(ctx, cycledWait); err != nil {
 			return err
 		}
 		select {
@@ -62,20 +62,32 @@ func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error
 	return nil
 }
 
-// cycled waits, at most 2 minutes, until each running relayer has ended a second cycle of after now. One that does not
-// is logged and left: what the scenario waits for says whether it mattered.
-func (e *Env) cycled(ctx context.Context) error {
+// cycledWait is how long Live waits for the relayers' cycles after a jump.
+const cycledWait = 2 * time.Minute
+
+// cycled waits, at most limit, until each running relayer has ended a second cycle of after now. One that does not
+// is logged and left: what the scenario waits for says whether it mattered. A relayer answers its status between two
+// cycles, so on a slow machine each answer takes long: the limit ends the one that is waited for too.
+func (e *Env) cycled(ctx context.Context, limit time.Duration) error {
 	since := e.Now().UnixMilli()
 	first := map[int]int64{}
 	done := map[int]bool{}
-	err := e.wait(ctx, 2*time.Minute, "the relayers to run a cycle", func() (bool, error) {
+	var took []string // how long each status took: the limit hides it from the length of a jump
+	round, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	err := e.wait(ctx, limit, "the relayers to run a cycle", func() (bool, error) {
 		all := true
 		for i, p := range e.Relayers {
+			if round.Err() != nil {
+				return false, round.Err()
+			}
 			if done[i] || p == nil || !p.Running() {
 				continue
 			}
 			var status control.Status
-			out, err := e.Ctl(ctx, i, "status")
+			asked := time.Now()
+			out, err := e.Ctl(round, i, "status")
+			took = append(took, fmt.Sprintf("r%d %.0fs", i+1, time.Since(asked).Seconds()))
 			if err == nil {
 				err = json.Unmarshal(out, &status)
 			}
@@ -92,6 +104,7 @@ func (e *Env) cycled(ctx context.Context) error {
 		}
 		return all, nil
 	})
+	e.log("%d of %d relayers ran two cycles; each status took: %s", len(done), len(e.Relayers), strings.Join(took, ", "))
 	if err != nil && ctx.Err() == nil {
 		e.log("%v", err)
 		return nil

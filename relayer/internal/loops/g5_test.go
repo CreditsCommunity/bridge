@@ -511,3 +511,52 @@ func TestUnknownHeadInTheWayOutKeepsTheAnswer(t *testing.T) {
 	}
 	mayUnpause(t, e, true)
 }
+
+// Review F3-2: a relayer whose watchdog does not pass in the first day of an epoch still reads the lists in that day,
+// keeps them, and signs them when it may again, also after the day in which they can be read: before, it signed none
+// for the whole epoch, and with too few signatures every delegator of a member lost the epoch.
+func TestPayeesAreReadInTheirDayAndSignedWhenSigningIsAllowed(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	donors(c)
+	victim := c.W.Identities[1].NodeWallet
+	advanceTo(t, c.W, 0, time.Hour)
+	first, late := c.Envs[0], c.Envs[1]
+	first.run(t, loops.PayeesStep)
+	want, ok := c.signed(t, 0, cert.Payees, payeesKey(c, 0, 1))
+	if !ok {
+		t.Fatal("the first relayer did not sign")
+	}
+	blind := func(steps ...func(context.Context, *loops.Env) error) {
+		t.Helper()
+		late.freshEpoch(t)
+		late.L.WatchdogOK = false
+		for _, step := range steps {
+			must(t, step(ctx, late.L))
+		}
+	}
+	blind(loops.PayeesStep, loops.PayeesReadStep)
+	if _, ok := c.signed(t, 1, cert.Payees, payeesKey(c, 0, 1)); ok {
+		t.Fatal("signed without the watchdog")
+	}
+	if late.alarm(loops.AlarmPayeesUnsigned) {
+		t.Fatal("an alarm in the first hour")
+	}
+	advanceTo(t, c.W, 0, 3*time.Hour)
+	blind(loops.PayeesStep, loops.PayeesReadStep)
+	if !late.alarm(loops.AlarmPayeesUnsigned) {
+		t.Fatalf("lists kept unsigned for two hours and no alarm: %v", late.L.Alarms)
+	}
+	// the day passes: the node no longer shows the delegations the lists were made of
+	advanceTo(t, c.W, 0, 30*time.Hour)
+	c.W.SetDelegations(victim, nil)
+	blind(loops.PayeesStep, loops.PayeesReadStep)
+	late.run(t, loops.PayeesStep, loops.PayeesReadStep)
+	got, ok := c.signed(t, 1, cert.Payees, payeesKey(c, 0, 1))
+	if !ok || got != want {
+		t.Fatalf("after the day: signed %v %q, want the list read in the day %q", ok, got, want)
+	}
+	if late.alarm(loops.AlarmPayeesUnsigned) {
+		t.Fatalf("still an alarm once all is signed: %v", late.L.Alarms)
+	}
+}

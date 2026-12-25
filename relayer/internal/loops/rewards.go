@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -576,63 +578,200 @@ func (e *Env) checkDigests(ctx context.Context, ep uint64, entries []cert.PartEn
 
 // ---- payees ------------------------------------------------------------------------------------------------
 
-// PayeesStep signs, in the first day of an epoch and normally in its first hour, the payees of each member of Rewards'
-// copy from its delegations, as attest.Payees derives them from the start of the epoch: every relayer signs the same
-// list whenever it reads them, once its deep block is past that start. The first list signed for a member stands.
-// Rewards takes it only after the epoch has ended.
-func PayeesStep(ctx context.Context, e *Env) error {
+// The payees of an epoch (review F3-2). Reading and signing are two things. The lists can only be READ in the first
+// day of the epoch (the node deletes ended delegations, spec 5.9.4), so they are derived then, whatever the watchdog
+// says and whether or not this relayer may sign, and kept in the store. They are SIGNED as soon as signing is allowed,
+// also days later, for as long as Rewards takes them: until the end of the epoch after theirs. A relayer whose
+// watchdog did not pass in that one day no longer loses the epoch for every delegator. The data signed is the same.
+
+// AlarmPayeesUnsigned stands while, past the first hour of an epoch, a member of Rewards' copy has no list derived (a
+// read that fails: critical in the last 6 hours of the day they can be read in), or a list derived more than an hour
+// ago is not signed (signing is not allowed: the watchdog, the restart checks).
+const AlarmPayeesUnsigned = "payees-unsigned"
+
+const (
+	rwPayeesLists = "rewards/payees-lists"
+	// rwPayeesAgainMs is how soon a reading that failed for a member is made again.
+	rwPayeesAgainMs = 5 * 60_000
+	rwPayeesGraceMs = 3_600_000
+)
+
+// payeesList is a list derived in its window, as the fact to sign.
+type payeesList struct {
+	Fields, Payload string
+	AtMs            int64 // when it was derived
+}
+
+// payeesBook is the lists derived, by epoch and by key (epoch:nodeWallet), of the running epoch and the one before.
+type payeesBook struct {
+	Lists   map[uint64]map[string]payeesList
+	TriedMs int64 // the last reading that failed for a member
+}
+
+func (e *Env) payeesBook(cur uint64) (payeesBook, error) {
+	var b payeesBook
+	if err := e.loadState(rwPayeesLists, &b); err != nil {
+		return b, err
+	}
+	if b.Lists == nil {
+		b.Lists = map[uint64]map[string]payeesList{}
+	}
+	maps.DeleteFunc(b.Lists, func(ep uint64, _ map[string]payeesList) bool { return ep+1 < cur || ep > cur })
+	return b, nil
+}
+
+// PayeesReadStep derives, in the first day of an epoch and normally in its first hour, the payees of each member of
+// Rewards' copy from its delegations, as attest.Payees derives them from the start of the epoch: every relayer has
+// the same list whenever it reads them, once its deep block is past that start. It signs nothing and needs no
+// verdict of the watchdog. A reading that fails is made again after five minutes.
+func PayeesReadStep(ctx context.Context, e *Env) error {
 	now, t0, cur, ok := e.rewardsClock()
-	if !ok || e.Ten.Rewards == nil || !e.memberOf(cert.TargetRewards) || now-rwEpochStart(cur, t0) >= rwPayeesMs {
+	if !ok || e.Ten.Rewards == nil || !e.memberOf(cert.TargetRewards) {
+		return nil
+	}
+	b, err := e.payeesBook(cur)
+	if err != nil {
+		return err
+	}
+	err = e.readPayees(ctx, &b, now, t0, cur)
+	e.payeesAlarm(b, now, t0, cur)
+	return err
+}
+
+func (e *Env) readPayees(ctx context.Context, b *payeesBook, now, t0 int64, cur uint64) error {
+	start := rwEpochStart(cur, t0)
+	members := e.View.Copies[cert.TargetRewards].Members
+	key := func(m cert.Member) string { return strconv.FormatUint(cur, 10) + ":" + base58.Encode(m.NodeWallet[:]) }
+	missing := slices.ContainsFunc(members, func(m cert.Member) bool { _, ok := b.Lists[cur][key(m)]; return !ok })
+	if !missing || now-start >= rwPayeesMs || b.TriedMs != 0 && now >= b.TriedMs && now-b.TriedMs < rwPayeesAgainMs {
 		return nil
 	}
 	seq, safe := e.deepSeq()
 	if !safe {
 		return nil
 	}
-	var tried struct{ Epoch, Hour uint64 }
-	if err := e.loadState(rwPayeesReport, &tried); err != nil {
-		return err
-	}
-	hour := period.Hour(now)
-	if tried.Epoch == cur && tried.Hour == hour {
-		return nil
-	}
-	start := rwEpochStart(cur, t0)
-	b, err := e.Chain.Block(ctx, seq)
+	block, err := e.Chain.Block(ctx, seq)
 	if err != nil {
 		return fmt.Errorf("loops: block %d: %w", seq, err)
 	}
-	if b.TimeMs < start {
+	if block.TimeMs < start {
 		return nil // the node may not show yet all that was delegated before the epoch
 	}
+	if b.Lists[cur] == nil {
+		b.Lists[cur] = map[string]payeesList{}
+	}
 	var errs []error
-	for _, m := range e.View.Copies[cert.TargetRewards].Members {
-		key := strconv.FormatUint(cur, 10) + ":" + base58.Encode(m.NodeWallet[:])
-		if _, signed, err := e.signed(cert.Payees, key); err != nil {
+	for _, m := range members {
+		k := key(m)
+		if _, ok := b.Lists[cur][k]; ok {
+			continue
+		}
+		// the first list signed for a member stands
+		if _, signed, err := e.signed(cert.Payees, k); err != nil {
 			errs = append(errs, err)
 			continue
 		} else if signed {
+			b.Lists[cur][k] = payeesList{AtMs: now}
 			continue
 		}
 		ds, err := e.Chain.Delegations(ctx, m.NodeWallet)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("loops: delegations of %s: %w", key, err))
+			errs = append(errs, fmt.Errorf("loops: delegations of %s: %w", k, err))
 			continue
 		}
 		list, err := attest.Payees(ds, m.NodeWallet, start, start+rwPayeesMs+rwPayeesMarginMs, attest.DefaultRule)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("loops: payees %s: %w", key, err))
+			errs = append(errs, fmt.Errorf("loops: payees %s: %w", k, err))
 			continue
 		}
 		f, err := cert.NewPayees(cur, m.NodeWallet, list)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("loops: payees %s: %w", key, err))
+			errs = append(errs, fmt.Errorf("loops: payees %s: %w", k, err))
 			continue
 		}
-		errs = append(errs, e.signReward(ctx, f, period.EpochEndMs(cur, t0)))
+		b.Lists[cur][k] = payeesList{Fields: f.FieldsText(), Payload: f.Payload, AtMs: now}
 	}
-	tried.Epoch, tried.Hour = cur, hour
-	return errors.Join(append(errs, e.saveState(rwPayeesReport, tried))...)
+	b.TriedMs = 0
+	if len(errs) > 0 {
+		b.TriedMs = now
+	}
+	return errors.Join(append(errs, e.saveState(rwPayeesLists, *b))...)
+}
+
+// payeesAlarm raises AlarmPayeesUnsigned for what is missing or unsigned past its hour.
+func (e *Env) payeesAlarm(b payeesBook, now, t0 int64, cur uint64) {
+	start := rwEpochStart(cur, t0)
+	if age := now - start; age >= rwPayeesGraceMs {
+		var missing []string
+		for _, m := range e.View.Copies[cert.TargetRewards].Members {
+			k := strconv.FormatUint(cur, 10) + ":" + base58.Encode(m.NodeWallet[:])
+			if _, ok := b.Lists[cur][k]; !ok {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) > 0 {
+			why := "the delegations are not read; the log of the step PayeesRead says why"
+			if age >= rwPayeesMs {
+				why = "they were not read in the first day of the epoch and cannot be any more: the delegators of " +
+					"these members get nothing for this epoch unless enough other relayers signed their lists"
+			}
+			e.alarm(AlarmPayeesUnsigned, "critical", age >= rwPayeesMs-6*3_600_000 && age < rwPayeesMs, "missing",
+				strings.Join(missing, ","), "why", why)
+		}
+	}
+	var unsigned []string
+	for ep, lists := range b.Lists {
+		for k, l := range lists {
+			if l.Fields == "" || now-l.AtMs < rwPayeesGraceMs || now >= period.EpochEndMs(ep, t0)+7*dayMillis {
+				continue
+			}
+			if _, signed, err := e.signed(cert.Payees, k); err == nil && !signed {
+				unsigned = append(unsigned, k)
+			}
+		}
+	}
+	if len(unsigned) > 0 {
+		slices.Sort(unsigned)
+		e.alarm(AlarmPayeesUnsigned, "critical", false, "unsigned", strings.Join(unsigned, ","), "why",
+			"the lists are derived and kept, and this relayer may not sign now (the watchdog has not passed, or the "+
+				"restart checks): they are signed as soon as it may, until the end of the epoch after theirs")
+	}
+}
+
+// PayeesStep signs the lists PayeesReadStep derived, of the running epoch and of the one before, each as soon as
+// signing is allowed. It derives those still missing itself, so that it stands alone. Rewards takes a list only after
+// its epoch has ended.
+func PayeesStep(ctx context.Context, e *Env) error {
+	now, t0, cur, ok := e.rewardsClock()
+	if !ok || e.Ten.Rewards == nil || !e.memberOf(cert.TargetRewards) {
+		return nil
+	}
+	b, err := e.payeesBook(cur)
+	if err != nil {
+		return err
+	}
+	errs := []error{e.readPayees(ctx, &b, now, t0, cur)}
+	for _, ep := range sortedKeys(b.Lists) {
+		for _, k := range sortedKeys(b.Lists[ep]) {
+			l := b.Lists[ep][k]
+			if l.Fields == "" {
+				continue
+			}
+			if _, signed, err := e.signed(cert.Payees, k); err != nil || signed {
+				if err != nil {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			f, err := cert.Parse(cert.Payees, l.Fields, l.Payload)
+			if err != nil || f.Key() != k {
+				errs = append(errs, fmt.Errorf("loops: the kept payees %s: %w", k, errors.Join(store.ErrCorrupt, err)))
+				continue
+			}
+			errs = append(errs, e.signReward(ctx, f, period.EpochEndMs(ep, t0)))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ---- close -------------------------------------------------------------------------------------------------

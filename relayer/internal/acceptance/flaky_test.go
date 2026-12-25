@@ -82,6 +82,13 @@ func (f flakyToken) CopySet(a0 context.Context, a1 int64) (r0 contracts.CopySet,
 	return f.in.CopySet(a0, a1)
 }
 
+func (f flakyToken) NextCreditID(a0 context.Context) (r0 uint64, err error) {
+	if err = f.p.call(f.class, "Token.NextCreditID", ""); err != nil {
+		return r0, err
+	}
+	return f.in.NextCreditID(a0)
+}
+
 func (f flakyToken) Credit(a0 context.Context, a1 uint64) (r0 contracts.CreditRecord, r1 bool, err error) {
 	if err = f.p.call(f.class, "Token.Credit", ""); err != nil {
 		return r0, r1, err
@@ -713,6 +720,13 @@ type flakyExchange struct {
 	in    contracts.Exchange
 	p     *process
 	class string
+}
+
+func (f flakyExchange) Register(a0 context.Context) (err error) {
+	if err = f.p.call(f.class, "Exchange.Register", ""); err != nil {
+		return err
+	}
+	return f.in.Register(a0)
 }
 
 func (f flakyExchange) BandDay(a0 context.Context, a1 uint64) (r0 contracts.BandDaySums, err error) {

@@ -1343,7 +1343,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getDebitsFrom(long id, int n)` | `String` | The kept debits from id, at most n (≤ 100), one getDebit line each. |
 | `getNextDebitId()` | `long` | The id the next debit takes (the next `ExchangeDebits` `fromId` Token must apply). |
 | `getCreditApplied(long creditId)` | `String` | amount\|spent\|fromDebit\|toDebit of an applied credit still kept, or "". |
-| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. |
+| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. A buy (kind 0) can spend `room` − 50,000 csUSDC, a conversion all of it (`BUY_WINDOW`). |
 | `getPot(long epoch)` | `String` | epoch\|pot\|paid\|parts\|closed. |
 | `getEpoch()` | `long` | The current reward epoch (a number). |
 

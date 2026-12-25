@@ -803,6 +803,14 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    keeps its amount of the rolling window, and a claim paid by its index must leave that room. Earlier claims
    that are still locked, more than 16 places behind the head, or set aside reserve nothing and can be passed.
    Accepted: without the call by index one refused or locked claim would hold everybody behind it (S1-3).
+41. **The Exchange window can be used up on purpose.** The 200,000 csUSDC per rolling 24 hours of item 17 count
+   every applied buy and conversion, whoever makes them. A wallet that buys its own asks with `toExchange` gets
+   its CS and its csUSDC back and pays only the swap fee (0.1 %): for about 150 csUSDC a day it uses up the buys'
+   part (`BUY_WINDOW`, 150,000), and every other buy of that day returns its whole amount, less the swap fee
+   where one is due. The conversions of deposits keep the last 50,000 for themselves, enough for 500 conversions
+   of 100 csUSDC a day, so a new user still gets the CS for its fees; to use that part up as well takes 500
+   deposits with conversion a day, each paying the bridge fee (0.5 %) and the Polygon costs. Accepted: a share
+   per wallet would need a table, and the window is first of all the bound of item 17, which is unchanged.
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18
@@ -1869,7 +1877,8 @@ executed in the call that applies the credit, and every csUSDC it pays is a debi
   ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (the hard cap of `conversionMax`, revision 9.6, [§3.3](#33-what-is-not-protected) item 36); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC (code); kind 0 ≤ the `dailyCap` carried in Token's
   `toExchange` rule, read here as the hard cap `MAX_CREDIT` = 200,000 csUSDC (the vault's maximum daily cap);
   the kind-0 and kind-1 volume **applied** (spent on asks, not the amounts refused) in any rolling 24 hours ≤
-  `MAX_CREDIT`. A credit that would exceed the window spends up to the window's room and returns the rest; a
+  `MAX_CREDIT`; a buy (kind 0) spends only while that volume is below `BUY_WINDOW` = 150,000 csUSDC (three quarters), so the
+  last 50,000 of every 24 hours are for conversions alone ([§3.3](#33-what-is-not-protected) item 41). A credit that would exceed the window spends up to the window's room and returns the rest; a
   credit above a per-credit cap is **applied as a credit that buys nothing** (P5): its whole amount goes back as a debit (N1: a cap never holds a
   deposit's conversion or a user's csUSDC). A false credit therefore buys at
   most `MAX_CREDIT` of asks per 24 hours ([§3.3](#33-what-is-not-protected) item 17).
@@ -3754,7 +3763,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Bond deposits (Bonds) | 64 unbound; stale eviction after 7 days (Task 3) | code | — |
 | Certificate windows | 256 ids above each watermark; burn, credit and debit records kept 512 in full, with no roots since revision 9.6 (archives and replay); withdrawal records 256–511 with bucket roots of 256 folded every 1,024 (≤ 256 folds); no throttle (C1, N2, N4) | code | — |
 | `toExchange` | 1 csUSDC to `dailyCap` per credit; swap fee on the whole amount, at least 0.05 csUSDC (P2, R1); ≤ 1,024 open credits (P3), ≤ 8 per wallet, the last 256 only for wallets with no open credit (R1; mints and slices take any free slot) | code | — |
-| Exchange credit caps (H2) | kind 0 and 1: `MAX_CREDIT` = 200,000 csUSDC per credit and per rolling 24 hours; kind 1 ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (revision 9.6); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC | code | — |
+| Exchange credit caps (H2) | kind 0 and 1: `MAX_CREDIT` = 200,000 csUSDC per credit and per rolling 24 hours, kind 0 only below `BUY_WINDOW` = 150,000 of it; kind 1 ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (revision 9.6); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC | code | — |
 | Mint order caps (Token, revision 9.6) | `net + fee + conversion ≤ MAX_DEPOSIT` = 1,000,000 USDC; `fee ≤ MAX_ORDER_FEE` (2 csUSDC) `+ floor(1 % × (net + fee + conversion))`; `conversion ≤ CONVERSION_MAX_HARD`; while Token is blocked the whole amount goes to `to` (revision 9.7); beyond the window `limit`, relayed again | code | — |
 | `BondClear` (Bonds, revision 9.6) | `ceil(2N/3)`; the canonical `at = ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ closed pauses the node wallet started)` (revision 9.7; Bonds checks `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the signers the pauses; review L-e of revision 9.8) | code / relayer software | — |
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |

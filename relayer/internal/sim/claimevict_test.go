@@ -103,3 +103,30 @@ func TestStaleClaimGivesWayFrom768(t *testing.T) {
 		t.Fatal(claimable(t, w, stale), m.dust, len(m.claims))
 	}
 }
+
+// F1-3: buys spend only while the rolling window holds less than three quarters of maxCredit; conversions use the
+// whole of it, so buys of one's own asks cannot stop the conversions of new users.
+func TestBuysLeaveAQuarterOfTheWindowToConversions(t *testing.T) {
+	w := NewWorld(Options{})
+	m := w.exchange()
+	c := &callCtx{w: w, caller: word32("maker", 0), now: w.headTimeMs()}
+	m.band.floor, m.band.ceil = 50_000, 50_000
+	m.asks = []ask{{price: 50_000, id: 1, owner: c.caller, remaining: 20_000_000_000_000, at: c.now}}
+	m.escrow = 20_000_000_000_000
+	buyer, user := word32("buyer", 0), word32("user", 0)
+	m.applyCredit(c, 0, 0, buyer, maxCredit, 0)
+	m.applyCredit(c, 1, 0, buyer, maxCredit, 0)
+	if m.applied[0].spent != buyWindow || m.applied[1].spent != 0 {
+		t.Fatal("buys", m.applied[0].spent, m.applied[1].spent)
+	}
+	for id := uint64(2); id < 502; id++ {
+		m.applyCredit(c, id, 1, user, conversionCap, 0)
+		if m.applied[id].spent != conversionCap {
+			t.Fatal("conversion", id, m.applied[id].spent)
+		}
+	}
+	m.applyCredit(c, 502, 1, user, conversionCap, 0)
+	if m.applied[502].spent != 0 || m.windowRoom(c.now) != 0 {
+		t.Fatal("beyond the window", m.applied[502].spent, m.windowRoom(c.now))
+	}
+}

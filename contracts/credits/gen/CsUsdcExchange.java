@@ -23,6 +23,8 @@ public class CsUsdcExchange extends SmartContract {
     static final String USDC_TOKEN = "";
     /** Hard caps (spec §5.7.2, §11): 10^-6 csUSDC units; the band ratchet in percent. */
     static final long MAX_CREDIT = 200_000_000_000L;
+    /** Buys (kind 0) spend only while the rolling window holds less than this; the rest of MAX_CREDIT is for conversions (F1-3). */
+    static final long BUY_WINDOW = MAX_CREDIT / 4 * 3;
     static final long SLICE_MAX = 1_000_000_000L;
     static final long CONVERSION_MAX_HARD = 100_000_000L;
     static final int BAND_DOWN_MAX = 20;
@@ -233,7 +235,8 @@ public class CsUsdcExchange extends SmartContract {
 
     /**
      * Applies credit id (§5.7.2): kind 0 buy, 1 conversion, 2 buyback slice. A credit above its per-credit cap,
-     * or for a wallet with no claim room, buys nothing; kinds 0 and 1 spend at most the window's room; a buy
+     * or for a wallet with no claim room, buys nothing; kind 1 spends at most the window's room, kind 0 at most what
+     * is left of it below BUY_WINDOW (self-trades cannot stop the conversions of new users, F1-3); a buy
      * that would open a claim below 1 CS is skipped. The asks are taken inside the band, at most price (kinds 0
      * and 1, 0 = none); the CS go to the wallet's claim, or to the epoch's pot for a slice (taker: the zero
      * wallet). One debit of kind 1 per maker; the rest one debit of kind 0 to the wallet, or of kind 2 for a slice
@@ -243,7 +246,7 @@ public class CsUsdcExchange extends SmartContract {
         long cap = kind == 0 ? MAX_CREDIT : kind == 1 ? CONVERSION_MAX_HARD : SLICE_MAX;
         long budget = amount > cap || kind < 2 && !claims.room(wallet, now) ? 0 : amount;
         if (kind < 2) {
-            budget = Math.min(budget, room(now));
+            budget = Math.min(budget, Math.max(0, room(now) - (kind == 0 ? MAX_CREDIT - BUY_WINDOW : 0)));
         }
         long[] fc = band.floorCeil();
         long hi = kind < 2 && price > 0 ? Math.min(fc[1], price) : fc[1];

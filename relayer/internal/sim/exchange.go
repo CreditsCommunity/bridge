@@ -19,6 +19,7 @@ import (
 
 const (
 	maxCredit     = 200_000_000_000
+	buyWindow     = maxCredit / 4 * 3 // buys (kind 0) spend only while the window holds less
 	conversionCap = 100_000_000
 	maxFills      = 50
 	sliceFills    = 25
@@ -340,7 +341,11 @@ func (m *exchangeModel) applyCredit(c *callCtx, id uint64, kind uint8, wallet [3
 		budget = 0
 	}
 	if kind < 2 {
-		budget = min(budget, m.windowRoom(c.now))
+		room := m.windowRoom(c.now)
+		if kind == 0 { // buys spend only below buyWindow: the rest of the window is for conversions (F1-3)
+			room = max(0, room-(maxCredit-buyWindow))
+		}
+		budget = min(budget, room)
 	}
 	lo, hi := m.band.floor, m.band.ceil
 	if kind < 2 && price > 0 {

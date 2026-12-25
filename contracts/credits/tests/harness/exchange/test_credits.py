@@ -212,8 +212,8 @@ def test_per_credit_caps_buy_nothing(deploy, clock):
     assert x.claimable(BUYER) == 0 and window(x) == "0.000000|200000.000000"
     assert x.c.get("getAccounts").startswith("5000000.000000|")
     # at the caps they spend
-    x.credit(2, 0, BUYER, 200_000 * U)
-    assert x.claimable(BUYER) == Decimal("4000000")
+    x.credit(2, 0, BUYER, 200_000 * U)                              # a buy spends the buys' share of the window
+    assert x.claimable(BUYER) == Decimal("3000000")
     x.credit(3, 2, ZERO, 1000 * U)
     assert x.c.get("getPot", cm.L(0)) == "0|20000.000000|0.000000|0|0"
     assert debits_of(x, 3) == [(1, cm.b58(S1), Decimal("1000"))]
@@ -222,7 +222,8 @@ def test_per_credit_caps_buy_nothing(deploy, clock):
 
 def test_window_200000_applied_volume_rest_returned(deploy, clock):
     """H2: the kind-0 and kind-1 volume applied in any rolling 24 hours ≤ MAX_CREDIT; a credit beyond the room
-    spends the room and returns the rest; the getter answers at the current time, without a call."""
+    spends the room and returns the rest; the getter answers at the current time, without a call. F1-3: a buy
+    (kind 0) spends only while the window holds less than 150,000, a conversion uses all of it."""
     x = setup(deploy, clock)
     x.ask(S1, "10000000", "0.05")
     t = (clock.now // HOUR + 1) * HOUR                              # hour-aligned: buckets are clock hours
@@ -230,31 +231,32 @@ def test_window_200000_applied_volume_rest_returned(deploy, clock):
     x.credit(0, 0, BUYER, 150_000 * U)
     assert window(x) == "150000.000000|50000.000000"
     clock.set(t + 12 * HOUR)
-    x.credit(1, 0, BUYER, 100_000 * U)                              # partial: 50,000 of the room
-    assert applied(x, 1)[:2] == (Decimal("100000"), Decimal("50000"))
-    assert debits_of(x, 1) == [(1, cm.b58(S1), Decimal("50000")), (0, cm.b58(BUYER), Decimal("50000"))]
-    assert window(x) == "200000.000000|0.000000"
-    x.credit(2, 1, BUYER, 10 * U)                                   # a conversion: no room
-    assert debits_of(x, 2) == [(0, cm.b58(BUYER), Decimal("10"))]
+    x.credit(1, 0, BUYER, 100_000 * U)                              # a buy: the buys' share is used, all goes back
+    assert applied(x, 1)[:2] == (Decimal("100000"), Decimal("0"))
+    assert debits_of(x, 1) == [(0, cm.b58(BUYER), Decimal("100000"))]
+    assert window(x) == "150000.000000|50000.000000"
+    x.credit(2, 1, BUYER, 10 * U)                                   # a conversion still spends
+    assert applied(x, 2)[1] == Decimal("10")
     x.credit(3, 2, ZERO, 1000 * U)                                  # a slice is not in the window
     assert applied(x, 3)[1] == Decimal("1000")
     clock.set(t + 24 * HOUR - 1)
-    assert window(x) == "200000.000000|0.000000"
+    assert window(x) == "150010.000000|49990.000000"
     clock.set(t + 24 * HOUR)                                        # the hour of credit 0 rolls out
-    assert window(x) == "50000.000000|150000.000000"
-    x.credit(4, 0, BUYER, 200_000 * U)
-    assert applied(x, 4)[:2] == (Decimal("200000"), Decimal("150000"))
-    assert window(x) == "200000.000000|0.000000"
-    clock.set(t + 36 * HOUR)
+    assert window(x) == "10.000000|199990.000000"
+    x.credit(4, 0, BUYER, 200_000 * U)                              # partial: up to 150,000 in the window
+    assert applied(x, 4)[:2] == (Decimal("200000"), Decimal("149990"))
+    assert debits_of(x, 4) == [(1, cm.b58(S1), Decimal("149990")), (0, cm.b58(BUYER), Decimal("50010"))]
     assert window(x) == "150000.000000|50000.000000"
+    clock.set(t + 36 * HOUR)
+    assert window(x) == "149990.000000|50010.000000"
     clock.set(t + 60 * HOUR)
     assert window(x) == "0.000000|200000.000000"
     x.i4()
 
 
 def test_false_credit_bounded_by_caps(deploy, clock):
-    """§3.3 item 17: false credits signed by a majority buy at most MAX_CREDIT of asks per 24 hours (kinds 0 and 1),
-    and a slice at most SLICE_MAX each."""
+    """§3.3 item 17: false credits signed by a majority buy at most MAX_CREDIT of asks per 24 hours (kinds 0 and 1;
+    buys alone at most 150,000 of it, 2,000 conversions of 100 the whole), and a slice at most SLICE_MAX each."""
     x = setup(deploy, clock)
     x.ask(S1, "10000000", "0.05")
     spent = Decimal(0)
@@ -262,14 +264,14 @@ def test_false_credit_bounded_by_caps(deploy, clock):
                                          (1, 100 * U + 1), (0, 1)]):
         x.credit(cid, kind, BUYER, units)
         spent += applied(x, cid)[1]
-    assert spent == Decimal("200000")
+    assert spent == Decimal("150100")                               # the rest, to 200,000, only by conversions of 100
     x.credit(6, 2, ZERO, 1000 * U)
     x.credit(7, 2, ZERO, 1000 * U + 1)
     assert applied(x, 6)[1] + applied(x, 7)[1] == Decimal("1000")
     clock.advance(hours=24)
     x.credit(8, 0, BUYER, 200_000 * U)
     x.credit(9, 1, BUYER, 100 * U)
-    assert applied(x, 8)[1] + applied(x, 9)[1] == Decimal("200000")
+    assert applied(x, 8)[1] + applied(x, 9)[1] == Decimal("150100")
     x.i4()
 
 

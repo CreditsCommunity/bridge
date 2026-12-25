@@ -283,6 +283,10 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **88,025** | 25 | **89,563** |
 | **`CsUsdcAttest`** (pruned; Task 27: copy, status mirror, `conditions` per element, participation reports and trusted days; no decisions, flags or outputs yet) | 25 | **72,981** | 25 | **74,749** |
 | **`CsUsdcAttest`** (pruned, L6; Task 28 size round: text getters instead of JSON; `ConditionsDay`, the conditions flag, `Participation`, decisions; complete. **Above the 90,000 B target, owner-approved** 2026-12-19, `size_target` 95,000 B in the manifest) | 30 | **94,196** | 30 | **96,159** |
+| **`CsUsdcRewards`** (review F2: the share of the epoch end, parts below the floor and the rest of a member without a list stay in the pot, a new life frees the slot; before: 80,141 / 82,040) | F2 fixes | **80,754** | 27 | **82,653** |
+| **`CsUsdcBonds`** (review F2: every lowering restarts the excess wait, a whole bond displaces the smallest young deposit; before: 89,746 / 91,653) | F2 fixes | **89,491** | 27 | **91,398** |
+| **`CsUsdcRegistry`** (review F2: a `Slashed` applies in every status but Slashed, no key compared; before: 88,750 / 90,288) | F2 fixes | **88,613** | 25 | **90,151** |
+| **`CsUsdcAttest`** (review F2: the ended epochs close before the day's expected; the same size, 34 B under its 95,000 B target) | F2 fixes | **94,966** | 30 | **96,929** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit

@@ -2057,6 +2057,11 @@ copy (members = who attests in `Normal`); `RelayerStatus` (its mirror: id, node 
 Outputs certified by relayers: `ConditionsDay` (the relayers with four conditions true on a day), the
 conditions flag (`RelayerFlag` reason 2), `Participation` (source Attest: conditions and reports
 submitted per member and epoch, less one per condition divergence).
+A submission counts for `done` whatever it says: a `conditions` payload with the member's own entry alone, or a report
+with no wallet, earns the same as a full one, and only a definite value that differs from the decided one costs
+anything. Known limit (review F2 M-6): the rule that would close it (credit a report only when its hash is accepted and
+`conditions` only with definite values, as Tally does for digests) does not fit in Attest's 95,000 B, which has 34 B
+left; a member that attests nothing real is seen in `getAttestation` and can be voted out, not unpaid.
 
 #### 5.9.2 Tally
 
@@ -2488,6 +2493,9 @@ the feature-neutral levers (text getters, class merges not applied), and it stay
 of stream headroom. The ten deploys measured 88–91 KB streams on the private network ([§13.1](#131-verified)). Tally
 with its accounting measured 112,329 B, which is why accounting moved to **Rewards** (§5.9.4); Gov was not built in the
 Task 6b spike at all and measured about 72.7 KB.
+
+After the fixes of the second review (seat F2), measured the same way: Rewards 80,754 B, Bonds 89,491 B (509 B of
+headroom), Registry 88,613 B, Attest 94,966 B (unchanged).
 
 **Revision 9.8 additions** (estimates): Bonds about +0.2 KB (the genesis lock by signer mask, the `falseIds` done-set
 in place of the window, `uphold` keyed by `slashId`); Exchange a third accumulator day (state only, ≈ 100 B); Gov

@@ -1124,8 +1124,9 @@ func (m *registryModel) slashedCert(c *callCtx, f cert.Fact, sigs [][65]byte) st
 	}
 	hit := false
 	if r := m.byNode(node); r != nil {
-		if r.holds(addr(f, 2)) && (r.status == contracts.RelayerActive || r.status == contracts.RelayerInactive ||
-			r.status == contracts.RelayerExiting) {
+		// an application is a new life of the wallet: the keys of its slashed life are gone
+		applicant := r.status == contracts.RelayerApplied || r.status > contracts.RelayerSlashed
+		if (applicant || r.holds(addr(f, 2))) && r.status != contracts.RelayerSlashed {
 			r.slashID, hit = int64(id), true
 			m.setStatus(r, contracts.RelayerSlashed, c.now)
 		}

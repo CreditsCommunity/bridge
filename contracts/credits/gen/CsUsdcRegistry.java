@@ -459,8 +459,9 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * Slashed (majority, from Bonds, once per slashId): the record of the node wallet that holds the signer key becomes
-     * Slashed, terminal, with its slashId, out of the next set. A slash of a record that is gone or never signed is counted,
-     * not applied (`received`).
+     * Slashed, terminal, with its slashId, out of the next set, also when it is Exited by then; an application of that
+     * wallet (Applied, Rejected, Cancelled: a new life) becomes Slashed whatever its keys. A slash of a wallet unknown, or
+     * of a member for a key it never held, is counted, not applied (`received`).
      */
     private String slashed(Cert c, String sigs, long now) {
         Members m = latest();
@@ -2861,13 +2862,17 @@ public class CsUsdcRegistry extends SmartContract {
             return n;
         }
 
-        /** A Slashed certificate applies to the record of its node wallet that holds the key (never Applied): terminal. */
+        /**
+         * A Slashed certificate applies to the record of its node wallet, terminal: a record that is or was a member (Active,
+         * Inactive, Exiting, Exited) when it holds the key; an application (Applied, Rejected, Cancelled) whatever its keys,
+         * since it is a new life of a wallet whose slashed life is compacted (as rowSlash marks a wallet with no record).
+         */
         boolean slash(Relayer r, byte[] signer, long id, long now) {
-            boolean held = false;
+            boolean held = r.status == APPLIED || r.status > SLASHED;
             for (int i = 0; i < r.keys(); i++) {
                 held |= Recs.cmp(r.binds, i * Relayer.BL, signer, 20) == 0;
             }
-            if (!held || r.status != ACTIVE && r.status != INACTIVE && r.status != EXITING) {
+            if (!held || r.status == SLASHED) {
                 return false;
             }
             r.slashId = id;

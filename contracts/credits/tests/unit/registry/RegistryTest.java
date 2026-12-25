@@ -502,6 +502,35 @@ final class RegistryTest {
         Check.isTrue(!g.rowSlash(node(0)), "an old row was dropped, the Slashed ones stay");
     }
 
+    /**
+     * A Slashed certificate that arrives late still marks the node wallet (review F2 M-5): the record that is Exited by then
+     * (its keys are still held), and the new application of a wallet whose slashed life is gone (no key to compare).
+     */
+    static void testLateSlashedIsStillTerminal() {
+        CsUsdcRegistry.Registry g = active(4);
+        CsUsdcRegistry.Relayer r = g.byNode(node(3));
+        g.setStatus(r, CsUsdcRegistry.Registry.EXITED, T0 + DAY);
+        Check.isTrue(!g.slash(r, evm(5555), 7, T0 + 2 * DAY), "a key the record never held");
+        Check.eq(CsUsdcRegistry.Registry.EXITED, r.status);
+        Check.isTrue(g.slash(r, evm(1003), 7, T0 + 2 * DAY), "Exited, its key");
+        Check.eq(CsUsdcRegistry.Registry.SLASHED, r.status);
+        Check.eq(7L, r.slashId);
+        Check.isTrue(r.dirty, "published");
+        Check.isTrue(!g.slash(r, evm(1003), 8, T0 + 3 * DAY), "once");
+        Check.eq(7L, r.slashId);
+        CsUsdcRegistry.Relayer a = apply(g, 9, T0);                       // an application: the keys of the slashed life are gone
+        Check.isTrue(g.slash(a, evm(4242), 9, T0 + DAY), "Applied");
+        Check.eq(CsUsdcRegistry.Registry.SLASHED, a.status);
+        CsUsdcRegistry.Relayer b = apply(g, 10, T0);
+        g.setStatus(b, CsUsdcRegistry.Registry.REJECTED, T0);
+        Check.isTrue(g.slash(b, evm(4243), 10, T0 + DAY), "Rejected");
+        Check.eq(CsUsdcRegistry.Registry.SLASHED, b.status);
+        CsUsdcRegistry.Relayer m = g.byNode(node(0));                     // a member is slashed only for a key it held
+        Check.isTrue(!g.slash(m, evm(4244), 11, T0 + DAY), "Active, another key");
+        Check.eq(CsUsdcRegistry.Registry.ACTIVE, m.status);
+        Check.isTrue(g.slash(m, evm(1000), 11, T0 + DAY), "Active, its key");
+    }
+
     /** 3,000 applications that are cancelled consume neither the key cap nor more than the floors bound. */
     static void testCancelledApplicationsDoNotConsumeCap() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();

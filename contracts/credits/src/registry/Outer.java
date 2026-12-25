@@ -458,8 +458,9 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * Slashed (majority, from Bonds, once per slashId): the record of the node wallet that holds the signer key becomes
-     * Slashed, terminal, with its slashId, out of the next set. A slash of a record that is gone or never signed is counted,
-     * not applied (`received`).
+     * Slashed, terminal, with its slashId, out of the next set, also when it is Exited by then; an application of that
+     * wallet (Applied, Rejected, Cancelled: a new life) becomes Slashed whatever its keys. A slash of a wallet unknown, or
+     * of a member for a key it never held, is counted, not applied (`received`).
      */
     private String slashed(Cert c, String sigs, long now) {
         Members m = latest();

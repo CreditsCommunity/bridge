@@ -242,6 +242,9 @@ var vaultUpdateKind = map[string]string{"cap": "cap", "block": "block", "migrati
 	"gasParams": "gasparams", "minDeposit": "mindeposit"}
 
 // proposalMessage is the vault message of a proposal of kind.
+// mintMinDeposit is the lowest minDeposit Mint takes, in USDC units (MintParams: 2 to 1,000 USDC).
+var mintMinDeposit = big.NewInt(2_000_000)
+
 func proposalMessage(kind, value string) (eip712.Message, bool) {
 	switch kind {
 	case "block":
@@ -294,21 +297,27 @@ func VaultWarnings(ctx context.Context, e *Env, kind, value string, proposal uin
 	if !ok {
 		return []string{"the value is not one the vault reads"}, nil
 	}
+	var out []string
+	// Gov takes any decimal and the vault applies from 1 USDC, but Mint takes 2 to 1,000 USDC only (spec 11): below 2
+	// the vault and Mint would differ for good, and every relayer would pay for Mint's refusals (stress S2-2)
+	if d, is := m.(eip712.MinDeposit); is && d.Amount != nil && d.Amount.Cmp(mintMinDeposit) < 0 {
+		out = append(out, "Mint takes a minDeposit of 2 to 1,000 USDC only: the vault would apply this one and Mint "+
+			"would refuse it for ever, at a fee for every relayer each time. Propose 2 or more")
+	}
 	block := e.Finalized.Number.Uint64()
 	values, err := e.Vault.Values(ctx, block)
 	if err != nil {
-		return nil, e.evmError(err)
+		return out, e.evmError(err)
 	}
 	rules, err := e.vaultRules(ctx, values)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	if g, is := m.(eip712.Migration); is {
 		if rules.targetHasCode, err = e.Vault.HasCode(ctx, g.Target, block); err != nil {
 			return nil, e.evmError(err)
 		}
 	}
-	var out []string
 	if reason := vaultRefusal(m, rules); reason != "" {
 		out = append(out, "the vault would not take this action now: "+reason)
 	}

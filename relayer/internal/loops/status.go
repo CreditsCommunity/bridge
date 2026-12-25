@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mr-tron/base58"
@@ -543,12 +544,18 @@ func FlagStep(ctx context.Context, e *Env) error {
 
 const episodesReport = "pause/episodes"
 
+// episodesMu: the noted pauses are read and written by the guard's refresh and by the flag step, which run beside each
+// other.
+var episodesMu sync.Mutex
+
 // noteEpisode keeps a pause of Token seen open, in every cycle: getPause shows nothing of an ended one, and the flag
 // step runs only every few minutes.
 func (e *Env) noteEpisode(p contracts.PauseState, now int64) {
 	if p.Kind == 0 || e.Store == nil {
 		return
 	}
+	episodesMu.Lock()
+	defer episodesMu.Unlock()
 	seen := map[uint64]*episode{}
 	err := e.load(episodesReport, &seen)
 	if err == nil {

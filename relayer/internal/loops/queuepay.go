@@ -373,6 +373,10 @@ func (e *Env) payQueue(ctx context.Context, run *queueRun) error {
 		if x.Since == 0 {
 			x.Since = run.ms
 		}
+		// the watchdog runs beside this step: a queued claim may be what it has just found
+		if !e.verdictOK() {
+			return nil
+		}
 		hash, err := payer.SubmitQueued(ctx, call)
 		switch {
 		case errors.Is(err, evm.ErrPauseFirst):

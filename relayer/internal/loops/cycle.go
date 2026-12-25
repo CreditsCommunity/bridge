@@ -156,6 +156,11 @@ func (e *Env) AdoptVerdict(w *Env) {
 	e.Waits = w.Waits
 }
 
+// AdoptReading takes from's reading of the node, vouching for no block above the head e has: the head of the verdict.
+func (e *Env) AdoptReading(from *Env) {
+	e.Health, e.headReadAt = from.Health.Under(e.Health.Head), from.headReadAt
+}
+
 // Snapshot is a copy of the values and the verdict of e that shares nothing e's next run writes.
 func (e *Env) Snapshot() *Env {
 	c := &Env{Self: e.Self, Clock: e.Clock}

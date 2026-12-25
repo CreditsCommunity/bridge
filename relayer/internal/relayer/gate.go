@@ -22,6 +22,9 @@ import (
 // verdictLife is how long a verdict is good for, from the start of its reading.
 const verdictLife = 60 * time.Second
 
+// operatorRead bounds the reading of the head before an operator's signature.
+const operatorRead = 10 * time.Second
+
 // ErrRefused is a signature the gate does not allow now. A step that gets it has not failed: its next run takes the
 // new values.
 var ErrRefused = errors.New("relayer: no verdict allows this signature now")
@@ -45,6 +48,10 @@ type gate struct {
 	ids     uint64
 	revoked uint64
 	now     func() time.Duration
+	// lastBegan is that of the last verdict published; late counts the runs in a row during which it ran out.
+	lastBegan time.Duration
+	published bool
+	late      int
 	// before, when set, runs before each signature asks the gate (tests).
 	before atomic.Pointer[func()]
 }
@@ -57,6 +64,19 @@ func monotonic(c clock.Clock) func() time.Duration {
 	}
 	start := c.Now()
 	return func() time.Duration { return c.Now().Sub(start) }
+}
+
+// lateRuns is how many runs of the guard in a row make AlarmVerdictLate.
+const lateRuns = 3
+
+// AlarmVerdictLate stands while the runs of the guard take so long that the verdict runs out before the next one:
+// nothing is signed in between.
+const AlarmVerdictLate = "verdict-late"
+
+func (g *gate) lateRuns() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.late
 }
 
 // revocations counts the revocations made; a run of the guard takes it at its start and gives it to publish.
@@ -75,6 +95,14 @@ func (g *gate) publish(v *verdict, since uint64) bool {
 	}
 	g.ids++
 	v.id, g.cur = g.ids, v
+	// late: the run took longer than a verdict lasts, or the one before ran out while it was under way
+	now, out := g.now(), g.lastBegan+verdictLife
+	if now-v.began > verdictLife || g.published && out >= v.began && out < now {
+		g.late++
+	} else {
+		g.late = 0
+	}
+	g.lastBegan, g.published = v.began, true
 	return true
 }
 
@@ -140,6 +168,27 @@ func (r *Relayer) gated(id uint64, health *credits.Health, allows func(*verdict)
 		return err
 	})
 	return sig, err
+}
+
+// operatorSigner is the signer of an operator's command: it reads the node's head when it signs, as the guard's own
+// reading does not stand once its next run has begun.
+type operatorSigner struct {
+	r    *Relayer
+	e    *loops.Env
+	id   uint64
+	head int64
+}
+
+func (s operatorSigner) Address() common.Address { return s.r.d.Signer.Address() }
+
+func (s operatorSigner) SignDigest(d [32]byte) ([65]byte, error) {
+	ctx, cancel := context.WithTimeout(s.r.base, operatorRead)
+	defer cancel()
+	if err := s.e.Rehead(ctx, s.head); err != nil {
+		return [65]byte{}, errors.Join(ErrRefused, err)
+	}
+	s.r.revokeIfBack(s.e.Health)
+	return s.r.gated(s.id, &s.e.Health, nil, d)
 }
 
 // envSigner is the signer of one step's Env: it signs under the verdict the step began with.

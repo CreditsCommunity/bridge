@@ -167,8 +167,17 @@ func (y *tally) cycles(c *cluster, what string, n int) (most int) {
 		}
 		if y.delay > 0 {
 			guard := y.took[0]["Refresh"] + y.took[0]["Watchdog"]
-			fmt.Fprintf(&b, "  TIME relayer 0: cycle %.1f s, Refresh %.1f s, Watchdog %.1f s, guard %.1f s, reads %d\n",
-				cycle.Seconds(), y.took[0]["Refresh"].Seconds(), y.took[0]["Watchdog"].Seconds(), guard.Seconds(), totals[0])
+			var lane time.Duration
+			for _, name := range []string{"Deposit", "MintOrder", "ReportMint", "Burns", "Debits", "Credits",
+				"Withdrawal", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Deliver", "QueuePay"} {
+				lane += y.took[0][name]
+				if d := y.took[0][name]; d > 500*time.Millisecond {
+					fmt.Fprintf(&b, "  TIME relayer 0: %s %.1f s\n", name, d.Seconds())
+				}
+			}
+			fmt.Fprintf(&b, "  TIME relayer 0: cycle %.1f s, Refresh %.1f s, Watchdog %.1f s, guard %.1f s, lane %.1f s, reads %d\n",
+				cycle.Seconds(), y.took[0]["Refresh"].Seconds(), y.took[0]["Watchdog"].Seconds(), guard.Seconds(), lane.Seconds(),
+				totals[0])
 		}
 		t.Log(b.String())
 		most = max(most, slices.Max(totals))

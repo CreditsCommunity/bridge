@@ -86,6 +86,7 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
+	e.noteRewinds()
 	cursor, err := e.Store.Cursor(store.CurNextWithdrawalToSign)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
@@ -162,9 +163,12 @@ func (e *Env) signWithdrawals(ctx context.Context, items []item, advance bool, o
 			signed++
 		}
 		if advance = advance && done; advance {
-			if err := e.Store.SetCursor(store.CurNextWithdrawalToSign, it.id+1); err != nil {
-				return fmt.Errorf("loops: %w", err)
+			// not over a move back of the watchdog: then this step moves it no further
+			if advance, err = e.advanceWithdrawals(it.id); err != nil {
+				return err
 			}
+		}
+		if advance {
 			// it is not read again
 			if err := e.Store.DeleteReport(seenWithdrawal(it.id)); err != nil {
 				return fmt.Errorf("loops: %w", err)

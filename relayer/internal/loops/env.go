@@ -266,6 +266,9 @@ type Env struct {
 	Run context.Context
 	// Sends keeps the sends of the vault's pause to one at a time, shared by the Envs of a relayer; nil: this Env's.
 	Sends *PauseSends
+	// Rewinds keeps the withdrawal step's cursor behind a move back of the watchdog; nil: this Env's own.
+	Rewinds *Rewind
+	rewound uint64
 	// DeployWarned is set once the warning of polygon.vault_deploy_block is out, shared by the Envs of a relayer;
 	// nil: this Env's.
 	DeployWarned *atomic.Bool

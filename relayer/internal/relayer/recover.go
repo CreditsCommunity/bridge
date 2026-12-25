@@ -64,8 +64,13 @@ const (
 // settled, reads again what was sent, writes again the claim files that are gone and checks that the blocks of the
 // burns signed in the last day are still in the chain. Until it has passed, nothing is signed.
 func (r *Relayer) Recover(ctx context.Context) error {
-	r.cycle.Lock()
-	defer r.cycle.Unlock()
+	r.slow.run.Lock()
+	defer r.slow.run.Unlock()
+	r.slow.mu.Lock()
+	defer r.slow.mu.Unlock()
+	if r.closed.Load() {
+		return errors.New("relayer: closed")
+	}
 	return r.attempt(ctx)
 }
 
@@ -117,7 +122,11 @@ func (r *Relayer) requeue(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, recoverLimit)
 	defer cancel()
 	e := r.newEnv("requeue", r.d.Ten)
-	id := r.adopt(e)
+	src, id := r.latest.Load().env, uint64(0)
+	if v, ok := r.gate.last(); ok {
+		src, id = v.env, v.id
+	}
+	r.adopt(e, src, id)
 	unpublished := r.unpublished
 	r.unpublished = nil
 	for _, w := range unpublished {
@@ -160,6 +169,9 @@ func (r *Relayer) republish(ctx context.Context, e *loops.Env, id uint64) error 
 func (r *Relayer) recover(ctx context.Context) error {
 	defer r.gather()
 	r.unpublished = nil
+	if r.forget.Swap(false) {
+		r.filesRead, r.restored = false, false
+	}
 	whole := ctx
 	bounded := func() (context.Context, context.CancelFunc) { return context.WithTimeout(whole, recoverLimit) }
 	ctx, cancel := bounded()
@@ -278,7 +290,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 			return fmt.Errorf("relayer: %w", err)
 		}
 	}
-	r.recovered = true
+	r.recovered.Store(true)
 	// the checks of a new store found no trace of a lost one: genesis-sign need not ask the own URL
 	if lost, err := r.d.Store.Flag(FlagStoreLost); err != nil {
 		return fmt.Errorf("relayer: %w", err)

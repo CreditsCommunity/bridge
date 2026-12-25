@@ -134,6 +134,11 @@ func (r *Relayer) recover(ctx context.Context) error {
 	e.Rotated = len(r.former) > 0
 	if err := e.Refresh(ctx); err != nil {
 		r.log.Warn("restart: values not read", "error", err)
+	} else {
+		// Restore asks it, and the first attempt comes before any cycle's guard has set it
+		r.mu.Lock()
+		r.keyBehind = e.FormerKeyAt()
+		r.mu.Unlock()
 	}
 	if missing, unread := loops.WithoutKey(ctx, e, e.Self.Signer); len(missing) > 0 {
 		r.log.Warn(strings.Join(missing, ", ")+" do not hold this signing key yet: they take none of its signatures "+

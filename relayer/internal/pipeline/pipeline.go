@@ -383,16 +383,7 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		own, p.former = a, true
 	} else if err != nil || a != p.self {
 		// signed with a former key of this relayer: the same fact is signed again
-		if e := p.q[k]; e != nil {
-			if err == nil {
-				delete(e.sigs, a)
-			}
-			defer func() {
-				if sig != ([65]byte{}) {
-					e.sigs[p.self] = sig
-				}
-			}()
-		}
+		was, known := a, err == nil
 		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
@@ -401,6 +392,13 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		}
 		if err := p.d.Store.ReplaceCertSigner(f.Type, k.key, hash, digest, sig); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
+		}
+		// only now that the new signature is stored: after a refused signing the old one stays
+		if e := p.q[k]; e != nil {
+			if known {
+				delete(e.sigs, was)
+			}
+			e.sigs[p.self] = sig
 		}
 	}
 	if err := p.publish(f, hash, digest, sig); err != nil {
@@ -437,6 +435,7 @@ func (p *Pipeline) resignFormer(ctx context.Context) error {
 		}
 		if err := p.sign(ctx, e.Item); err != nil {
 			errs = append(errs, err)
+			p.former = true // tried again in the next cycle
 		}
 	}
 	return errors.Join(errs...)

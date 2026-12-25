@@ -412,3 +412,41 @@ func TestMintHistoryGrowingBetweenSteps(t *testing.T) {
 		t.Fatalf("%d mints, %q of %q", all, payload, source)
 	}
 }
+
+// cutChain is a node that answers only so many pages of a contract's history in a step, and fails the next.
+type cutChain struct {
+	credits.Chain
+	left *int
+}
+
+func (c cutChain) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if *c.left <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	*c.left--
+	return c.Chain.ContractTxs(ctx, contract, offset, limit)
+}
+
+// Review F3-9: a history pass in which one page failed (the step's time ended) dropped everything the step had read:
+// on a node too slow for the whole pass in one step the reading never moved.
+func TestHistoryKeepsWhatACutPassRead(t *testing.T) {
+	t.Parallel()
+	c, source := mintedEpoch(t)
+	e := c.Envs[0]
+	e.L.HistoryRows, e.L.HistoryPages = 4, 20
+	left := 0
+	e.L.Chain = cutChain{e.L.Chain, &left}
+	for step := 0; step < 400; step++ {
+		left = 3
+		e.freshEpoch(t)
+		_ = participate(ctx, e.L)
+		if p, ok := c.signed(t, e.I, cert.Participation, "0:9"); ok {
+			if !strings.HasSuffix(source, "|"+p) {
+				t.Fatalf("%q of %q", p, source)
+			}
+			return
+		}
+		c.W.AdvanceCreditsBlocks(1)
+	}
+	t.Fatalf("400 steps of three pages each and Mint's history is read to block %d", e.readTo(t, "rewards-inputs/mint"))
+}

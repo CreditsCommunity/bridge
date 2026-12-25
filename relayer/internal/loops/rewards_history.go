@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -249,12 +250,43 @@ type rwReader struct {
 	t0, deep int64
 	reads    int
 	rows     int64
-	err      error  // of a read a call needed while it was applied: the pass stops
-	found    func() // the history showed the place reached
+	err      error         // of a read a call needed while it was applied: the pass stops
+	moved    bool          // a page was read in this pass
+	slowest  time.Duration // the longest reading of a page in this pass
+	found    func()        // the history showed the place reached
 }
 
-// readInputs goes on with the history of contract t for one step and stores what it learnt with its place.
+// AlarmRewardsHistoryBehind: Rewards' history has not been read to its end for more than an hour, so this relayer
+// derives no payout and counts no payees from it. Mint's history has mint-history-incomplete.
+const AlarmRewardsHistoryBehind = "rewards-history-behind"
+
+// readInputs goes on with the history of contract t for one step and stores what it learnt with its place. It notes
+// since when Rewards' history is behind, by this relayer's clock, and raises the alarm after an hour (review F3-9).
 func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int64) (rwState, error) {
+	st, err := e.readInputsPass(ctx, key, t, t0)
+	if t != cert.TargetRewards || e.Clock == nil {
+		return st, err
+	}
+	var since int64
+	name := "rewards/history-behind/" + key
+	if lerr := e.loadState(name, &since); lerr != nil {
+		return st, errors.Join(err, lerr)
+	}
+	now := e.Clock.Now().UnixMilli()
+	switch {
+	case err == nil && st.Complete:
+		if since != 0 {
+			err = e.saveState(name, int64(0))
+		}
+	case since == 0 || since > now:
+		err = errors.Join(err, e.saveState(name, now))
+	case now-since > 3_600_000:
+		e.alarm(AlarmRewardsHistoryBehind, "sinceMs", since)
+	}
+	return st, err
+}
+
+func (e *Env) readInputsPass(ctx context.Context, key string, t cert.Target, t0 int64) (rwState, error) {
 	st, err := loadStored(e.Store.Report, key)
 	if err != nil {
 		return rwState{}, err
@@ -309,21 +341,46 @@ func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int6
 
 func (r *rwReader) page(offset, limit int64) ([]credits.ContractTx, error) {
 	r.reads--
+	began := time.Now()
 	rows, err := r.e.Chain.ContractTxs(r.ctx, r.contract, offset, limit)
 	if err != nil {
 		return nil, fmt.Errorf("loops: %w", err)
 	}
+	r.moved, r.slowest = true, max(r.slowest, time.Since(began))
 	return rows, nil
+}
+
+// cut reports that the pass ends here without a failure: a page could not be read (err) after others were, or the
+// step's time no longer holds another page. What was applied row by row is whole and is kept, the pass is not
+// Complete and goes on at the next step. Before, the error dropped everything the step had read, and on a slow node
+// the reading never moved (review F3-9).
+func (r *rwReader) cut(err error) bool {
+	if err != nil {
+		if !r.moved {
+			return false
+		}
+		r.e.log().Warn("history: the pass is cut and goes on at the next step", "contract", r.target.String(),
+			"error", err)
+		return true
+	}
+	end, ok := r.ctx.Deadline()
+	return ok && r.moved && time.Until(end) < 2*r.slowest
 }
 
 // run reads while the step's budget lasts; lost reports that the history no longer holds the row Last.
 func (r *rwReader) run(s *rwState) (lost bool, err error) {
 	s.Complete = false
 	for r.reads > 0 {
+		if r.cut(nil) {
+			return false, nil
+		}
 		var fresh []credits.ContractTx // newer than Last, oldest first
 		var top int64                  // the offset of the newest of them
 		if s.Last == (rwAnchor{}) {
 			rows, from, err := r.oldest(s)
+			if err != nil && r.cut(err) {
+				return false, nil
+			}
 			if err != nil || rows == nil {
 				return false, err
 			}
@@ -331,6 +388,9 @@ func (r *rwReader) run(s *rwState) (lost bool, err error) {
 		} else {
 			from := max(s.Offset-r.rows+1, 0)
 			rows, err := r.page(from, r.rows)
+			if err != nil && r.cut(err) {
+				return false, nil
+			}
 			if err != nil {
 				return false, err
 			}
@@ -482,6 +542,9 @@ func (r *rwReader) finish(s *rwState) error {
 	overlap := max(r.rows/10, 1)
 	for offset := int64(0); ; {
 		rows, err := r.page(offset, r.rows)
+		if err != nil && r.cut(err) {
+			return nil // not Complete: nothing is counted
+		}
 		if err != nil {
 			return err
 		}

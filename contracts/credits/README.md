@@ -276,6 +276,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
+| **`CsUsdcToken`** (pruned; `relayMany`, `getCertsDone`, parking and `unpark`, revision 9.19) | speed C3-C4 | **92,271** | 26 | **94,212** (94,290 / 94,212) |
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
@@ -599,6 +600,17 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   `EXCHANGE` `address`. Net to `to`, fee to `buybackFund`, conversion to `EXCHANGE` with a credit of kind 1 (`to`,
   `conversion`, `maxCsPrice`; `credits` source end, `hashStruct(ExchangeCredit)` of the record as created), or with the
   net while 1,024 credits are open; while blocked the whole amount to `to` (C-2). `mintOrders` target end.
+- **Several mint orders in one call** (revision 9.19; §5.4): `relayMany("MintOrder", entries)`. Every entry is parsed
+  first; then each is taken in its order, `done`, `limit` and `signature` asked before anything changes, else applied
+  by the same method as `relay`. Lazy work, one parking included, runs once, before the entries.
+- **Parking** (revision 9.19; §5.5.2): at the start of `relay`, `relayMany` and `register`, once linked, charged as one
+  lazy update, and only there, so a user's own call never parks. From `MAX_HOLDERS − 256` holders on, with at least
+  256 rows below 1 csUSDC (not `EXCHANGE`, no open allowance) and fewer than 8,192 buckets, the 256 smallest (by
+  amount, then raw key) leave the ledger for one root; leaves in key order, `keccak256(key32 ‖ units8)`. Token keeps
+  every root and the rows of the last 4 buckets (units 0: taken). `unpark` pays once: the leaf becomes 32 zero bytes.
+  `balanceOf` does not count a parked balance, `totalSupply` does. Consequences while a balance is parked: its owner
+  has no row, so a transfer of less than 1 csUSDC to it is refused as to a new holder, its own transfer of it is
+  refused `amount`, and a debit's payout below 0.01 to it goes to `usdcDust`. Vectors: `testvectors/parking.json`.
 - **Decisions** (Task 18 for all but `block`; §5.4, §5.9.3, §11): `block` (majority, at once; `blockedAt` =
   `executedAt`; `toExchange` then answers `blocked`). `param` (majority; **two thirds** for `minWithdrawal`) for
   `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (the value a decimal of at most 6 decimals, `mismatch`; any other key `state`,
@@ -697,9 +709,10 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   of the holder count of `getState` and `getBounds`, so users get the whole `MAX_HOLDERS`.
 - Getters (text): the token standard, `getState` (`state|blocked|blockedAt|copyNonce|holders|t0|migrationAt`),
   `getDebits`, `getShortfalls`, `getBounds`,
-  `getAccounts` (`supply|exchange|dust|fund|residuals`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate`),
+  `getAccounts` (`supply|exchange|dust|fund|residuals|parked`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate`),
   `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCreditsFrom`, `getOpenCredits`,
-  `getEpoch`, `getBurn`, `getBurnsFrom`, `getNextWithdrawalId`, `getCertDone` and the common ones.
+  `getEpoch`, `getBurn`, `getBurnsFrom`, `getNextWithdrawalId`, `getCertDone`, `getCertsDone`, `getParkedInfo`,
+  `getParked` and the common ones.
   Worst-case state (`unit/token/StateBudgetTest`): 1,100,043 B against 1.2 MB (balances 800 KB, credit records 137 KB
   for 1,024 open and 512 kept, burn requests 62 KB, decisions 49 KB with 16 pending values of 1,280 characters,
   allowances 37 KB, 64 voided debit ids 0.5 KB).
@@ -1245,7 +1258,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `approve(String spender, BigDecimal amount)` | `void` | Standard approval. |
 | `burn(BigDecimal amount)` | `boolean` | Always refused: csUSDC is burnt only by burnForEvm, which records the withdrawal. |
 | `setFrozen(boolean frozen)` | `boolean` | Always refused: there is no admin. |
-| `register()` | `void` | Registers the caller as a token holder in the node's token cache and runs the lazy work (the hourly snapshot, the buyback slot, the due decisions); no ledger change otherwise; open in every state, also paused and blocked. |
+| `register()` | `void` | Registers the caller as a token holder in the node's token cache and runs the lazy work (the hourly snapshot, the buyback slot, the due decisions, a parking of small balances); no ledger change otherwise; open in every state, also paused and blocked. |
 | `burnForEvm(BigDecimal amount, String evmAddress)` | `long` | the caller first (its key); amount ≥ minWithdrawal and above the fee (`amount`); net = amount − max(bridgeFee, floor(amount × bridgeFeeRate)) (no fee while blocked) ≤ vaultView.dailyCap (`cap`: a larger withdrawal is split); |
 | `migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)` | `long` | only while blocked with a migration target (`state`), from 7 days after the migration decision arrived (`time`); the caller first (its key); |
 | `toExchange(BigDecimal amount, BigDecimal maxPrice)` | `long` | 1 ≤ amount ≤ vaultView.dailyCap and maxPrice 0-10^6 (0 = any), at most 6 decimals (`amount`); the R1 room (`limit`, Decision 11); a balance of amount (`amount`). Every check before any change. |
@@ -1255,7 +1268,12 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getDebits()` | `String` | next\|void\|paid: the next debit id to apply (ExchangeDebits fromId), the void and the paid debits counted. |
 | `getShortfalls()` | `String` | count\|fromId\|debitId\|voided\|writtenOff (spec §5.5.2): the ranges refused for a shortfall (counted once per (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids of the refused range a voidShortfall named still at or above the next debit id (comma-joined), the total written off from residuals, the part of the named short debits their backing. |
 | `getBounds()` | `String` | holders\|allowances\|openCredits\|keptCredits\|pending\|subjects, each n/bound. |
-| `getAccounts()` | `String` | Token's ledgers: supply\|exchange\|dust\|fund\|residuals (I5: supply = Σ balances + dust + fund). |
+| `getAccounts()` | `String` | Token's ledgers: supply\|exchange\|dust\|fund\|residuals\|parked (I5: supply = Σ balances + dust + fund + parked). |
+| `relayMany(String type, String entries)` | `String` | 1 to 16 `MintOrder` certificates, entries `fields#sigs` joined by \n (16 entries, 20,480 characters, 64 signatures in all: `limit`); any other type `state`, `paused` as for relay. One line for each, in order: `applied`, `done`, `limit` (beyond the window, not recorded), `signature`. Whatever else relay refuses throws and nothing is applied. |
+| `unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to)` | `void` | Gives back a parked balance, proved by `path` (0x + 512 hex, 8 siblings, bottom first; `proof`), once, in every state once linked. `to` empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`). |
+| `getCertsDone(String type, String keys)` | `String` | `getCertDone` of each of 1 to 100 keys joined by `,` (`limit`), one a line. |
+| `getParkedInfo()` | `String` | buckets\|8192\|firstKept\|parked (csUSDC). |
+| `getParked(long bucket)` | `String` | The bucket's root; for the last 4 buckets then 256 lines `wallet\|amount`, `-` for a leaf taken; "" for no such bucket. |
 | `getParams()` | `String` | bridgeFee\|minWithdrawal\|swapFee\|delayThreshold\|bridgeFeeRate. |
 | `getPause()` | `String` | getPause: kind\|nonce\|by\|second\|since\|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). |
 | `getFlag(String nodeWallet, int reason)` | `String` | on flags.token: seq\|on\|at, 0\|0\|0 for a flag never set (reason 16: unfounded pause). |

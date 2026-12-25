@@ -4,7 +4,8 @@
     /**
      * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
      * by key; allowances owner32 ‖ spender32 ‖ units (9 bytes, up to Amt.MAX_USDC); the supply, the dust swept from
-     * balances left below 0.01 and the buybackFund, all in 10^-6 units. I5: supply = Σ balances + dust + fund.
+     * balances left below 0.01 and the buybackFund, all in 10^-6 units. I5: supply = Σ balances + dust + fund + parked
+     * (parked: the balances moved into a Merkle root and not yet taken back, spec §5.5.2 "Parking").
      *
      * Holder policy (D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than MAX_HOLDERS
      * entries exist (`limit`); a balance left below 0.01 goes to the dust and its entry (with its allowances) is
@@ -439,7 +440,7 @@
             return decs(bridgeFee, minWithdrawal, swapFeePpm, DELAY_THRESHOLD, bridgeFeeRate);
         }
 
-        /** getAccounts: supply|exchange|dust|fund. */
+        /** getAccounts: supply|exchange|dust|fund (then residuals and parked, the Outer's). */
         String text() {
             return decs(supply, Math.max(0, of(EXCHANGE)), dust, fund);
         }
@@ -737,5 +738,152 @@
                 b.append(b.length() == 0 ? "" : ",").append(x);
             }
             return bar(shortfalls, sfFrom, sfDebit, b, Amt.dec(writtenOff));
+        }
+
+        // ---- parked balances (spec §5.5.2 "Parking") ----------------------------------------------
+
+        /** The rows of one parking (bucket), the last buckets whose rows are kept, and the most buckets ever made. */
+        static final int PARK = 256;
+        static final int PARK_KEPT = 4;
+        static final int MAX_BUCKETS = 8192;
+        /** The root of bucket b at 32 × b. */
+        byte[] parkRoots = Recs.EMPTY;
+        /** The rows (key32 ‖ units8, the leaves) of the last PARK_KEPT buckets; units 0: taken back. */
+        byte[] parkRows = Recs.EMPTY;
+        /** The sum still parked, in 10^-6 units. */
+        long parked;
+
+        /** Parks only when the ledger holds at least MAX_HOLDERS − PARK users (the other conditions: parkNow). */
+        void park() {
+            if (holders() >= MAX_HOLDERS - PARK) {
+                parkNow();
+            }
+        }
+
+        /**
+         * Moves the PARK smallest rows that may be parked (below 1 csUSDC, not EXCHANGE, no open allowance), by amount
+         * and then by key, into bucket number parkRoots.length / 32, whose leaves are in the order of the keys. Nothing
+         * with fewer than PARK such rows or with MAX_BUCKETS buckets. It refuses nothing and throws nothing.
+         */
+        void parkNow() {
+            int bucket = parkRoots.length / 32;
+            if (bucket >= MAX_BUCKETS) {
+                return;
+            }
+            int n = bal.length / BAL;
+            boolean[] may = new boolean[n];
+            long[] u = new long[n];
+            int m = 0;
+            for (int i = 0; i < n; i++) {
+                long x = Recs.getLong(bal, i * BAL + 32);
+                if (x < ONE) {
+                    byte[] k = Recs.slice(bal, i * BAL, 32);
+                    if (!Arrays.equals(k, EXCHANGE) && spenders(k) == 0) {
+                        may[i] = true;
+                        u[m++] = x;
+                    }
+                }
+            }
+            if (m < PARK) {
+                return;
+            }
+            Arrays.sort(u, 0, m);
+            // all below the PARK-th amount, and of those equal to it the first `equal` in key order
+            long cut = u[PARK - 1];
+            int equal = PARK;
+            for (int i = 0; u[i] < cut; i++) {
+                equal--;
+            }
+            byte[] keep = new byte[bal.length - PARK * BAL];
+            byte[] rows = new byte[PARK * BAL];
+            byte[][] tree = new byte[PARK][];
+            int taken = 0;
+            int kept = 0;
+            for (int i = 0; i < n; i++) {
+                long x = Recs.getLong(bal, i * BAL + 32);
+                if (may[i] && (x < cut || x == cut && equal-- > 0)) {
+                    System.arraycopy(bal, i * BAL, rows, taken * BAL, BAL);
+                    tree[taken++] = Enc.hash(Recs.slice(bal, i * BAL, BAL));
+                    parked += x;
+                } else {
+                    System.arraycopy(bal, i * BAL, keep, kept++ * BAL, BAL);
+                }
+            }
+            bal = keep;
+            for (int w = PARK / 2; w > 0; w /= 2) {
+                for (int i = 0; i < w; i++) {
+                    tree[i] = Enc.hash(tree[2 * i], tree[2 * i + 1]);
+                }
+            }
+            parkRoots = Recs.insert(parkRoots, 32, bucket, tree[0]);
+            int old = Math.min(parkRows.length, (PARK_KEPT - 1) * PARK * BAL);
+            byte[] r = new byte[old + rows.length];
+            System.arraycopy(parkRows, parkRows.length - old, r, 0, old);
+            System.arraycopy(rows, 0, r, old, rows.length);
+            parkRows = r;
+        }
+
+        /** The lowest bucket whose rows are kept. */
+        private long firstKept() {
+            return parkRoots.length / 32 - parkRows.length / (PARK * BAL);
+        }
+
+        /**
+         * Gives t the u units parked for owner k as leaf `index` of `bucket` (path: the 8 siblings, bottom first;
+         * `proof`), t not EXCHANGE (`address`). The leaf becomes 32 zero bytes, so it pays once; a kept row gets units 0.
+         * The supply does not change and no holder rule applies.
+         */
+        void unpark(byte[] k, byte[] t, long bucket, int index, long u, byte[] path) {
+            arg(t);
+            if (bucket < 0 || bucket >= parkRoots.length / 32 || index < 0 || index >= PARK) {
+                throw Err.err("proof", "bucket");
+            }
+            int o = (int) bucket * 32;
+            byte[] row = Recs.rec(BAL, k);
+            Recs.putLong(row, 32, u);
+            // up from the leaf as it was and as it will be (32 zero bytes), over the same siblings
+            byte[] was = Enc.hash(row);
+            byte[] node = new byte[32];
+            for (int d = 0; d < 8; d++) {
+                byte[] s = Recs.slice(path, d * 32, 32);
+                boolean left = (index >> d & 1) == 0;
+                was = left ? Enc.hash(was, s) : Enc.hash(s, was);
+                node = left ? Enc.hash(node, s) : Enc.hash(s, node);
+            }
+            if (Recs.cmp(parkRoots, o, was, 32) != 0) {
+                throw Err.err("proof", "parked");
+            }
+            System.arraycopy(node, 0, parkRoots, o, 32);
+            if (bucket >= firstKept()) {
+                Recs.putLong(parkRows, ((int) (bucket - firstKept()) * PARK + index) * BAL + 32, 0L);
+            }
+            parked -= u;
+            pay(t, u);
+        }
+
+        /** getParkedInfo: buckets|MAX_BUCKETS|firstKept|parked (csUSDC). */
+        String parkedInfo() {
+            return bar(parkRoots.length / 32, MAX_BUCKETS, firstKept(), Amt.dec(parked));
+        }
+
+        /** getParked: the root as it is now; for a kept bucket 256 lines wallet|amount, "-" taken; "" for no bucket. */
+        String parkedText(long bucket) {
+            if (bucket < 0 || bucket >= parkRoots.length / 32) {
+                return "";
+            }
+            StringBuilder b = new StringBuilder(Enc.of(Recs.slice(parkRoots, (int) bucket * 32, 32)));
+            if (bucket >= firstKept()) {
+                int from = (int) (bucket - firstKept()) * PARK;
+                for (int i = from; i < from + PARK; i++) {
+                    long u = Recs.getLong(parkRows, i * BAL + 32);
+                    b.append('\n');
+                    if (u == 0) {
+                        b.append('-');
+                    } else {
+                        b.append(Enc.encode(Recs.slice(parkRows, i * BAL, 32))).append('|').append(Amt.dec(u));
+                    }
+                }
+            }
+            return b.toString();
         }
     }

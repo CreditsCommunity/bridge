@@ -3,11 +3,14 @@
  * allowances, the full mint-order window, 1,024 open credit records plus 512 kept, a copy of 64 members and a full
  * genesis, the last 512 burn requests, 16 pending decisions with their subjects, the decisions window and late ring, the vault view, seven channel
  * ends and two snapshots; the credit records (65 B each since Task 17) and the buyback epoch fields are in the ledger
- * since Task 17 (N11). Task 18 adds the debits, the shortfalls (64 voided ids) and the migration target; Task 19 the pause and the flags.
+ * since Task 17 (N11). Task 18 adds the debits, the shortfalls (64 voided ids) and the migration target; Task 19 the pause and the flags;
+ * revision 9.19 the parked balances: 8,192 roots and the rows of the last 4 buckets (spec §13.2: up to 1.55 MB).
  */
 final class StateBudgetTest {
 
     static final long T0 = 1_700_000_000_000L;
+    /** The worst state measured with parking (revision 9.19: 1,518,698 B), plus 2 %. */
+    static final int TARGET = 1_549_072;
 
     static String members(int n) {
         StringBuilder b = new StringBuilder();
@@ -147,6 +150,12 @@ final class StateBudgetTest {
         for (CsUsdcToken.Chan c : x.ends) {
             c.add("9223372036854775807", Keys.key(8, 1));
         }
+        // parking (revision 9.19): every bucket made, the rows of the last 4 kept
+        x.ledger.parkRoots = new byte[CsUsdcToken.Ledger.MAX_BUCKETS * 32];
+        java.util.Arrays.fill(x.ledger.parkRoots, (byte) 0x7f);
+        x.ledger.parkRows = new byte[CsUsdcToken.Ledger.PARK_KEPT * CsUsdcToken.Ledger.PARK * CsUsdcToken.Ledger.BAL];
+        java.util.Arrays.fill(x.ledger.parkRows, (byte) 0x7f);
+        x.ledger.parked = Long.MAX_VALUE / 8;
         long[] v = new long[7];
         java.util.Arrays.fill(v, Long.MAX_VALUE);
         x.snap.take(T0, v, x.ends);
@@ -170,13 +179,18 @@ final class StateBudgetTest {
         BudgetSupport.part("voidShortfall bindings (16)", x.ledger.bound);
         BudgetSupport.part("pause (64 pausers, 128 cooldowns and waiting flags)", x.pause);
         BudgetSupport.part("flags.token (128)", x.flags);
+        BudgetSupport.part("parked roots (8,192) and rows (4 lists)", new Object[] {x.ledger.parkRoots, x.ledger.parkRows});
         BudgetSupport.part("vault view", x.view);
         BudgetSupport.part("channel ends (7) and snapshots", new Object[] {x.ends, x.snap});
         int size = BudgetSupport.serializedSize(x);
-        BudgetSupport.assertBudget("CsUsdcToken", size, 1_200 * 1024);
-        // MAX_HOLDERS is the largest multiple of 500 at or below the 1.2 MB target (Q4): 500 more holders would not fit
+        BudgetSupport.assertBudget("CsUsdcToken", size, TARGET);
+        // MAX_HOLDERS is the largest multiple of 500 at or below 1.2 MB without the parked balances (Q4)
+        x.ledger.parkRoots = CsUsdcToken.Recs.EMPTY;
+        x.ledger.parkRows = CsUsdcToken.Recs.EMPTY;
+        int ledger = BudgetSupport.serializedSize(x);
+        Check.isTrue(ledger <= 1_200 * 1024, "without parking " + ledger);
         Check.eq(0, CsUsdcToken.Ledger.MAX_HOLDERS % 500);
-        Check.isTrue(size + 500L * CsUsdcToken.Ledger.BAL > 1_200 * 1024, "next multiple of 500 exceeds 1.2 MB");
+        Check.isTrue(ledger + 500L * CsUsdcToken.Ledger.BAL > 1_200 * 1024, "next multiple of 500 exceeds 1.2 MB");
     }
 
     /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry; Burn and RelayerFlag from 16, 19). */

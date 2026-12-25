@@ -83,7 +83,7 @@ def dec(text):
 
 
 def accounts(bridge) -> dict:
-    return dict(zip(("supply", "exchange", "dust", "fund", "residuals"),
+    return dict(zip(("supply", "exchange", "dust", "fund", "residuals", "parked"),
                     (dec(v) for v in bridge["Token"].get("getAccounts").split("|"))))
 
 
@@ -159,11 +159,13 @@ def check_i2(bridge, vault):
 
 
 def check_i5(bridge, vault):
-    """I5: Σ balances (EXCHANGE included) + buybackFund + usdcDust = totalSupply, over every holder the scenario shows."""
+    """I5: Σ balances (EXCHANGE included) + buybackFund + usdcDust + parked = totalSupply, over every holder the scenario
+    shows (parked: the balances moved to a root and not taken back, spec §5.5.2; balanceOf does not count them)."""
     a = accounts(bridge)
     total = sum(dec(bridge["Token"].get("balanceOf", cm.S(w))) for w in sorted(holders(bridge, vault)))
-    assert total + a["exchange"] + a["fund"] + a["dust"] == a["supply"], \
-        f"I5: balances {total} + exchange {a['exchange']} + fund {a['fund']} + dust {a['dust']} != supply {a['supply']}"
+    assert total + a["exchange"] + a["fund"] + a["dust"] + a["parked"] == a["supply"], \
+        f"I5: balances {total} + exchange {a['exchange']} + fund {a['fund']} + dust {a['dust']} + parked {a['parked']} " \
+        f"!= supply {a['supply']}"
 
 
 def check_i23(bridge, vault):

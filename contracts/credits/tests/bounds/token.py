@@ -11,15 +11,17 @@ The state at the bounds ("max"):
 - the flag table at its 128 entries (128 distinct node wallets, one unfounded pause each, rotated through 3-member sets),
   the cooldown table with 64 pausers of the full pause (state "paused": an open full episode of 63 pausers and 42
   unfounded approvals); the episode is then ended unfounded: 63 bans and 63 flags waiting for room;
-- seven channel ends and two snapshots.
-Not reachable through public calls: 16 pending decisions of 1,280 characters, 256 decision subjects and 64 voided
+- seven channel ends and two snapshots;
+- one parked bucket (256 rows of 0.01, then the table refilled), and at "max" 256 more rows of 0.01, so every `relay`
+  and `relayMany` timed there also parks (not --small: the park needs 256 rows).
+Not reachable through public calls: 8,192 roots and 4 lists (harness/token/test_parking.py splices them), 16 pending decisions of 1,280 characters, 256 decision subjects and 64 voided
 ids need a shortfall, which needs a bug (spec §5.5.2): they are in the synthetic StateBudgetTest worst case and in the
 harness builds that inject the bug, not here. The reachable pending decisions (a raise of each param) are left pending.
 Derived states: "room" (one credit slot free, before the last order of the window) and "paused".
 
 Timed: `relay MintOrder` with a conversion (a slot free at "room", folded into the net at "max"); `relay ExchangeDebits` of 64
 debits; `toExchange` (at "room"; refused `limit` at "max"); `burnForEvm`; a transfer to a new holder at the cap and to an
-existing one; `relay SignerSet` with 43 and 64 signatures; `pause` and `approveUnpause` (at "paused"); every getter.
+existing one; `relay SignerSet` with 43 and 64 signatures; `relayMany` of 9 orders of 7 signatures and of one of 64; `unpark`; `pause` and `approveUnpause` (at "paused"); every getter.
 """
 import os
 import sys
@@ -39,10 +41,11 @@ FLAGS = 6 if SMALL else 128
 BURNS = 16 if SMALL else 512
 ALLOWANCES = 60 if SMALL else 512
 CHURN = 8 if SMALL else 512                       # credits created and settled (kept)
+PARK = 256                                        # rows of one parking
 OPEN = 40 if SMALL else MAX_OPEN                  # open credits at the end
 DAY = 86_400_000
-# the synthetic worst case of unit/token/StateBudgetTest (1,215,434 B, Task 19) with a little room
-state_target = 1_220_000
+# the synthetic worst case of unit/token/StateBudgetTest (1,518,698 B with parking, revision 9.19) with a little room
+state_target = 1_520_000
 EVM = "0x" + "11" * 20
 RELAYER = cm.key("tb-relayer")
 WHALE = cm.key("tb-whale")
@@ -128,6 +131,26 @@ def pause_flags(env, c, n):
             done += 1
 
 
+def shrink(env, first):
+    """Holders first..first+255 send 0.99 back: 256 rows that may be parked (a transfer itself never parks)."""
+    for i in range(first, first + PARK):
+        env.ok(holder(i), "transfer", env.S(cm.b58(WHALE)), env.D("0.99"))
+
+
+def proof(env, key):
+    """unpark's arguments for key in bucket 0, from getParked."""
+    rows = env.get("getParked", env.L(0)).split("\n")[1:]
+    index = next(i for i, r in enumerate(rows) if r.startswith(cm.b58(key) + "|"))
+    keys = {cm.b58(holder(i)): holder(i) for i in range(1000, 1000 + PARK)}
+    level = [certs.keccak(keys[r.split("|")[0]] + int(r.split("|")[1].replace(".", "")).to_bytes(8, "big")) for r in rows]
+    path, at = b"", index
+    for _ in range(8):
+        path += level[at ^ 1]
+        level = [certs.keccak(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+        at >>= 1
+    return index, "0x" + path.hex()
+
+
 def build_max(env):
     clock = env.clock
     clock.set(max(clock.now, tenv.T0))
@@ -141,6 +164,12 @@ def build_max(env):
     c.order(env, WHALE, (HOLDERS + BURNS * 6 + 5000) * 10 ** 6)
     for i in range(HOLDERS - 1):
         env.ok(WHALE, "transfer", env.S(cm.b58(holder(i))), env.D("1"))
+    if not env.small:                             # one bucket, then the table refilled
+        shrink(env, 1000)
+        env.ok(RELAYER, "register")
+        assert env.get("getParkedInfo").startswith("1|")
+        for i in range(PARK):
+            env.ok(WHALE, "transfer", env.S(cm.b58(cm.key(f"tb-r-{i}"))), env.D("1"))
     owners = (ALLOWANCES + 19) // 20
     n = 0
     for i in range(owners):
@@ -185,6 +214,9 @@ def build_max(env):
     env.save("room")
     c.order(env, holder(0), 0, 0, 1_000_000, signers=T, did=gap + 255)
     c.credit += 1
+    if not env.small:                             # the next relay parks
+        shrink(env, 2000)
+        assert env.get("getParkedInfo").startswith("1|")
     _s.update(gap=gap, full=not env.small)
     assert env.get("getBounds").split("|")[2] == f"{OPEN}/{MAX_OPEN}"
 
@@ -212,7 +244,9 @@ def calls(env):
                ("getVaultView", ()), ("getBurn", (env.L(BURNS - 1),)), ("getBurnsFrom", (env.L(BURNS - 100), env.I(100))),
                ("getNextWithdrawalId", ()), ("getCredit", (env.L(next_credit - 3),)),
                ("getCreditsFrom", (env.L(next_credit - 100), env.I(100))), ("getOpenCredits", ()), ("getEpoch", ()),
-               ("getPause", ()), ("getFlag", (env.S(cm.b58(cm.key("tb-node-4"))), env.I(16)))]
+               ("getPause", ()), ("getFlag", (env.S(cm.b58(cm.key("tb-node-4"))), env.I(16))),
+               ("getCertsDone", (env.S("MintOrder"), env.S(",".join(str(gap + i) for i in range(100))))),
+               ("getParkedInfo", ()), ("getParked", (env.L(0),))]
     out = [
         Call("relay MintOrder, a conversion into a free slot, 7 signatures", RELAYER, "relay",
              args(sg.cert("MintOrder", [gap + 255, holder(1), 0, 0, 1_000_000, 0], signers=T)), Answer("applied"),
@@ -237,6 +271,18 @@ def calls(env):
         Call("approveUnpause, the 43rd approval, founded", nodes[42], "approveUnpause", (env.L(c.pn), env.B(False)),
              Answer("unpaused"), state="paused"),
     ]
+    orders = [sg.cert("MintOrder", [gap + (255 + i if i else 0), holder(1), 1_000_000, 0, 0, 0], signers=T)
+              for i in range(9)]
+    out.append(Call("relayMany, 9 mint orders of 7 signatures", RELAYER, "relayMany",
+                    (env.S("MintOrder"), env.S("\n".join(f"{o.fields}#{o.sigs}" for o in orders))),
+                    Answer("\n".join(["applied"] * 9))))
+    o = sg.cert("MintOrder", [gap, holder(1), 0, 0, 1_000_000, 0])
+    out.append(Call("relayMany, one mint order of 64 signatures", RELAYER, "relayMany",
+                    (env.S("MintOrder"), env.S(f"{o.fields}#{o.sigs}")), Answer("applied")))
+    if full:
+        index, path = proof(env, holder(1000))
+        out.append(Call("unpark", RELAYER, "unpark", (env.S(cm.b58(holder(1000))), env.L(0), env.I(index),
+                                                      env.D("0.01"), env.S(path), env.S("")), Answer(0)))              # void: the executor answers 0
     for g, a in getters:
         out.append(Call(g, None, g, a, Answer(env.get(g, *a))))
     return out

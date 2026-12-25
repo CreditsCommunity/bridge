@@ -1,5 +1,8 @@
 """Token beyond its holder cap. HOLDER_CAP (22,000) binds `transfer` only: a mint order and a debit always create their holder
-(spec §3.3 item 16, "the cost degrades gracefully, 20 ms per MB"). How far does it degrade, and what does a holder cost?"""
+(spec §3.3 item 16, "the cost degrades gracefully, 20 ms per MB"). How far does it degrade, and what does a holder cost?
+
+Since parking (revision 9.19, §5.5.2) a `relay`, `relayMany` or `register` at 21,744 rows or more moves 256 rows below 1 csUSDC
+out of the ledger, when 256 such rows exist: not `transfer`, and nothing with fewer candidates, as at the small caps below."""
 import time
 
 import certs
@@ -63,7 +66,7 @@ def test_state_of_token_against_its_holders(deploy, clock, report):
         report("token-holders", holders=n, state=len(st), **row)
         if not all(v["ok"] and min(v["ms"]) < 4000 for v in row.values()):
             break
-        assert int(t.c.get("getState").split("|")[4]) == n + 1                            # the order made one more, above the cap
+        assert int(t.c.get("getState").split("|")[4]) == n + 1 - 256      # the order made one more, after parking 256 cents
         last_ok = n
     report("token-holders-last-ok", holders=last_ok)
     assert last_ok >= 100_000
@@ -71,7 +74,8 @@ def test_state_of_token_against_its_holders(deploy, clock, report):
 
 def test_a_holder_slot_costs_a_cent_not_a_coin(deploy, clock, report):
     """A new holder needs 1 csUSDC, but it may send 0.99 on: the entry stays with 0.01. So filling the table costs
-    22,000 x 0.01 = 220 csUSDC and two calls each, not the 20,000 USDC of §3.3 item 16."""
+    22,000 x 0.01 = 220 csUSDC and two calls each, not the 20,000 USDC of §3.3 item 16. At the real cap the next relayer call
+    parks 256 of those rows (§5.5.2); here there are never 256, so none is."""
     t = tenv.setup(deploy, clock, HOLDER_CAP="30")
     t.fund(WHALE, "10")
     made = 0
@@ -93,7 +97,8 @@ def test_a_holder_slot_costs_a_cent_not_a_coin(deploy, clock, report):
 
 def test_fifty_holders_for_one_swap_fee(deploy, clock, report):
     """The cheapest holders above the cap are the makers a buy pays: one debit range of 64 makers makes 64 holders, whatever the cap;
-    the buyer pays one swap fee of 0.05 csUSDC, the makers' csUSDC and the CS stay with the attacker."""
+    the buyer pays one swap fee of 0.05 csUSDC, the makers' csUSDC and the CS stay with the attacker. Rows below 1 csUSDC, as
+    here, are parked once the table is near its cap and 256 of them exist (§5.5.2)."""
     t = tenv.setup(deploy, clock, HOLDER_CAP="2")
     t.fund(WHALE, "100")
     k = t.c.ok(WHALE, "toExchange", cm.D("26"), cm.D("0"))
@@ -105,7 +110,8 @@ def test_fifty_holders_for_one_swap_fee(deploy, clock, report):
 
 
 def test_the_512_allowances_of_everybody_for_a_quarter(deploy, clock, report):
-    """512 allowances in all, 20 per owner: 26 wallets of 0.01 csUSDC take them all and nobody else can `approve` again."""
+    """512 allowances in all, 20 per owner: 26 wallets of 0.01 csUSDC take them all and nobody else can `approve` again.
+    An open allowance also keeps its owner's row from being parked (§5.5.2): at most 512 rows."""
     t = tenv.setup(deploy, clock)
     t.fund(WHALE, "100")
     left = 512

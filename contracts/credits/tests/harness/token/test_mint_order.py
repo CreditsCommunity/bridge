@@ -44,7 +44,7 @@ def test_mint_order_credits_net_fee_conversion(deploy, clock):
     assert t.balance(ALICE) == Decimal("97.75")
     a = t.accounts()
     assert a == {"supply": Decimal("100"), "exchange": Decimal("1.999"), "dust": 0, "fund": Decimal("0.251"),
-                 "residuals": Decimal("1.999")}
+                 "residuals": Decimal("1.999"), "parked": 0}
     assert t.c.get("getCredit", cm.L(0)) == f"0|1|0x{ALICE.hex()}|1999000|70000|{clock.now}|1999000"
     assert t.c.get("getCredit", cm.L(1)) == ""
     assert t.c.get("getOrdersApplied") == "1|1"

@@ -93,8 +93,24 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * skip the slice.
      */
     private long begin(int row) {
-        long now = core.now(getBlockchainTimeMills());
+        return begin(row, core.budget());
+    }
+
+    /**
+     * begin, then one parking (§5.5.2 "Parking"), once linked, charged as one lazy update. For relay, relayMany and
+     * register only: a user's own call never parks, so it never fails because its own balance was just parked.
+     */
+    private long beginParking(int row) {
         Budget b = core.budget();
+        long now = begin(row, b);
+        if (linked() && b.take()) {
+            ledger.park();
+        }
+        return now;
+    }
+
+    private long begin(int row, Budget b) {
+        long now = core.now(getBlockchainTimeMills());
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {ledger.supply, ledger.nextBurn, ledger.done.below, ledger.nextCredit,
                 ledger.nextDebit, Math.max(0, ledger.of(Ledger.EXCHANGE)), linked() ? core.copy.nonce : -1}, ends);
@@ -229,10 +245,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         throw Err.err("state", "admin");
     }
 
-    /** Runs the lazy work and nothing else (the hourly snapshot, the buyback slot, the due decisions): open in every state. */
+    /** Runs the lazy work (the hourly snapshot, the buyback slot, the due decisions, a parking) and nothing else: open in every state. */
     @Override
     public void register() {
-        begin(OPEN);
+        beginParking(OPEN);
     }
 
     /** Token holds no CS: every payment throws, so the node returns it (§5.2). */
@@ -396,6 +412,25 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return unf ? "unfounded" : "unpaused";
     }
 
+    /**
+     * unpark(owner, bucket, index, amount, path, to) (A; spec §5.5.2: every state once linked): gives back the balance
+     * parked as leaf `index` of `bucket`, proved by path (0x + 512 hex, the 8 siblings, bottom first; `proof`). to
+     * empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`).
+     */
+    public void unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to) {
+        begin(0);
+        long u = Ledger.units(amount);
+        byte[] k = Enc.key(owner);
+        byte[] t = k;
+        if (!to.isEmpty()) {
+            t = to(to);
+            if (!Arrays.equals(t, k) && !Arrays.equals(Enc.key(initiator), k)) {
+                throw Err.err("address", "to");
+            }
+        }
+        ledger.unpark(k, t, bucket, index, u, Enc.bytes(path, 256, "proof"));
+    }
+
     // ---- relay ---------------------------------------------------------------------------------
 
     /**
@@ -413,7 +448,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * amount to `to` (review C-2). Never refused by a table (N1). `mintOrders` target end.
      */
     public String relay(String type, String fields, String payload, String sigs) {
-        long now = begin(OPEN);
+        long now = beginParking(OPEN);
         Cert c = Cert.parse(type, fields, payload, bridge());
         if (c.type == Cert.C_GENESIS) {
             if (core.genesis != null) {
@@ -456,26 +491,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 if (pause.on) {
                     throw Err.err("paused", "mint order");
                 }
-                byte[] to = c.b32(1);
-                long net = c.units(2);
-                long fee = c.units(3);
-                long conv = c.units(4);
-                ledger.order(c.u64(0), to, net, fee, conv);
-                if (ledger.blocked) {
-                    net += fee + conv;
-                    fee = 0;
-                    conv = 0;
-                } else if (ledger.full()) {
-                    net += conv;
-                    conv = 0;
-                }
-                ledger.credit(to, net);
-                ledger.toFund(fee);
-                if (conv > 0) {
-                    ledger.credit(Ledger.EXCHANGE, conv);
-                    record(1, to, conv, c.u64(5), now);
-                }
-                ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
+                mintOrder(c, now);
                 return "applied";
             case Cert.C_EXCHANGE_DEBITS:
                 Cert.need(mask, core.copy.t());
@@ -505,6 +521,68 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /**
+     * Applies MintOrder c, certified at T, at now (relay and relayMany; see relay). Ledger.order refuses it before any
+     * change.
+     */
+    private void mintOrder(Cert c, long now) {
+        byte[] to = c.b32(1);
+        long net = c.units(2);
+        long fee = c.units(3);
+        long conv = c.units(4);
+        ledger.order(c.u64(0), to, net, fee, conv);
+        if (ledger.blocked) {
+            net += fee + conv;
+            fee = 0;
+            conv = 0;
+        } else if (ledger.full()) {
+            net += conv;
+            conv = 0;
+        }
+        ledger.credit(to, net);
+        ledger.toFund(fee);
+        if (conv > 0) {
+            ledger.credit(Ledger.EXCHANGE, conv);
+            record(1, to, conv, c.u64(5), now);
+        }
+        ends[MINT_ORDERS].add(Cert.key(c), Cert.hashStruct(c));
+    }
+
+    /**
+     * relayMany(type, entries) (§5.4 "Several certificates in one call"): 1 to 16 MintOrder certificates, any other type
+     * `state`. First every entry is parsed (Cert.many: `limit`, `signature`, `mismatch`; `paused` as in relay); then each
+     * is taken in order, answering `done`, `limit` (beyond the window) or `signature` before any change, else applied as
+     * by relay: `applied`. Whatever else is refused (`cap`, `address`, unsorted signatures) throws and nothing is applied.
+     */
+    public String relayMany(String type, String entries) {
+        long now = beginParking(0);
+        if (!type.equals("MintOrder")) {
+            throw Err.err("state", "type");
+        }
+        String[] sigs = new String[16];
+        Cert[] c = Cert.many(type, entries, bridge(), sigs);
+        if (pause.on) {
+            throw Err.err("paused", "mint order");
+        }
+        Members m = core.copy.members();
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < c.length; i++) {
+            long id = c[i].u64(0);
+            String a = "applied";
+            if (ledger.done.has(id)) {
+                a = "done";
+            } else if (id - ledger.done.below >= Done.WINDOW) {
+                a = "limit";
+            } else if (Long.bitCount(Cert.signers(Cert.digest(EVM_CHAIN_ID, c[i]), sigs[i], m, 0L)) < core.copy.t()) {
+                a = "signature";
+            } else {
+                mintOrder(c[i], now);
+            }
+            b.append(i == 0 ? "" : "\n").append(a);
+        }
+        return b.toString();
     }
 
     /**
@@ -590,10 +668,22 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 + decisions.seqs.last.size() + "/" + Decisions.MAX_SUBJECTS;
     }
 
-    /** Token's ledgers: supply|exchange|dust|fund|residuals (I5: supply = Σ balances + dust + fund). */
+    /** Token's ledgers: supply|exchange|dust|fund|residuals|parked (I5: supply = Σ balances + dust + fund + parked). */
     @Getter
     public String getAccounts() {
-        return bar(ledger.text(), Amt.dec(ledger.residuals));
+        return bar(ledger.text(), Amt.dec(ledger.residuals), Amt.dec(ledger.parked));
+    }
+
+    /** buckets|8192|firstKept|parked (§5.5.2): firstKept the lowest bucket whose rows are still shown. */
+    @Getter
+    public String getParkedInfo() {
+        return ledger.parkedInfo();
+    }
+
+    /** The root of bucket; for the last 4 buckets then 256 lines wallet|amount, "-" for a leaf taken; "" for none. */
+    @Getter
+    public String getParked(long bucket) {
+        return ledger.parkedText(bucket);
     }
 
     /** bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate. */
@@ -665,6 +755,20 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /** getCertDone of each of 1 to 100 keys joined by `,` (`limit`), in order, joined by \n (§5.2). */
+    @Getter
+    public String getCertsDone(String type, String keys) {
+        String[] k = keys.split(",", 101);
+        if (k.length > 100) {
+            throw Err.err("limit", "keys");
+        }
+        StringBuilder b = new StringBuilder(getCertDone(type, k[0]));
+        for (int i = 1; i < k.length; i++) {
+            b.append('\n').append(getCertDone(type, k[i]));
+        }
+        return b.toString();
     }
 
     /** getPause: kind|nonce|by|second|since|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). */

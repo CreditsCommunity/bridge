@@ -641,6 +641,18 @@ test('nothing is sent for a queued claim the vault would not pay, a changed queu
   await assert.rejects(sendQueued({ config, queued: { found: false }, request: fakeWallet().request }), /No queued/);
 });
 
+test('a vault whose token refuses every transfer: nothing is lost, try later', async () => {
+  const queue = [...others(3), entryOf()];
+  const q = await queuedOf(fakeWallet({ queue }));
+  const wallet = fakeWallet({ queue, revert: 'TokenRefusesAll' });
+  const text = /USDC refuses all transfers of the vault for now. Nothing is lost: try again later/;
+  await assert.rejects(sendQueued({ config, queued: q, request: wallet.request }), text);
+  assert.equal(wallet.sent.length, 0);
+  const shown = await queuedOf(fakeWallet({ queue, revert: 'TokenRefusesAll' }));
+  assert.equal(shown.state, 'refused');
+  assert.match(queuedText(shown), text);
+});
+
 test('no text promises a payment that nobody makes', () => {
   const got = { answered: 3, total: 5, have: 2, outcome: 'queued' };
   assert.match(readyText(got, 3), /not paid by itself/);

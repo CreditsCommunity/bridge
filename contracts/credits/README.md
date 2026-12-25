@@ -941,7 +941,7 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
 
 - **Deposits** (`payable` `bond`): each payment ≥ `BOND_MIN_PAYMENT`, the total ≤ `bondAmount` (`bond`), none for a
   bound wallet, not while blocked; 64 deposits, a new depositor evicting the stalest of at least 7 days (emitted to its
-  wallet in the same call), else `limit`. `withdrawBondDeposit()` at any time (spec 9.7: the WIP's 7-day lock is gone).
+  wallet in the same call), or, when it pays the whole `bondAmount` at once, the smallest deposit below it of any age, else `limit`. `withdrawBondDeposit()` at any time (spec 9.7: the WIP's 7-day lock is gone).
 - **Binding** (security review of Task 12): `bindBond` is called by the node wallet itself (`state` otherwise: its
   deposit, its consent), with the relayer's own `Bind` signatures (the Polygon-side consent), both mandatory.
   `bindUpdate` by the node wallet binds keys and changes `csReturn` (`signerSig` `""` only for a `csReturn` change on

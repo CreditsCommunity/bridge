@@ -1544,8 +1544,9 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
 
 1. **Deposit.** The node wallet pays the bond with `payable` `bond` (refused above `bondAmount` or while
    blocked). At most 64 unbound deposits; on a full table a new depositor evicts the
-   stalest deposit of a wallet with no bound bond whose last payment is at least 7 days old, else
-   `limit` (SPEC-AMEND, Task 3, Decision 7); the evicted amount is **emitted to that wallet** in the same
+   stalest deposit of a wallet with no bound bond whose last payment is at least 7 days old; with none, a depositor that
+   pays the whole `bondAmount` in one payment evicts the smallest deposit below it, whatever its age (so 64 young part
+   deposits cannot keep a bond out); else `limit` (SPEC-AMEND, Task 3, Decision 7); the evicted amount is **emitted to that wallet** in the same
    call. `withdrawBondDeposit()` emits an unbound deposit back to its wallet.
 2. **Bind in Bonds.** `bindBond(nodeWallet, evmWallet, evmSigner, csReturn, nonce, walletSig, signerSig)` (A: the
    signatures authenticate it, so anyone may relay it; H1): the

@@ -3021,7 +3021,8 @@ public class CsUsdcBonds extends SmartContract {
          * each payment at least BOND_MIN_PAYMENT CS and the total at most bondAmount (`bond`). A new depositor
          * on a full table evicts the stalest deposit, its last payment at least 7 days old, of a wallet with no
          * bound bond: its record (node32 ‖ units ‖ at) is returned for the caller to emit to that wallet in the
-         * same call; none: `limit`. Every check comes before any change.
+         * same call; with none, a depositor that pays the whole bondAmount at once evicts the smallest deposit below
+         * it, whatever its age (64 young part deposits keep no bond out); none: `limit`. Every check comes before any change.
          */
         byte[] pay(byte[] w, long units, long now) {
             if (bond(w) != null) {
@@ -3034,11 +3035,14 @@ public class CsUsdcBonds extends SmartContract {
             byte[] evicted = null;
             if (old < 0 && deps.length / DEP >= MAX_DEPOSITS) {
                 int pick = -1;
-                for (int i = 0; i < deps.length / DEP; i++) {
-                    long at = Recs.getLong(deps, i * DEP + 40);
-                    if (now >= at + STALE_MS && bond(Recs.slice(deps, i * DEP, 32)) == null
-                            && (pick < 0 || at < Recs.getLong(deps, pick * DEP + 40))) {
-                        pick = i;
+                // by `at` (offset 40) the stalest of 7 days; with none, for a whole bond, by units (32) the smallest below it
+                for (int o = 40; pick < 0 && o >= (units == bondAmount ? 32 : 40); o -= 8) {
+                    for (int i = 0; i < deps.length / DEP; i++) {
+                        long x = Recs.getLong(deps, i * DEP + o);
+                        if ((o == 40 ? now >= x + STALE_MS : x < units) && bond(Recs.slice(deps, i * DEP, 32)) == null
+                                && (pick < 0 || x < Recs.getLong(deps, pick * DEP + o))) {
+                            pick = i;
+                        }
                     }
                 }
                 if (pick < 0) {

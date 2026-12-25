@@ -484,6 +484,11 @@ func (r *Relayer) wire() {
 		return func(ctx context.Context, e *loops.Env) error { return f(e, ctx) }
 	}
 	background := func(t *task) { t.background, t.wait, t.limit = true, backgroundWait, backgroundLimit }
+	// aside is a step whose paid calls go one after the other and that nothing else in the cycle waits for: the cycle
+	// goes on after backgroundWait and the step has its usual time. Under load ReportMint (the reports of mints, for
+	// participation only) and Deliver filled their 20 s in every cycle, and Burns, Credits and the pipeline came
+	// that much later (stress-load, run 51710529389: step-hung ReportMint in 20 cycles of a relayer).
+	aside := func(t *task) { t.background, t.wait = true, backgroundWait }
 
 	arch := plain("Archive", nil)
 	arch.run = func(ctx context.Context) error {
@@ -501,7 +506,9 @@ func (r *Relayer) wire() {
 	signs("Sets", loops.SetsStep)
 	signs("Deposit", loops.DepositStep).vault = true
 	signs("MintOrder", loops.MintOrderStep)
-	signs("ReportMint", loops.ReportMintStep).vault = true
+	report := signs("ReportMint", loops.ReportMintStep)
+	report.vault = true
+	aside(report)
 	signs("Burns", loops.BurnStep)
 	signs("Debits", loops.DebitStep)
 	signs("Credits", loops.CreditStep)
@@ -558,7 +565,7 @@ func (r *Relayer) wire() {
 	prover := plain("Prover", loops.ProverStep)
 	prover.every, prover.group = proverEvery, "claims"
 	plain("SlashUnbound", loops.SlashUnboundStep).every = slashUnboundEvery
-	plain("Deliver", loops.DeliverStep)
+	aside(plain("Deliver", loops.DeliverStep))
 	plain("Slice", loops.SliceStep)
 }
 

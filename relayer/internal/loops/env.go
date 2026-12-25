@@ -266,6 +266,9 @@ type Env struct {
 	Run context.Context
 	// Sends keeps the sends of the vault's pause to one at a time, shared by the Envs of a relayer; nil: this Env's.
 	Sends *PauseSends
+	// Current are the values of the verdict in force now; false: there is none, or it is too old to act on. nil: no
+	// relayer keeps one, and the step's own values stand.
+	Current func() (*Env, bool)
 	// Rewinds keeps the withdrawal step's cursor behind a move back of the watchdog; nil: this Env's own.
 	Rewinds *Rewind
 	rewound uint64

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"time"
 
@@ -43,7 +44,7 @@ func (s flakySubmitter) SubmitQueued(ctx context.Context, call evm.QueueCall) (c
 		return common.Hash{}, err
 	}
 	h.qmu.Lock()
-	if at, ok := h.unsent[i]; ok && at.round == h.round {
+	if at, ok := h.unsent[i]; ok && (at.round == h.round || at.kind == heldKind && h.round < h.holding) {
 		h.fail("relayer %d sent a queue payment while its %s waits to be sent", i, at.kind)
 	}
 	h.qmu.Unlock()
@@ -94,6 +95,21 @@ func (s flakySubmitter) SubmitQueued(ctx context.Context, call evm.QueueCall) (c
 type waitingSend struct {
 	kind  string
 	round int
+}
+
+// heldKind is the vault update the run has the operators pass before the queue drains, and holds back: queue payments
+// are then due while an update waits.
+const heldKind, heldRounds = "mindeposit", 40
+
+// holds says that the send of an update of this kind is not taken now.
+func (h *chaos) holds(kind string) bool {
+	h.qmu.Lock()
+	defer h.qmu.Unlock()
+	if kind != heldKind || h.round >= h.holding {
+		return false
+	}
+	h.events["update held"]++
+	return true
 }
 
 // sent follows the updates and pauses of relayer i. As the real submitter does, one takes the nonce of a queue payment
@@ -171,6 +187,17 @@ func (h *chaos) queued(id uint64) bool {
 func (h *chaos) drain(rounds int) {
 	start := h.round
 	h.quiet = true // no new burn: the queue only gets shorter
+	if len(h.queueOpen()) > 0 {
+		for _, p := range h.procs { // nothing dies any more
+			p.killSend, p.killWrite = 0, 0
+		}
+		h.holding = math.MaxInt
+		id := h.proposedWith("minDeposit", "", "3")
+		// a passed proposal is an approved vault action once somebody executes it
+		_, err := h.W.Gov(0).Execute(ctx, id)
+		must(h.t, err)
+		h.holding = h.round + heldRounds
+	}
 	for len(h.queueOpen()) > 0 && h.round-start < rounds {
 		h.step()
 		if (h.round-start)%4 == 0 {
@@ -225,6 +252,10 @@ func (h *chaos) checkQueue() {
 		if u.Paid == 0 {
 			empty++
 		}
+	}
+	h.t.Logf("updates held: %d", h.events["update held"])
+	if h.holding > 0 && h.events["update held"] == 0 {
+		h.fail("no update was held back: the run did not see a payment beside a waiting update")
 	}
 	h.t.Logf("queue: %d claims queued, %d paid by %d relayer payments, %d of which found nothing to pay", len(queued),
 		entries, len(h.W.QueuePays()), empty)

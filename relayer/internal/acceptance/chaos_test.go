@@ -75,10 +75,12 @@ type vaultAll interface {
 
 // process is one life of a relayer: what it calls answers until it dies, in the weather of its relayer.
 type process struct {
-	x    *node
-	seed uint64
-	w    *weather
-	dead atomic.Bool
+	// count, when set, is told every call before it is answered (the counting of reads)
+	count func(class, name string)
+	x     *node
+	seed  uint64
+	w     *weather
+	dead  atomic.Bool
 
 	mu     sync.Mutex
 	counts map[string]uint64
@@ -129,6 +131,9 @@ func (p *process) chance(what string) float64 {
 
 // call says whether a call of the process is answered.
 func (p *process) call(class, name, key string) error {
+	if p.count != nil {
+		p.count(class, name)
+	}
 	if p.dead.Load() {
 		return errDead
 	}

@@ -174,10 +174,11 @@ func claimLine(c contracts.FalseClaimRec) string {
 var fakeWords = map[cert.Target]int{cert.TargetToken: 21, cert.TargetMint: 16, cert.TargetCustody: 12,
 	cert.TargetExchange: 15}
 
+// listFrom is a list getter as the contracts answer it: the kept records among the ids id to id+n-1 (n at most 100).
 func listFrom[T any](all []T, id uint64, n int, idOf func(T) uint64, line func(T) string) string {
 	var out []string
 	for _, r := range all {
-		if idOf(r) >= id && len(out) < n {
+		if idOf(r) >= id && idOf(r)-id < uint64(min(n, 100)) {
 			out = append(out, line(r))
 		}
 	}

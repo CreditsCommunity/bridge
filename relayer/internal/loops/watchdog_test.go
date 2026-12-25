@@ -1367,12 +1367,14 @@ func TestBlindIsCountedWhileTheNodeStandsStill(t *testing.T) {
 	c := funded(t, 3)
 	e := c.Envs[0]
 	e.L.Ten.Token = noSupply{e.L.Ten.Token}
+	own := &clock.Fake{T: c.W.Clock.Now()} // the world's clock is the node's time
+	e.L.Clock = own
 	c.judged(t, e)
 	if !e.alarm(loops.AlarmWatchdogUnreadable) || e.alarm(loops.AlarmWatchdogBlind) {
 		t.Fatalf("%v", e.L.Alarms)
 	}
 	// an hour passes here, and the node makes no block
-	c.W.Clock.Advance(time.Hour)
+	own.Advance(time.Hour)
 	_ = e.L.Refresh(ctx)
 	_ = loops.WatchdogStep(ctx, e.L)
 	if !e.alarm(loops.AlarmWatchdogBlind) {

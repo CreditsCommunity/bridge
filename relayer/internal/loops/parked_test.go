@@ -309,17 +309,24 @@ func TestParkingMissedALyingPeerIsRefused(t *testing.T) {
 	}
 }
 
-// replayed gives the rows a replay of Token would.
+// replayed gives the rows a replay of Token would; asked, when set, keeps what each call asked for.
 type replayed struct {
 	loops.Records
-	rows map[uint64][]contracts.ParkedRow
+	rows  map[uint64][]contracts.ParkedRow
+	asked *[][]uint64
 }
 
-func (r replayed) ParkedRows(_ context.Context, bucket uint64) ([]contracts.ParkedRow, error) {
-	if rows, ok := r.rows[bucket]; ok {
-		return rows, nil
+func (r replayed) ParkedRows(_ context.Context, buckets []uint64) (map[uint64][]contracts.ParkedRow, error) {
+	if r.asked != nil {
+		*r.asked = append(*r.asked, slices.Clone(buckets))
 	}
-	return nil, os.ErrNotExist
+	out := map[uint64][]contracts.ParkedRow{}
+	for _, b := range buckets {
+		if rows, ok := r.rows[b]; ok {
+			out[b] = rows
+		}
+	}
+	return out, nil
 }
 
 func TestParkingMissedComesFromTheReplay(t *testing.T) {
@@ -674,4 +681,31 @@ func TestParkedPeerAnswerOfABadForm(t *testing.T) {
 	delete(peers.alter, "2")
 	e.parkedStep(t)
 	e.served(t, 0, 9, 10)
+}
+
+// Every bucket that is missing is asked of one replay at once, whatever a step looks at.
+func TestParkedReplayIsAskedForAllMissingAtOnce(t *testing.T) {
+	t.Parallel()
+	c := parkingCluster(t, 300)
+	for n := range 25 {
+		c.park(t, n)
+	}
+	e := c.Envs[0]
+	e.L.Peers = noPeers{}
+	var asked [][]uint64
+	rows := map[uint64][]contracts.ParkedRow{}
+	for b := range 25 {
+		for i := range 256 {
+			rows[uint64(b)] = append(rows[uint64(b)], contracts.ParkedRow{Wallet: smallWallet(b*256 + i),
+				Amount: smallAmount(b*256 + i)})
+		}
+	}
+	e.L.Records = replayed{rows: rows, asked: &asked}
+	e.parkedStep(t)
+	if len(asked) != 1 || len(asked[0]) != 21 {
+		t.Fatal("asked", asked)
+	}
+	for b := range uint64(25) {
+		e.served(t, b)
+	}
 }

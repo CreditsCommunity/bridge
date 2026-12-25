@@ -603,11 +603,11 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
 - **Several mint orders in one call** (revision 9.19; §5.4): `relayMany("MintOrder", entries)`. Every entry is parsed
   first; then each is taken in its order, `done`, `limit` and `signature` asked before anything changes, else applied
   by the same method as `relay`. Lazy work, one parking included, runs once, before the entries.
-- **Parking** (revision 9.19; §5.5.2): at the start of `relay`, `relayMany` and `register`, once linked, charged as one
-  lazy update, and only there, so a user's own call never parks. From `MAX_HOLDERS − 256` holders on, with at least
+- **Parking** (revision 9.19; §5.5.2): at the start of `relay`, `relayMany`, `register` and `unpark`, once linked, in every
+  state, charged as one lazy update: every call that opens rows past the cap. No other method parks. From `MAX_HOLDERS − 256` holders on, with at least
   256 rows below 1 csUSDC (not `EXCHANGE`, no open allowance) and fewer than 8,192 buckets, the 256 smallest (by
   amount, then raw key) leave the ledger for one root; leaves in key order, `keccak256(key32 ‖ units8)`. Token keeps
-  every root and the rows of the last 4 buckets (units 0: taken). `unpark` pays once: the leaf becomes 32 zero bytes.
+  every root and the rows of the last 4 buckets (units 0: taken). `unpark` pays once, into a row made after its parking: the leaf becomes 32 zero bytes.
   `balanceOf` does not count a parked balance, `totalSupply` does. Consequences while a balance is parked: its owner
   has no row, so a transfer of less than 1 csUSDC to it is refused as to a new holder, its own transfer of it is
   refused `amount`, and a debit's payout below 0.01 to it goes to `usdcDust`. Vectors: `testvectors/parking.json`.
@@ -713,9 +713,10 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCreditsFrom`, `getOpenCredits`,
   `getEpoch`, `getBurn`, `getBurnsFrom`, `getNextWithdrawalId`, `getCertDone`, `getCertsDone`, `getParkedInfo`,
   `getParked` and the common ones.
-  Worst-case state (`unit/token/StateBudgetTest`): 1,100,043 B against 1.2 MB (balances 800 KB, credit records 137 KB
-  for 1,024 open and 512 kept, burn requests 62 KB, decisions 49 KB with 16 pending values of 1,280 characters,
-  allowances 37 KB, 64 voided debit ids 0.5 KB).
+  Worst-case state (`unit/token/StateBudgetTest`): 1,518,698 B against a gate of 1,638,400 B (balances 880 KB, 8,192
+  parked roots and 4 lists 303 KB, credit records 137 KB for 1,024 open and 512 kept, burn requests 62 KB, decisions
+  49 KB with 16 pending values of 1,280 characters, allowances 37 KB, pause 20 KB, flags 14 KB, core 11 KB, 64 voided
+  debit ids 0.5 KB).
 
 ## Mint (`CsUsdcMint`, wave 2; Tasks 20-21)
 
@@ -1270,7 +1271,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getBounds()` | `String` | holders\|allowances\|openCredits\|keptCredits\|pending\|subjects, each n/bound. |
 | `getAccounts()` | `String` | Token's ledgers: supply\|exchange\|dust\|fund\|residuals\|parked (I5: supply = Σ balances + dust + fund + parked). |
 | `relayMany(String type, String entries)` | `String` | 1 to 16 `MintOrder` certificates, entries `fields#sigs` joined by \n (16 entries, 20,480 characters, 64 signatures in all: `limit`); any other type `state`, `paused` as for relay. One line for each, in order: `applied`, `done`, `limit` (beyond the window, not recorded), `signature`. Whatever else relay refuses throws and nothing is applied. |
-| `unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to)` | `void` | Gives back a parked balance, proved by `path` (0x + 512 hex, 8 siblings, bottom first; `proof`), once, in every state once linked. `to` empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`). |
+| `unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to)` | `void` | Gives back a parked balance, proved by `path` (0x + 512 hex, 8 siblings, bottom first; `proof`), once, in every state once linked; it parks first, as `relay`. `to` empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`). |
 | `getCertsDone(String type, String keys)` | `String` | `getCertDone` of each of 1 to 100 keys joined by `,` (`limit`), one a line. |
 | `getParkedInfo()` | `String` | buckets\|8192\|firstKept\|parked (csUSDC). |
 | `getParked(long bucket)` | `String` | The bucket's root; for the last 4 buckets then 256 lines `wallet\|amount`, `-` for a leaf taken; "" for no such bucket. |

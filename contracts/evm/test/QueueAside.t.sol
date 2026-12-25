@@ -468,4 +468,109 @@ contract QueueAsideTest is VaultTestBase {
         assertEq(vault.executeQueued{gas: 2_000_000}(1), 1);
         assertEq(vault.executeQueued{gas: 200_000}(1), 0);
     }
+
+    // ------------------------------------------------ the token refuses everything: nothing is set aside (F1-1)
+
+    /// @dev Four entries of 1,500 at a daily cap of 2,000, unlocked, the window empty.
+    function _fourQueued() internal {
+        _start();
+        _refuse(false);
+        _paid(_wl(mallory, 2_000 * USDC));
+        for (uint256 i = 0; i < 4; i++) {
+            _queued(_wl(i % 2 == 0 ? alice : bob, 1_500 * USDC));
+        }
+        vm.warp(T0 + 24 hours);
+    }
+
+    /// @dev While the token refuses every transfer the walk reverts; afterwards the queue is as it was: the plain call
+    ///      pays the head, and the next entry still reserves.
+    function _refusesAllThenPaysInOrder() internal {
+        vm.prank(mallory);
+        vm.expectRevert(IUsdcVault.TokenRefusesAll.selector);
+        vault.executeQueued(10);
+        vm.expectRevert(IUsdcVault.TokenRefusesAll.selector);
+        vault.executeQueuedFrom(0, 1);
+        for (uint256 i = 0; i < 4; i++) {
+            assertEq(vault.queued(i).unlockTime, uint64(T0), "set aside");
+        }
+        assertEq(vault.queueHead(), 0);
+    }
+
+    function test_RefusesAll_tokenPausedSetsNothingAside() public {
+        _fourQueued();
+        BlacklistUsdc(address(usdc)).setPaused(true);
+        _refusesAllThenPaysInOrder();
+        BlacklistUsdc(address(usdc)).setPaused(false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.queueHead(), 1);
+        // entry 1 is still in the line: a later claim that would take its room is queued behind it
+        vm.warp(T0 + 36 hours);
+        _queued(_wl(mallory, 600 * USDC));
+        vm.warp(T0 + 48 hours);
+        assertEq(vault.executeQueued(10), 1);
+        assertTrue(vault.queued(1).paid);
+    }
+
+    function test_RefusesAll_vaultBlacklistedSetsNothingAside() public {
+        _fourQueued();
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), true);
+        _refusesAllThenPaysInOrder();
+        BlacklistUsdc(address(usdc)).setBlacklisted(address(vault), false);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.queueHead(), 1);
+    }
+
+    /// @dev One blacklisted recipient is still set aside, and the walk goes on to the next entry.
+    function test_RefusesAll_oneRecipientIsStillSetAside() public {
+        _start();
+        _paid(_wl(mallory, 2_000 * USDC));
+        _queued(_wl(refused, 1_500 * USDC));
+        _queued(_wl(bob, 1_500 * USDC));
+        vm.warp(T0 + 24 hours);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.queued(0).unlockTime, SET_ASIDE);
+        assertTrue(vault.queued(1).paid);
+        assertEq(vault.queueHead(), 2);
+    }
+
+    /// @dev At the edge of LowGas a refused payout has enough gas left for the probe: for every gas limit the call
+    ///      either reverts (LowGas, or out of gas) and changes nothing, or sets the refused entry aside. Never
+    ///      `TokenRefusesAll` for one blacklisted recipient.
+    function test_RefusesAll_probeAtTheLowGasEdge() public {
+        _start();
+        _paid(_wl(mallory, 2_000 * USDC));
+        _queued(_wl(refused, 100 * USDC));
+        vm.warp(T0 + 24 hours);
+        uint256 snap = vm.snapshotState();
+        uint256 asideAt;
+        for (uint256 g = 400_000; g <= 700_000; g += 2_000) {
+            vm.revertToState(snap);
+            _cool();
+            try vault.executeQueued{gas: g}(1) returns (uint256 p) {
+                assertEq(p, 0);
+                assertEq(vault.queued(0).unlockTime, SET_ASIDE);
+                if (asideAt == 0) asideAt = g;
+            } catch (bytes memory err) {
+                assertTrue(err.length == 0 || bytes4(err) == IUsdcVault.LowGas.selector, "TokenRefusesAll at the edge");
+                assertEq(vault.queued(0).unlockTime, uint64(T0));
+            }
+        }
+        assertGt(asideAt, vault.PAYOUT_GAS());
+    }
+
+    /// @dev A token whose transfer needs more gas than is left after a failed one: the probe fails too, so an
+    ///      out-of-gas payout is never taken for a refusal, whatever the caller sends.
+    function test_RefusesAll_outOfGasIsNotARefusal() public {
+        _start();
+        CostlyUsdc(address(usdc)).setTransferWork(460_000);
+        _paid(_nonWl(mallory, 1_000 * USDC));
+        _queueOverCap(bob, 100 * USDC);
+        for (uint256 g = 500_000; g <= 640_000; g += 2_000) {
+            try vault.executeQueued{gas: g}(1) returns (uint256 p) {
+                assertEq(p, 1, "an out-of-gas payout was taken for a refusal");
+                break;
+            } catch {}
+            assertEq(vault.queued(0).unlockTime, uint64(T0));
+        }
+    }
 }

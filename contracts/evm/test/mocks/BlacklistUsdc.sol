@@ -3,16 +3,22 @@ pragma solidity 0.8.28;
 
 import {MockUsdc} from "../../src/mocks/MockUsdc.sol";
 
-/// @notice Refuses transfers to a blacklisted address, as Circle's USDC does.
+/// @notice Refuses transfers to or from a blacklisted address, and every transfer while paused, as Circle's USDC does.
 contract BlacklistUsdc is MockUsdc {
     mapping(address => bool) public blacklisted;
+    bool public paused;
 
     function setBlacklisted(address a, bool v) external {
         blacklisted[a] = v;
     }
 
+    function setPaused(bool v) external {
+        paused = v;
+    }
+
     function transfer(address to, uint256 value) public virtual override returns (bool) {
-        require(!blacklisted[to], "Blacklistable: account is blacklisted");
+        require(!paused, "Pausable: paused");
+        require(!blacklisted[msg.sender] && !blacklisted[to], "Blacklistable: account is blacklisted");
         return super.transfer(to, value);
     }
 }

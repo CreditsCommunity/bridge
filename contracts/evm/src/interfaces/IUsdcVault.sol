@@ -121,6 +121,9 @@ interface IUsdcVault {
     error OnlyVault();
     /// @dev Less than PAYOUT_GAS left when a queued payout was to be tried.
     error LowGas();
+    /// @dev A queued payout failed and the token also refuses a transfer of 0 from the vault to itself: it is paused,
+    ///      or the vault is blacklisted. Nothing is set aside.
+    error TokenRefusesAll();
 }
 
 /// @notice The new vault registered as migration target (spec 6.3, H7, M9). It MUST accept calls only from its

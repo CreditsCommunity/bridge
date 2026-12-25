@@ -527,8 +527,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @dev Pays a queued entry without reverting on a refused transfer: effects first, then the transfer; on
-    ///      failure the effects are undone exactly, the entry is set aside and `QueuedClaimFailed` is emitted. A
-    ///      kind 1 entry is paid by a call to `payMigration`, whose revert undoes its effects.
+    ///      failure the effects are undone exactly, the entry is set aside and `QueuedClaimFailed` is emitted, unless
+    ///      the token refuses every transfer of the vault (`TokenRefusesAll`: the call reverts). A kind 1 entry is
+    ///      paid by a call to `payMigration`, whose revert undoes its effects.
     function _tryPayQueued(uint256 index, QueuedClaim storage q) internal returns (bool ok) {
         // a caller cannot have a good entry set aside by sending too little gas for its payout
         if (gasleft() < PAYOUT_GAS) revert LowGas();
@@ -551,6 +552,10 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             emit QueuedClaimPaid(index, q.withdrawalId);
             emit Claimed(q.withdrawalId, q.kind, to, amount);
         } else {
+            // The refusal must be about this recipient: when the token refuses even a transfer of 0 from the vault to
+            // itself (all transfers paused, the vault blacklisted, or no gas left) nothing is set aside.
+            (bool any,) = address(usdc).call(abi.encodeCall(IERC20.transfer, (address(this), 0)));
+            if (!any) revert TokenRefusesAll();
             q.paid = false;
             q.unlockTime = SET_ASIDE;
             userUsdc += amount;

@@ -809,6 +809,7 @@ func (s *Service) voteProposal(ctx context.Context, e *loops.Env, p *prepared) e
 	}
 	p.plan.Summary = fmt.Sprintf("vote %s on proposal %d (%s %s %s, %s)", yesNo(yes), id, prop.Kind, prop.Key,
 		prop.Value, prop.Status)
+	p.paramWarning(prop.Kind, prop.Key, prop.Value)
 	p.plain("Gov", "vote", func(ctx context.Context, x *exec) (string, error) {
 		answer, err := x.e.Ten.Gov.Vote(ctx, id, yes)
 		if err == nil {
@@ -826,6 +827,7 @@ func (s *Service) propose(ctx context.Context, e *loops.Env, p *prepared) error 
 	}
 	p.plan.Summary = fmt.Sprintf("propose %s %q %q", kind, key, value)
 	p.vaultWarnings(ctx, e, kind, value, loops.NoProposal)
+	p.paramWarning(kind, key, value)
 	if kind == "reserve" && strings.HasPrefix(value, "reimburse|") {
 		at, err := loops.ReimbursedLately(e, key)
 		switch {

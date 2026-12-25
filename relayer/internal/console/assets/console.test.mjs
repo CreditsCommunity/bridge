@@ -370,6 +370,8 @@ test('page: while the connection is lost the menu is off, and it comes back with
   assert.ok(texts(page.main).includes(NO_ANSWER));
   assert.deepEqual(page.moved, []);
   assert.equal(page.header.hidden, true, 'the links of the header stay live with no connection');
+  // the header is a flex box: without this rule the attribute would hide nothing
+  assert.match(readFileSync(new URL('./console.css', import.meta.url), 'utf8'), /header\[hidden\][^}]*display: none/);
   assert.ok(!page.header.removed && page.tick);
   // a link pressed all the same (by the keyboard, say) is still not followed
   assert.equal(await page.menu('/governance'), true);

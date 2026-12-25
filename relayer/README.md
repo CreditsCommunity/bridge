@@ -1395,6 +1395,14 @@ One pause per node wallet in 7 days: a second is refused with the date the next 
 `|`. `propose`, `vote proposal` and `execute` warn when the vault would not take the action, and when a raise and a cut
 of the cap both wait (the older one is signed first; if the later one is applied first, the older one is voted again).
 
+Gov checks only the format of a `param` value; its range is checked by the contract that holds the parameter, after
+the vote, and a decision it refuses is lost with its week. So `propose` and `vote proposal` also warn when a `param`
+value is outside the fixed range of its target: `ownerShare` 0.5 to 0.8, `bridgeFeeRate` and `swapFee` 0 to 0.01,
+`bridgeFee` 0 to 1, `conversionRate` 0 to 0.1, `conversionMax` 0 to 100, `delegationMin` 500000 to 100000000,
+`minDonors` 2 to 64, `maxDonorShare` up to 0.9, `creditsConfirmations` 10 to 10000. Rates and shares are fractions
+(0.005 is 0.5 %). Limits that depend on another value (the fee against the smallest deposit or withdrawal,
+`conversionMin` against `conversionMax`) are not checked before the vote.
+
 ### Membership and the bond
 
 ```sh

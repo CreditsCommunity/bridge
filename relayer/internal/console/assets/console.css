@@ -23,7 +23,7 @@ td form.op h3 { display: none; }
 input, select, button, textarea { font: inherit; }
 #panel { position: fixed; left: 0; right: 0; bottom: 0; max-height: 75vh; overflow: auto; padding: 1rem;
   background: Canvas; color: CanvasText; border-top: 3px solid var(--accent); }
-#panel[hidden] { display: none; }
+#panel[hidden], header[hidden] { display: none; }
 #panel pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); padding: .5rem; }
 #panel textarea, #panel input[type=text] { width: 100%; box-sizing: border-box; }
 #panel label { display: block; margin: .4rem 0; }

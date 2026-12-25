@@ -381,9 +381,12 @@ func TestTheLaneVouchesForNothingAboveTheVerdictsHead(t *testing.T) {
 	l.guard(t)
 	burn, err := l.g.W.BurnForEvm(user(1), 10_000_000, common.HexToAddress("0x00000000000000000000000000000000000000a1"))
 	must(t, err)
-	l.g.jump(t, 30*time.Second)
-	l.slow(t)
-	l.lane(t)
+	// long enough for the burn to be deep under a newer head, short enough for the verdict
+	for range 2 {
+		l.g.jump(t, 20*time.Second)
+		l.slow(t)
+		l.lane(t)
+	}
 	if l.has(t, cert.Burn, burn) {
 		t.Fatal("signed a burn above the verdict's head")
 	}

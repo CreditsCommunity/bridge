@@ -297,6 +297,13 @@ func TestHeadThatGoesBackStopsTheLane(t *testing.T) {
 			l.guard(t)
 			l.lane(t)
 			nothing("within proofDepth")
+			// nor does the gate itself sign then, whoever asks: an operator's command has no step's checks before it
+			must(t, l.x.r.Locked(func() error {
+				if _, err := l.x.r.ControlEnv().Signer.SignDigest([32]byte{1}); err == nil {
+					t.Error("the gate signed within proofDepth of an uncertain block")
+				}
+				return nil
+			}))
 			l.g.jump(t, time.Hour)
 			l.guard(t)
 			l.lane(t)

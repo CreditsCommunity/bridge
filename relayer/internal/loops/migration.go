@@ -229,7 +229,7 @@ func (e *Env) submitClaim(ctx context.Context, run *claimRun, c eip712.Claim) er
 		return nil
 	}
 	// the watchdog runs beside this step
-	if !e.verdictOK() {
+	if !e.releaseNow() {
 		return nil
 	}
 	if _, err := e.Store.Intent(key, eip712.HashStruct(c), e.View.NowMs); err != nil {

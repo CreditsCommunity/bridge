@@ -440,7 +440,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Pauser: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Current: r.current, Reads: r.pauseReads, Run: r.base,
 		Sends: r.pauseSends, Rewinds: &r.rewinds, DeployWarned: &r.deployWarned, Genesis: &r.genesis,
 		IndexUnread: r.indexUnread,
 	}
@@ -657,6 +657,15 @@ func (r *Relayer) Replayer() *archive.Replayer { return r.d.Replayer }
 func (r *Relayer) Verdict() bool {
 	v, ok := r.gate.last()
 	return ok && v.ok
+}
+
+// current are the values of the verdict in force, for what is asked right before USDC is sent.
+func (r *Relayer) current() (*loops.Env, bool) {
+	v, ok := r.gate.last()
+	if !ok {
+		return nil, false
+	}
+	return v.env, true
 }
 
 // Pipeline is the relayer's signature pipeline.

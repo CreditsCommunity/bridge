@@ -55,6 +55,24 @@ func (e *Env) mayRelease() bool {
 		e.View.MintMismatch == nil && !e.withheldAll()
 }
 
+// releaseNow is mayRelease asked right before USDC is sent: of the step's own values, and again of the verdict in
+// force at this moment, which may be a newer one than the step began with. With none in force, nothing is sent.
+func (e *Env) releaseNow() bool {
+	if !e.verdictOK() || !e.mayRelease() {
+		return false
+	}
+	if e.Current == nil {
+		return true
+	}
+	current, ok := e.Current()
+	if !ok {
+		return false
+	}
+	x := *e
+	x.Adopt(current)
+	return x.mayRelease()
+}
+
 // WithdrawalStep signs the vault Claim of each of Custody's withdrawal records (spec 7.4): only of a record that is
 // Token's own burn request and whose hash is that of the claim, once it is deep, and written to the store first. One
 // the vault shows claimed at the finalized block is skipped. A mismatch stops at its id. During a pause by one relayer

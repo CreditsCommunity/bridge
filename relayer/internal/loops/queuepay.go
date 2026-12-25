@@ -374,7 +374,7 @@ func (e *Env) payQueue(ctx context.Context, run *queueRun) error {
 			x.Since = run.ms
 		}
 		// the watchdog runs beside this step: a queued claim may be what it has just found
-		if !e.verdictOK() {
+		if !e.releaseNow() {
 			return nil
 		}
 		hash, err := payer.SubmitQueued(ctx, call)

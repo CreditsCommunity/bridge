@@ -38,7 +38,7 @@ func leafOf(k [32]byte, u int64) [32]byte {
 	return crypto.Keccak256Hash(k[:], a[:])
 }
 
-// park is the parking at the start of relay, relayMany and register: once linked, after the lazy work, when the ledger
+// park is the parking at the start of relay, relayMany, register and unpark: once linked, after the lazy work, when the ledger
 // holds at least HOLDER_CAP - 256 rows. It is charged as one lazy update in the contract; the model has no budget.
 func (t *tokenModel) park() {
 	if t.linked && t.holders() >= t.holderCap-parkRows {
@@ -98,6 +98,7 @@ func userArg(k [32]byte) {
 // unpark gives leaf index of bucket back, to the owner or, for the owner alone, to another recipient.
 func (t *tokenModel) unpark(c *callCtx, owner [32]byte, bucket uint64, index int, u int64, path [][32]byte,
 	to *[32]byte) {
+	t.park()
 	t.gate(false, false)
 	if u <= 0 {
 		throw("amount", "not positive")

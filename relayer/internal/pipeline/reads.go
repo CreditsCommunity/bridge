@@ -1,0 +1,78 @@
+package pipeline
+
+// The reads of a SubmitStep that one reading serves for several certificates: the signer set of a target, once, and
+// getCertsDone for the certificates still ahead in the queue. Both are kept as ready's reads are (kept): for this step
+// only, for readyFresh, and until a relay of the step has ended.
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+)
+
+// copySet is the copy of target that counts for e (copies.of), the target's copy read once for the step.
+func (p *Pipeline) copySet(ctx context.Context, e *entry, target cert.Target) (contracts.CopySet, bool) {
+	cs := p.newCopies()
+	if a := cs.ten.Target(target); a != nil {
+		s, err := kept(p, "set "+target.String(), func() (contracts.CopySet, error) { return a.CopySet(ctx, -1) })
+		if err != nil {
+			p.log.Warn("pipeline: signer set", "target", target.String(), "error", err)
+			return contracts.CopySet{}, false
+		}
+		cs.seen[target] = &s
+	}
+	return cs.of(ctx, e, target)
+}
+
+type keptDone struct {
+	v   contracts.CertDone
+	err error
+}
+
+// certDone is getCertDone of k at target t, whose contract is c, read with the certificates of the same type and target
+// that are ahead in the queue. A page that fails fails each of them.
+func (p *Pipeline) certDone(ctx context.Context, c contracts.Common, k id, t cert.Target) (contracts.CertDone, error) {
+	switch {
+	case p.reads == nil, t != cert.TargetToken && t != cert.TargetMint && t != cert.TargetCustody &&
+		t != cert.TargetExchange, k.t == cert.BandDay && t == cert.TargetExchange:
+		return c.CertDone(ctx, k.t, k.key)
+	}
+	name := func(key string) string { return fmt.Sprintf("done %s %d %s", t, k.t, key) }
+	if r, ok := p.reads[name(k.key)]; ok && time.Since(r.at) < readyFresh {
+		d := r.v.(keptDone)
+		return d.v, d.err
+	}
+	keys, asked := []string{k.key}, map[string]bool{k.key: true}
+	for _, x := range p.ahead {
+		if len(keys) == contracts.MaxKeys {
+			break
+		}
+		if x.t != t || x.k.t != k.t || asked[x.k.key] {
+			continue
+		}
+		if r, ok := p.reads[name(x.k.key)]; ok && time.Since(r.at) < readyFresh {
+			continue
+		}
+		keys, asked[x.k.key] = append(keys, x.k.key), true
+	}
+	list, err := c.CertsDone(ctx, k.t, keys)
+	if err == nil && len(list) != len(keys) {
+		err = fmt.Errorf("%w: getCertsDone of %d keys answered %d", contracts.ErrAnswer, len(keys), len(list))
+	}
+	if err != nil && ctx.Err() != nil {
+		return contracts.CertDone{}, err // cut by the step's time: nothing is known of the keys
+	}
+	at := time.Now()
+	for i, key := range keys {
+		d := keptDone{err: err}
+		if err == nil {
+			d.v = list[i]
+		}
+		p.reads[name(key)] = keptRead{d, at}
+	}
+	d := p.reads[name(k.key)].v.(keptDone)
+	return d.v, d.err
+}

@@ -238,7 +238,7 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	}
 	p.rechecks = 0
 	p.reads = map[string]keptRead{}
-	defer func() { p.reads = nil }()
+	defer func() { p.reads, p.ahead = nil, nil }()
 	// The front goes first, the first of each line with it; the rest is read and sent while those are in the air.
 	// Then the lines go on, one certificate after the other for as long as each one is taken and there is time: a
 	// strict channel takes one id a transaction, and the relayer whose turn it is (turns go by runs of ids, turnRun)
@@ -307,6 +307,7 @@ func (r *submitRun) pass(read context.Context, queue []pair, lines bool) (later 
 				continue
 			}
 		}
+		p.ahead = queue[i:]
 		o, err := p.submit(read, x.k, e, x.t)
 		if err != nil {
 			if read.Err() != nil { // cut in a read: nothing is wrong with the certificate
@@ -436,7 +437,7 @@ func (p *Pipeline) recheck(ctx context.Context, c contracts.Common, k id, t cert
 		return false, nil
 	}
 	p.rechecks++
-	cd, err := c.CertDone(ctx, k.t, k.key)
+	cd, err := p.certDone(ctx, c, k, t)
 	if err != nil {
 		return false, err
 	}
@@ -496,7 +497,7 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 			return nil, err
 		}
 	}
-	cd, err := c.CertDone(ctx, k.t, k.key)
+	cd, err := p.certDone(ctx, c, k, t)
 	if err != nil {
 		return nil, err
 	}
@@ -516,7 +517,7 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 		}
 	}
 
-	set, ok := p.newCopies().of(ctx, e, t)
+	set, ok := p.copySet(ctx, e, t)
 	if !ok {
 		return nil, nil
 	}

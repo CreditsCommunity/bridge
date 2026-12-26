@@ -375,9 +375,11 @@ which fills `Env.Records`.
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
 - **Delivery.** `deliverCs` at most 16 times a cycle: depositors with a claim and no CS, then claims of at least
-  0.001 CS untouched for 30 days, the oldest first, each in turn among Exchange's members (as a certificate to
+  0.001 CS untouched for 30 days, and from 512 claims up younger ones until the table is below 512 (from 10 minutes
+  after their last change; at once from 700 up), the oldest first, each in turn among Exchange's members (as a certificate to
   Credits, by the wallet and the credit awaited, or the time the claim is untouched since; the step that first finds a
-  claim sends nothing) and after a fresh read of the claim. A depositor is queued before its credit is signed. A refused one waits 10 minutes, 1 hour, then a day.
+  claim sends nothing) and after a fresh read of the claim. A depositor is queued before its credit is signed. A refused one waits 10 minutes, 1 hour, then a day,
+  and under pressure goes after those never tried. A claim costs about 0.02 CS to deliver.
 ## Burn relays
 
 `BurnStep` signs the `Burn` of Token's requests from Custody's next withdrawal on, in order, paused or not and

@@ -45,16 +45,6 @@ func batched(t cert.Type, target cert.Target) bool {
 	return false
 }
 
-// windowed reports the types that a target takes in a window of ids, so that a whole group of them shares one turn. On a
-// strict channel each id's time runs from when the one before it is applied, only the place is the group's.
-func windowed(t cert.Type) bool {
-	switch t {
-	case cert.Mint, cert.MintOrder, cert.ExchangeCredit:
-		return true
-	}
-	return false
-}
-
 // grouped reports the types whose ids take their turns by groups (turnRun).
 func grouped(t cert.Type) bool {
 	switch t {
@@ -67,28 +57,6 @@ func grouped(t cert.Type) bool {
 func idOf(k id) uint64 {
 	n, _ := strconv.ParseUint(k.key, 10, 64) // the key of a certificate that has a group is its id
 	return n
-}
-
-// groupKey is one turn: a group of ids of one type at one target, after moved refusals and lost relays.
-type groupKey struct {
-	t      cert.Type
-	target cert.Target
-	group  uint64
-	moved  int
-}
-
-// groupDue is the turn of a certificate that has none yet: that of its group while the group's turn is still to come,
-// else a new one from now. A group's turn so begins with the first of its certificates that the target can take, and
-// what is ready before it comes goes with them. SubmitStep forgets a turn that has passed: else a certificate that joins
-// the group later would be sent at once, by every relayer that saw the group.
-func (p *Pipeline) groupDue(members []cert.Member, k id, t cert.Target, moved int, now int64) int64 {
-	g := groupKey{k.t, t, idOf(k) / turnRun, moved}
-	due, ok := p.groups[g]
-	if !ok {
-		due = now + p.wait(members, k, t, moved).Milliseconds()
-		p.groups[g] = due
-	}
-	return due
 }
 
 // cutBatches divides the certificates chosen for one type and target, lowest id first, into calls: each entry has its
@@ -127,13 +95,13 @@ func cutBatches(list []*outgoing, chars int) (calls [][]*outgoing) {
 	return calls
 }
 
-// fits reports that o still goes in one call with those of list.
-func fits(list []*outgoing, o *outgoing) bool {
+// fits reports that o still goes in one call of at most entries with those of list.
+func fits(list []*outgoing, o *outgoing, entries int) bool {
 	sigs, size := o.need, len(o.signed.Fact.FieldsText())+sigChars*o.need+2
 	for _, x := range list {
 		sigs, size = sigs+x.need, size+len(x.signed.Fact.FieldsText())+sigChars*x.need+2
 	}
-	return len(list) < batchEntries && sigs <= batchSigs && size <= batchChars
+	return len(list) < entries && sigs <= batchSigs && size <= batchChars
 }
 
 // callMany makes one batch call. Its subject is that of the first certificate alone, so that a later call that begins
@@ -180,6 +148,15 @@ func (p *Pipeline) failedAsAWhole(o *outgoing) error {
 	return p.d.Store.SetRelayState(o.k.t, o.k.key, o.t, rec)
 }
 
+// notYet reports an answer that says the target does not take the certificate now and will: no refusal.
+func notYet(word string) bool {
+	switch word {
+	case "later", "order", "limit", "blocked":
+		return true
+	}
+	return false
+}
+
 // answered records the line of a batch that landed for one entry. It moves only when the certificate is sent again:
 // what was applied is read at depth (CertsDone) like any relay.
 func (p *Pipeline) answered(ctx context.Context, o *outgoing) error {
@@ -189,9 +166,9 @@ func (p *Pipeline) answered(ctx context.Context, o *outgoing) error {
 		p.applied(o.k)
 		rec.State, rec.Refusals, rec.RetryAtMs = store.RelayDone, 0, 0
 		rec.Seq, rec.Unread = p.head(ctx), true
-	case word == "later", word == "order": // as soon as the target can take it
+	case notYet(word): // no refusal: it goes when ready finds that the target can take it
 		rec.State, rec.RetryAtMs = store.RelayPending, 0
-	default: // limit, blocked, signature: paid for nothing, so the back-off of start stands
+	default: // signature: paid for nothing, so the back-off of start stands
 		rec.State, rec.Refusals = store.RelayPending, rec.Refusals+1
 	}
 	rec.Answer = word

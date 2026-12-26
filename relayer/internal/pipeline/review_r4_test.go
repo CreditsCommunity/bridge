@@ -23,11 +23,13 @@ func TestReviewR4LoneCertificateInALongQueue(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, 3, 0)
 			n := r.nodes[0]
+			var clock *stepTime
 			n.hook = func(ten contracts.Ten) contracts.Ten {
-				ten.Bonds = slowBonds{ten.Bonds, 10 * time.Millisecond}
+				ten.Bonds = slowBonds{ten.Bonds, 10 * time.Millisecond, clock}
 				return ten
 			}
 			n.build()
+			clock, step := n.stepTime()
 			for seq := range uint64(60) { // short of signatures: read in every step and never sent
 				f, err := cert.NewRelayerStatus(cert.StatusValues{Seq: seq + 1, RelayerID: 2,
 					NodeWallet: r.w.Identities[2].NodeWallet, Status: 2, CsReturn: r.w.Identities[2].CsReturn})
@@ -41,11 +43,11 @@ func TestReviewR4LoneCertificateInALongQueue(t *testing.T) {
 			for i := range uint64(60) { // the rest behind the orders, as slow
 				r.sign(slowRest(t, i), 0)
 			}
+			// and one more order behind it all, short of signatures: the call of the ready ones waits for it
+			r.sign(pipeline.Item{Fact: orders(t, ready+1, -1)[ready]}, 0)
 			n.collect()
 			for range 25 {
-				short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-				_ = n.p.SubmitStep(short)
-				cancel()
+				step(300 * time.Millisecond)
 				r.w.Advance(61 * time.Second)
 			}
 			if !r.w.Credited(0) {

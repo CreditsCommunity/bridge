@@ -267,8 +267,8 @@ type Pipeline struct {
 	ahead []pair
 	// perCall is the most entries of a batch call (tests of the single calls set 1).
 	perCall int
-	// groups are the turns still to come of groups of ids (groupDue).
-	groups map[groupKey]int64
+	// clock is the time a SubmitStep's budget is measured in.
+	clock stepClock
 	// chain: a batch of burns ends at next - 1, so that next may join it though Custody has not taken those before.
 	chain struct {
 		on   bool
@@ -287,7 +287,7 @@ func New(d Deps) *Pipeline {
 	}
 	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, missed: map[cert.Type]int64{}, latest: map[string]uint64{},
 		decided:      map[string]cert.Fact{},
-		unconfigured: map[id]bool{}, down: map[common.Address]int64{}, groups: map[groupKey]int64{}, perCall: batchEntries,
+		unconfigured: map[id]bool{}, down: map[common.Address]int64{}, perCall: batchEntries, clock: stepClock{time.Now, context.WithDeadline},
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
 

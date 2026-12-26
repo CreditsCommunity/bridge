@@ -46,3 +46,12 @@ func Cut(facts []cert.Fact, need, have []int, chars int) (calls [][]cert.Signed)
 
 // Single has every certificate go in its own call, as those that are not batched do.
 func Single(p *Pipeline) { p.perCall = 1 }
+
+// StepClock has SubmitStep measure its time by now and withDeadline.
+func StepClock(p *Pipeline, now func() time.Time,
+	withDeadline func(context.Context, time.Time) (context.Context, context.CancelFunc)) {
+	p.clock = stepClock{now, withDeadline}
+}
+
+// Resume is the key the next step reads the rest from, "" when the last one read it to its end.
+func Resume(p *Pipeline) string { return p.resume.k.key }

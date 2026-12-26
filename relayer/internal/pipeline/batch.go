@@ -30,6 +30,7 @@ type outgoing struct {
 	// need is the signatures the certificate takes at least; batched: it went with others in one call.
 	need    int
 	batched bool
+	at      int // where the pass's queue has it, of one kept for a batch
 }
 
 // line names what of one channel goes one at a time, "" for a certificate that waits for no other.

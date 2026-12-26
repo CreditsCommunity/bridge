@@ -151,8 +151,8 @@ func TestNoWaitingForABatch(t *testing.T) {
 	}
 }
 
-// The ids of a group share their turns, and the group's turn starts when the first of them can be taken. What comes
-// after everything ready was sent takes a new turn.
+// The ids of a group share the order of the relayers. What is ready together goes in one call; what comes later has its
+// own time.
 func TestGroupTurns(t *testing.T) {
 	t.Parallel()
 	members := make([]cert.Member, 7)
@@ -215,7 +215,7 @@ func TestGroupTurns(t *testing.T) {
 	r.signAll(orderItems(f[10:])...)
 	second.submit()
 	if r.sent(cert.TargetToken, cert.MintOrder) != before {
-		t.Fatal("the old turn of the group still counts")
+		t.Fatal("sent before its time")
 	}
 	first.submit()
 	if !r.w.Credited(11) {
@@ -382,9 +382,9 @@ func TestAnswersOfABatch(t *testing.T) {
 		switch w {
 		case "applied", "done": // wait to be read at depth
 			ok = rec.State == store.RelayDone && !rec.Deep && rec.Answer == w
-		case "later", "order": // go again when they can be taken
+		case "later", "order", "limit", "blocked": // no refusal: go again when they can be taken
 			ok = rec.State == store.RelayPending && rec.Refusals == 0 && rec.RetryAtMs == 0
-		default: // paid for nothing: back off, and a new signature or set shortens the wait
+		default: // signature: paid for nothing, back off; a new signature or set shortens the wait
 			ok = rec.State == store.RelayPending && rec.Refusals == 1 && rec.RetryAtMs > now && rec.Answer == w
 		}
 		if !ok {
@@ -632,8 +632,9 @@ func TestShortAnswerOfABatch(t *testing.T) {
 	}
 }
 
-// A group has one turn: what gets its signatures while the turn runs goes with the rest when it comes.
-func TestALaterCertificateSharesTheTurnOfItsGroup(t *testing.T) {
+// A group has one order of the relayers; the time runs for each certificate from when it is ready: what gets its
+// signatures later goes later, not with the rest.
+func TestALaterCertificateOfAGroupWaitsItsOwnTime(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 5, 0)
 	r.turns(15 * time.Second)
@@ -658,8 +659,13 @@ func TestALaterCertificateSharesTheTurnOfItsGroup(t *testing.T) {
 	}
 	r.w.Advance(5 * time.Second)
 	second.submit()
-	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 1 || !r.w.Credited(6) {
-		t.Fatal(n, "the group goes in one call")
+	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 1 || !r.w.Credited(5) || r.w.Credited(6) {
+		t.Fatal(n, "a batch is what is due")
+	}
+	r.w.Advance(10 * time.Second)
+	second.submit()
+	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 2 || !r.w.Credited(6) {
+		t.Fatal(n, "the last one in its own time")
 	}
 }
 
@@ -739,5 +745,227 @@ func TestALateJoinerUnderABacklogTakesANewTurn(t *testing.T) {
 	second.submit()
 	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 2 || !r.w.Credited(6) {
 		t.Fatal(n, "calls")
+	}
+}
+
+// A call that is full is cut to the signatures: with a threshold of 5, twelve orders go in each, and what is left in the
+// last one, not sixteen cut in two.
+func TestCallsAreFilledBeforeTheyAreCut(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 9, 0)
+	r.signAll(orderItems(orders(t, 30, -1))...)
+	members := make([]cert.Member, 9)
+	for i, id := range r.w.Identities {
+		members[i] = cert.Member{Signer: id.Signer.Address()}
+	}
+	// one that waits for neither of the two groups: from distance 4 on a turn has a random part
+	at := slices.IndexFunc(members, func(m cert.Member) bool {
+		return pipeline.Distance(members, m.Signer, cert.MintOrder, "0", cert.TargetToken, 0) < 4 &&
+			pipeline.Distance(members, m.Signer, cert.MintOrder, "16", cert.TargetToken, 0) < 4
+	})
+	n := r.nodes[at]
+	n.collect()
+	n.submit()
+	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 3 || !r.w.Credited(29) {
+		t.Fatal(n, "calls")
+	}
+}
+
+// Burns go when the last of them was read, before the statuses behind them.
+func TestBurnsDoNotWaitForWhatIsReadAfterThem(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	n := r.nodes[0]
+	n.inFlight = 1
+	sent := -1
+	n.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Bonds = seenBonds{ten.Bonds, func() {
+			if sent < 0 {
+				sent = r.sent(cert.TargetCustody, cert.Burn)
+			}
+		}}
+		return ten
+	}
+	n.build()
+	items := burnItems(r.burns(3))
+	f, err := cert.NewRelayerStatus(cert.StatusValues{Seq: 1, RelayerID: 2, NodeWallet: r.w.Identities[2].NodeWallet,
+		Status: 2, CsReturn: r.w.Identities[2].CsReturn})
+	must(t, err)
+	r.signAll(items...)
+	r.sign(pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetBonds}}, 0)
+	n.submit()
+	if sent != 1 {
+		t.Fatal("calls before the first status was read:", sent)
+	}
+}
+
+type seenBonds struct {
+	contracts.Bonds
+	saw func()
+}
+
+func (b seenBonds) CertDone(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error) {
+	b.saw()
+	return b.Bonds.CertDone(ctx, t, key)
+}
+
+func (b seenBonds) CertsDone(ctx context.Context, t cert.Type, keys []string) ([]contracts.CertDone, error) {
+	b.saw()
+	return b.Bonds.CertsDone(ctx, t, keys)
+}
+
+// A full call that is not sent keeps its place: the next step reads from its first certificate.
+func TestAFullCallThatIsNotSentKeepsItsPlace(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	n := r.nodes[0]
+	n.inFlight = 2
+	w := &heldAfter{}
+	n.wallet = w
+	second := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	n.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Token = tokenMany{ten.Token, func(_ context.Context, _ cert.Type, list []cert.Signed,
+			inner func() ([]contracts.EntryAnswer, error)) ([]contracts.EntryAnswer, error) {
+			mu.Lock()
+			calls++
+			first := calls == 1
+			mu.Unlock()
+			// the second call, which the third finds no place beside, has the wallet held before the first ends
+			if first {
+				<-second
+			} else {
+				w.hold()
+				close(second)
+			}
+			return inner()
+		}}
+		return ten
+	}
+	n.build()
+	r.signAll(orderItems(orders(t, 48, -1))...)
+	n.submit()
+	if from := pipeline.Resume(n.p); from != "32" {
+		t.Fatalf("the next step reads from %q", from)
+	}
+}
+
+type heldAfter struct {
+	mu   sync.Mutex
+	held bool
+}
+
+func (w *heldAfter) hold() {
+	w.mu.Lock()
+	w.held = true
+	w.mu.Unlock()
+}
+
+func (w *heldAfter) Held() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.held {
+		return time.Time{}, false
+	}
+	return time.Now().Add(time.Hour), true
+}
+
+// shut is Mint with a block on deposit ids from 0 on while on is true.
+type shut struct {
+	mintInner
+	on *bool
+}
+
+func (s shut) StateRaw(ctx context.Context) (string, error) {
+	raw, err := s.mintInner.StateRaw(ctx)
+	f := strings.Split(raw, "|")
+	if err == nil && *s.on && len(f) > 4 {
+		f[1], f[2], f[4] = "1", "1", "0"
+	}
+	return strings.Join(f, "|"), err
+}
+
+// Nothing is paid for a mint that Mint does not take: one a block keeps out, one beyond its window.
+func TestNoCallForAMintThatMintDoesNotTake(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	n := r.nodes[0]
+	on := true
+	n.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Mint = shut{ten.Mint, &on}
+		return ten
+	}
+	n.build()
+	facts := r.mints(2)
+	far, err := cert.NewMint(257, user(9), 100*usd, cert.ClampMaxPrice(1), [32]byte{1})
+	must(t, err)
+	r.signAll(pipeline.Item{Fact: far})
+	n.submit()
+	if got := r.sent(cert.TargetMint, cert.Mint); got != 0 {
+		t.Fatal(got, "calls while blocked")
+	}
+	on = false
+	n.submit()
+	if got := r.sent(cert.TargetMint, cert.Mint); got != 1 || !r.w.Minted(1) {
+		t.Fatal(got, "calls after")
+	}
+	if rec := n.state(cert.Mint, far.Key(), cert.TargetMint); rec != (store.RelayRec{}) || !r.w.Minted(0) ||
+		facts[0].Key() != "0" {
+		t.Fatalf("%+v", rec)
+	}
+}
+
+// A single relay that Token answers `limit` is no refusal.
+func TestALimitAnswerHasNoBackOff(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	n := r.nodes[0]
+	n.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Token = tokenHook{ten.Token, hooks{relay: func(context.Context, cert.Signed) (contracts.RelayResult, error) {
+			return contracts.RelayResult{Answer: "limit"}, nil
+		}}}
+		return ten
+	}
+	n.build()
+	r.signAll(orderItems(orders(t, 1, -1))...)
+	n.submit()
+	if rec := n.state(cert.MintOrder, "0", cert.TargetToken); rec.State != store.RelayPending || rec.Refusals != 0 ||
+		rec.RetryAtMs != 0 || rec.Answer != "limit" {
+		t.Fatalf("%+v", rec)
+	}
+}
+
+// windows is Mint with a mintedBelow and a vault view of the test's.
+type windows struct {
+	mintInner
+	below, next uint64
+}
+
+func (w windows) MintedBelow(context.Context) (uint64, error) { return w.below, nil }
+
+func (w windows) VaultView(context.Context) (cert.VaultValues, uint64, error) {
+	return cert.VaultValues{NextDepositID: w.next}, 0, nil
+}
+
+// A mint goes only below both of Mint's windows: of its mintedBelow and of its vault view.
+func TestNoCallBeyondAWindowOfMint(t *testing.T) {
+	t.Parallel()
+	for name, w := range map[string]windows{"beyond mintedBelow": {below: 0, next: 10}, "beyond the view": {below: 10, next: 0}} {
+		r := newRig(t, 3, 0)
+		n := r.nodes[0]
+		n.hook = func(ten contracts.Ten) contracts.Ten {
+			w.mintInner = ten.Mint
+			ten.Mint = w
+			return ten
+		}
+		n.build()
+		far, err := cert.NewMint(260, user(9), 100*usd, cert.ClampMaxPrice(1), [32]byte{1})
+		must(t, err)
+		r.signAll(pipeline.Item{Fact: far})
+		n.submit()
+		if got := r.sent(cert.TargetMint, cert.Mint); got != 0 {
+			t.Fatal(name, got, "calls")
+		}
 	}
 }

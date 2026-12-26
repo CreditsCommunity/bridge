@@ -174,6 +174,24 @@ func (s *stress) getters(ctx context.Context) (string, error) {
 // getterMs is the median of n readings of a getter of four contracts: the state of Mint, Token and Custody grows with every
 // transfer, that of Bonds does not.
 func (s *stress) getterMs(ctx context.Context, n int) (map[string]float64, error) {
+	return s.getters4(ctx, n, func(took []time.Duration) time.Duration {
+		slices.Sort(took)
+		return took[len(took)/2]
+	})
+}
+
+// meanGetterMs is getterMs with the mean.
+func (s *stress) meanGetterMs(ctx context.Context, n int) (map[string]float64, error) {
+	return s.getters4(ctx, n, func(took []time.Duration) (sum time.Duration) {
+		for _, d := range took {
+			sum += d
+		}
+		return sum / time.Duration(len(took))
+	})
+}
+
+func (s *stress) getters4(ctx context.Context, n int,
+	of func([]time.Duration) time.Duration) (map[string]float64, error) {
 	ten := s.e.Ten
 	ms := map[string]float64{}
 	for _, g := range []struct {
@@ -193,8 +211,7 @@ func (s *stress) getterMs(ctx context.Context, n int) (map[string]float64, error
 			}
 			took = append(took, time.Since(begun))
 		}
-		slices.Sort(took)
-		ms[g.name] = float64(took[n/2].Microseconds()) / 1000
+		ms[g.name] = float64(of(took).Microseconds()) / 1000
 	}
 	return ms, nil
 }
@@ -244,6 +261,11 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	fact := map[string]any{"wave": name}
 	s.facts = append(s.facts, fact)
 	e.Facts["waves"] = s.facts
+	// before the wave's window: what the relayers wait for the new one is no part of its figures
+	freshExecutor, err := e.FreshExecutor(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%s: a fresh executor: %w", name, err)
+	}
 	if err := s.offer(ctx, o.n); err != nil {
 		return "", fmt.Errorf("%s: the offer: %w", name, err)
 	}
@@ -259,6 +281,8 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	leaving := s.pool
 	s.pool = nil
+	// with the relayers running, as at the wave's end
+	started := s.executorStart(ctx)
 	if s.p.Break && !o.cold {
 		for i := range (len(e.Relayers) + 1) / 2 {
 			if err := restart(e, "withhold=Burn", i); err != nil {
@@ -328,6 +352,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 		stop()
 		<-sampled
 		s.figures(ctx, fact, measured, waveItems(from, fresh, leaving))
+		s.executorEnd(ctx, fact, started, freshExecutor, name)
 		return "", errors.Join(fmt.Errorf("%s: %w", name, served), <-during)
 	}
 	if err := <-during; err != nil {
@@ -344,6 +369,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	fact["relayersPaidCs"] = (before - after).String()
 	s.figures(ctx, fact, measured, waveItems(from, fresh, leaving))
+	s.executorEnd(ctx, fact, started, freshExecutor, name)
 	if err := s.claim(ctx, leaving, fact); err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
 	}

@@ -386,7 +386,8 @@ func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
 			rows[i] = fmt.Sprintf("%x:%x:%x", m.Signer, m.NodeWallet, m.EvmWallet)
 		}
 		slices.Sort(rows)
-		key := fmt.Sprintf("%x", crypto.Keccak256([]byte(strings.Join(rows, ",")))[:8])
+		// compared whole: a shortened hash could be made to match by whoever chooses a key in both sets
+		key := strings.Join(rows, ",")
 		if held[set.Nonce] == nil {
 			held[set.Nonce] = map[string][]string{}
 		}
@@ -399,7 +400,7 @@ func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
 		}
 		var parts []string
 		for members, who := range held[nonce] {
-			parts = append(parts, members+" at "+strings.Join(who, ","))
+			parts = append(parts, fmt.Sprintf("%x at %s", crypto.Keccak256([]byte(members)), strings.Join(who, ",")))
 		}
 		slices.Sort(parts)
 		if out == nil {

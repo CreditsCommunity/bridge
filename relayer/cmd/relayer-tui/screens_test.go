@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 )
 
@@ -133,7 +135,7 @@ func TestThePauseScreen(t *testing.T) {
 	x := start(t, f, 80, 24)
 	x.press("p")
 	x.has("Pause", "Token pause: none", "vault: paused false")
-	x.press("u", "enter")
+	x.press("u", "ctrl+s")
 	op, _ := f.LastOp()
 	if op.Kind != "unpause" || op.Contract != "all" || op.Unfounded || op.Replace {
 		t.Fatalf("%+v", op)
@@ -229,7 +231,7 @@ func TestChannelsResendAndWhy(t *testing.T) {
 	if op.Kind != "resend" || op.Channel != "burns" || op.Keys != nil {
 		t.Fatalf("%+v", op)
 	}
-	x.press("esc")
+	x.press("esc", "esc")
 	x.press("w")
 	x.typ("Burn")
 	x.press("enter")
@@ -367,4 +369,55 @@ func TestAConfirmationWhileLostIsBlocked(t *testing.T) {
 	if x.executed() != 0 {
 		t.Fatal("executed while lost")
 	}
+}
+
+func TestAListIsReadAgainAfterAnOperation(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	x.press("i", "a")
+	x.typ("why")
+	x.press("ctrl+s")
+	x.typ("41")
+	x.press("enter")
+	if f.incidentsCalls != 2 {
+		t.Fatal("incidents read", f.incidentsCalls)
+	}
+}
+
+func TestAFailedStatusIsNotAskedAgainAtOnce(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	f.statusErr = errors.New("control: not now")
+	x.press("ctrl+p", "y")
+	before := f.statusCalls
+	for range 10 {
+		x.advance(time.Second)
+	}
+	if f.statusCalls != before {
+		t.Fatal("asked", f.statusCalls-before, "times in 10 s")
+	}
+}
+
+func TestATerminalTooSmallTakesNoAnswer(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	x.press("ctrl+p")
+	x.send(tea.WindowSizeMsg{Width: 20, Height: 5})
+	x.has("too small")
+	x.fits(20, 5)
+	x.press("y")
+	if x.executed() != 0 {
+		t.Fatal("confirmed on a screen that shows no plan")
+	}
+}
+
+func TestPauseAgainAfterARefusedPause(t *testing.T) {
+	f := newFake()
+	f.prepareErr = errors.New("control: refused: nothing to pause")
+	x := start(t, f, 80, 24)
+	x.press("p", "p", "ctrl+s")
+	x.has("not prepared", "nothing to pause")
+	f.prepareErr = nil
+	x.press("ctrl+p")
+	x.has("proceed? [y/N]")
 }

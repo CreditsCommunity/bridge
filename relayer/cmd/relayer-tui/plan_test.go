@@ -134,6 +134,8 @@ func TestAnExpiredPlanIsNotSent(t *testing.T) {
 	x := start(t, f, 80, 24)
 	x.press("ctrl+p")
 	x.advance(11 * time.Minute)
+	x.has("the plan expired") // without a key: the question is gone
+	x.lacks("proceed?")
 	x.press("y")
 	x.has("the plan expired", "nothing was sent")
 	if x.executed() != 0 || len(f.Prepared) != 1 {
@@ -274,8 +276,8 @@ func TestEveryOperationIsReachable(t *testing.T) {
 			switch {
 			case fd.Type == "select":
 				x.press("right")
-				if fd.Name == "source" { // "auto" is the first choice
-					x.press("left", "right")
+				if fd.Name == "source" { // back to "auto", the first choice
+					x.press("left")
 				}
 			case fd.Type == "check":
 			case fd.Type == "file" || fd.Name == "new-key":
@@ -297,5 +299,33 @@ func TestEveryOperationIsReachable(t *testing.T) {
 		if err != nil || op.Kind != o.Op {
 			t.Errorf("%s: %+v %v\n%s", o.Op, op, err, x.view())
 		}
+	}
+}
+
+func TestAnExecuteThatNeverLeftSaysSo(t *testing.T) {
+	f := newFake()
+	f.execErr = notSent{errors.New("no relayer answers")}
+	x := start(t, f, 80, 24)
+	x.press("ctrl+p", "y")
+	x.has("NOT SENT", "no relayer answers")
+	x.lacks("NOT KNOWN", "ANSWERED")
+}
+
+// What is confirmed is shown whole: a value longer than the line is wrapped, never cut.
+func TestALongValueOfAPlanIsShownWhole(t *testing.T) {
+	long := ""
+	for i := range 80 {
+		long += fmt.Sprintf("%03d.", i)
+	}
+	f := withPlan(control.Plan{Summary: long, Calls: []control.PlannedCall{{Chain: "Credits", Contract: "Gov",
+		Method: "propose", Args: []string{long}}}, Warnings: []string{long}})
+	x := start(t, f, 80, 24)
+	x.press("ctrl+p")
+	var shown strings.Builder
+	for _, l := range strings.Split(x.view(), "\n") {
+		shown.WriteString(strings.TrimSpace(l))
+	}
+	if n := strings.Count(shown.String(), long); n != 3 {
+		t.Fatalf("shown whole %d times of 3:\n%s", n, x.view())
 	}
 }

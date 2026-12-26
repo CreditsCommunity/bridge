@@ -1408,7 +1408,8 @@ conversion while the three relayers are stopped, starts them and counts to the l
 
 ## Operator commands (`relayer ctl`)
 
-Everything an operator does while the relayer runs goes through `relayer ctl` (or the [web console](#web-console)). The command talks to the running
+Everything an operator does while the relayer runs goes through `relayer ctl` (or the [web console](#web-console),
+or the [terminal interface](#terminal-interface-relayer-tui)). The command talks to the running
 relayer over a Unix socket (`control.socket`); the relayer is the one sender, so nothing is ever sent twice from two
 processes. Every command that changes something is shown first (the calls, the highest fee, the warnings) and asks
 `proceed? [y/N]`; a plan is good for 10 minutes, runs once, and is refused if what it was built on has changed.
@@ -1675,6 +1676,92 @@ false sign-in page, which the console cannot prevent. After a doubt, make a new 
   a reloaded page or a reopened browser shows the pages and links to the sign-in page before it prepares anything.
 - On a shared computer other local programs can reach the tunnel's port: sign out when done.
 - If the console cannot start, the relayer runs all the same, with the alarm `console-down`.
+
+## Terminal interface (`relayer-tui`)
+
+A full-screen interface for the operator, over SSH or on the server. It is a client of the control socket, as
+`relayer ctl`: the same `-config`, the same user, the same secret file, and no operation or rule of its own. Each
+operation is prepared, shown as `ctl` shows it, confirmed and executed by the relayer.
+
+It is a program apart from the relayer, built from a module of its own (`cmd/relayer-tui`), so that none of its
+libraries is in the relayer: the relayer's `go.mod`, dependency versions and build do not change with it
+(`cmd/relayer/deps_test.go`).
+
+### Install
+
+Build it on the same tag as the relayer and put it beside it. `make gen` first ("Thrift generation").
+
+```sh
+make gen && make tui                                     # bin/relayer-tui
+sudo install -m 0755 bin/relayer-tui /usr/local/bin/relayer-tui
+sudo -u credits-relayer relayer-tui                      # -config /etc/credits-relayer/config.toml by default
+```
+
+It needs no unit of its own: it runs while you use it. Updating it does not touch the running relayer.
+
+### The home screen (80x24)
+
+```
+Relayer: Home                                                  read 12:00:00 UTC
+relayer 3: Active (active), founder false
+  version v1 (admitted yes), running build v1 (admitted yes)
+watchdog ok, last cycle 2026-12-26 12:00 UTC
+Token pause: none (nonce 0, since -, full until -); next own pause from -
+vault: paused false, withdraw only false, user USDC 100, cap 20000, daily cap
+  3000 (block 0, 0s old)
+
+Alarms
+! cs-low
+  Add CS or POL.
+
+Balances
+node wallet 12.5 CS  LOW
+submitter 3.0 POL
+Polygon wallet 1.0 POL
+fees: 0.4 CS in 24h, 2.9 CS in 7d; 3 timed reads today, 0.02 CS
+
+Waiting for you
+paid read of 12:00:00 UTC, 0s ago (R reads again, at most once in 10 minutes)
+vote on application 7, voting ends 2026-12-28 12:00 UTC (v)
+-- 6 more lines: pgdn --
+[ctrl+p] PAUSE  [v] votes  [p] pause  [m] membership  [c] channels
+[i] incidents  [a] all operations  [R] paid read  [?] help  [q] quit
+```
+
+Alarms carry the same meanings as in the web console; a balance is marked `LOW` while the relayer raises its alarm.
+
+### Keys and screens
+
+| Key | |
+|---|---|
+| `ctrl+p` | **Pause**, from every screen: the plan of a pause of Token and the vault, sent with `y` |
+| `v` | Votes and proposals: `y` / `n` vote, `e` execute |
+| `p` | Pauses: `p` pause with a reason or a file, `u` unpause, `i` incidents |
+| `m` | Membership and CS: bond, exit, return wallet, key rotation, claim of CS, the hold of the node wallet |
+| `c` | Channels: `s` send again, `w` why was it refused, `r` read again |
+| `i` | Incidents: `a` accept, `u` take back, `f` prove a false claim |
+| `a` | Every operation of `ctl`, searched by name |
+| `R` | Read what is pending (paid) |
+| `esc`, `?`, `q` | Back, help, quit (on the home screen; `ctrl+c` anywhere) |
+
+- **Confirmation.** The answer is No: only `y` sends. A plan longer than the screen has to be scrolled to its end
+  first. A false claim takes the word `yes` typed, an incident its number. A plan is good for 10 minutes; an expired
+  or refused one says so and nothing is sent again by itself. When the answer is lost, or a chain does not say what
+  became of a call, it is shown as **not known**, never as done or failed.
+- **The emergency pause.** `ctrl+p` takes the watchdog's finding as evidence, as `ctl pause --evidence auto`. When the
+  watchdog finds nothing, the relayer refuses that, and the form asks the reason: type it, `enter` (or `ctrl+s`), `y`.
+  The reason is published as the evidence.
+- **Reads.** As the web console: the status at most every 30 seconds, the channels at most every 5 minutes and only
+  while looked at. What is pending is read with paid calls, so never by itself: `R`, at most once in 10 minutes (in
+  one run of the program; the relayer's daily share of the operator's paid reads holds across all of them).
+- **The Polygon wallet.** For `set-return`, `rotate-signer` and `leave` the typed data is written to a file, whose
+  path is shown (mode 0600, of the relayer's user; `-typed-data-dir`, the temporary directory by default). Sign it
+  and paste the `0x...` signature.
+- **Files** (evidence, reserve list, claim) are named by their path on the server.
+- **Lost connection.** The last state stays, marked old with its time, and no action is taken until the relayer
+  answers again.
+- **Terminal.** 80x24; `NO_COLOR` is honoured, and nothing is said by colour alone. Text of the chain and of peers is
+  cleaned of control characters before it is drawn.
 
 ## False claims, BondClear and unbound keys
 

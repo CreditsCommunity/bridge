@@ -274,3 +274,12 @@ func OpOf(kind string, fields map[string]string, files map[string][]byte) (op co
 	}
 	return op, err
 }
+
+// FormOf is the form of the operation kind, as the console shows it: cmd/relayer-tui shares the forms (with
+// Operations, OpOf and AlarmText). The relayer itself does not call it.
+func FormOf(kind string) (Form, bool) {
+	if _, ok := forms[kind]; !ok {
+		return Form{}, false
+	}
+	return form(kind, ""), true
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -127,7 +128,13 @@ func samplePending() control.Pending {
 func start(t *testing.T, f *fake, w, h int) *harness {
 	t.Helper()
 	x := &harness{t: t, f: f, now: t0}
-	x.a = newApp(f, options{now: func() time.Time { return x.now }, typedDir: t.TempDir()})
+	// a short path: it is shown whole on one line of the screen
+	dir, err := os.MkdirTemp("", "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	x.a = newApp(f, options{now: func() time.Time { return x.now }, typedDir: dir})
 	x.send(tea.WindowSizeMsg{Width: w, Height: h})
 	x.run(x.a.Init())
 	return x
@@ -267,3 +274,12 @@ func (x *harness) fits(w, h int) {
 }
 
 func (x *harness) executed() int { return len(x.f.Executed) }
+
+func sizeOf(w, h int) tea.WindowSizeMsg { return tea.WindowSizeMsg{Width: w, Height: h} }
+
+// executedCount reads the fake's record while its server may still write it.
+func (f *fake) executedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.Executed)
+}

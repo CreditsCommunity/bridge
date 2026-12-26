@@ -20,7 +20,9 @@ import (
 )
 
 const (
-	// depositWindow is the ids above the vault view's nextDepositId and above mintedBelow that Mint takes.
+	// Mint takes a deposit id below the vault view's nextDepositId + depositAhead and below mintedBelow +
+	// depositWindow (spec 5.5b).
+	depositAhead  = 4096
 	depositWindow = 256
 	// maxDeposit is the largest amount Mint and Token take (the vault's largest cap), in 10^-6 USDC.
 	maxDeposit = 1_000_000_000_000
@@ -218,7 +220,7 @@ func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop
 	}
 	run.advancing = false
 	limit := e.View.BlockDepositLimit
-	if d.ID >= run.viewNext+depositWindow || d.ID >= run.mintedBelow+depositWindow ||
+	if d.ID >= run.viewNext+depositAhead || d.ID >= run.mintedBelow+depositWindow ||
 		e.View.Blocked && limit != nil && d.ID >= *limit {
 		return true, nil
 	}

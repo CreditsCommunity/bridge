@@ -34,6 +34,8 @@ const (
 	epochMs = 7 * 24 * int64(time.Hour/time.Millisecond)
 	// mintWindow is the ids above Token's mintedBelow that it takes orders for.
 	mintWindow = 256
+	// mintAhead is the ids above the vault view's nextDepositId that Mint takes.
+	mintAhead = 4096
 	// maxRechecks bounds the certificates one SubmitStep reads again at depth; the others wait for the next. All
 	// these reads are plain getters (BandDay's is derived from getState): none is paid (Decision 31).
 	maxRechecks = 64
@@ -850,7 +852,7 @@ func (p *Pipeline) mintTakes(ctx context.Context, m contracts.Mint, n uint64) (b
 		}
 		return v.NextDepositID, err
 	})
-	if err != nil || n >= next+mintWindow {
+	if err != nil || n >= next+mintAhead {
 		return false, err
 	}
 	state, err := kept(p, "mintState", func() (contracts.MintState, error) {

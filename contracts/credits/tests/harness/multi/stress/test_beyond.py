@@ -77,7 +77,7 @@ def mint(p, b, env):
 
     def m(did):
         return menv.mint_args(b.mint_cert(c.sg, did, T))
-    p.ask("mint, id at the vault's next deposit id + 256", who, "mint", *m(nxt + 256), want="limit: window")
+    p.ask("mint, id at mintedBelow + 256", who, "mint", *m(nxt + 256), want="limit: window")
     p.ask("mint, the last id of the window", who, "mint", *m(nxt + 255), want="ok")
     p.ask("report on a mint older than the 256 kept", who, "reportMintSigs", *menv.mint_args(b.other_cert(c.sg, total - 300, 5, [20])))
     p.ask("the 129th orphan wallet", who, "reportMintSigs", *menv.mint_args(b.other_cert(c.sg, total - 20, 5, [30])))

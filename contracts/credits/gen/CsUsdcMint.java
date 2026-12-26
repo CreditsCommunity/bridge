@@ -2394,6 +2394,8 @@ public class CsUsdcMint extends SmartContract {
     static final class Mints implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
         static final int KEPT = 256;
+        /** A deposit id is taken below the vault view's nextDepositId + AHEAD: the view comes once an hour. */
+        static final int AHEAD = 4_096;
         final Done done = new Done();
         long above;
         final java.util.TreeMap<Long, Rec> recs = new java.util.TreeMap<>();
@@ -2449,8 +2451,8 @@ public class CsUsdcMint extends SmartContract {
         static final int OTHERS = 2;
 
         /**
-         * The checks of a mint of id before any change (§5.5b step 1): the window over the vault's next deposit id and
-         * over mintedBelow (`limit`), not minted (`done`), while blocked with a limit set below it (`blocked`).
+         * The checks of a mint of id before any change (§5.5b step 1): below the vault's next deposit id + AHEAD and
+         * mintedBelow + 256 (`limit`), not minted (`done`), while blocked with a limit set below it (`blocked`).
          */
         void check(long id, long nextDeposit) {
             String w = refusal(id, nextDeposit);
@@ -2461,7 +2463,7 @@ public class CsUsdcMint extends SmartContract {
 
         /** The word check throws for id (`limit`, `done`, `blocked`), null when a mint of id passes it. */
         String refusal(long id, long nextDeposit) {
-            if (id - nextDeposit >= Done.WINDOW || id - done.below >= Done.WINDOW) {
+            if (id - nextDeposit >= AHEAD || id - done.below >= Done.WINDOW) {
                 return "limit";
             }
             if (done.has(id)) {

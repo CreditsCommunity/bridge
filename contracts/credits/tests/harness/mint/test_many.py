@@ -63,10 +63,10 @@ def test_answers(deploy, clock):
     assert m.mint(0, ALICE, 5_000_000) == "applied"
     a, z = m.cert(1, ALICE, 5_000_000), m.cert(3, ALICE, 5_000_000)
     done = m.cert(0, ALICE, 5_000_000, signers=[0])
-    far = m.cert(256 + 1, ALICE, 5_000_000)
+    far = m.cert(256 + 2, ALICE, 5_000_000)                                 # beyond mintedBelow + 256
     short = m.cert(2, ALICE, 5_000_000, signers=[0])
     assert many(m, [a, done, far, short, z, z]) == ["applied", "done", "limit", "signature", "applied", "done"]
-    assert m.c.get("getCertsDone", cm.S("Mint"), cm.S("0,1,2,3,257")) == "applied\napplied\nnone\napplied\nnone"
+    assert m.c.get("getCertsDone", cm.S("Mint"), cm.S("0,1,2,3,258")) == "applied\napplied\nnone\napplied\nnone"
     assert m.decide(1, menv.K_BLOCK) == "applied"
     assert m.view(withdraw_only=True, blocked_id=5, clock=clock) == "applied"
     got = many(m, [m.cert(7, ALICE, 5_000_000), m.cert(2, ALICE, 5_000_000), m.cert(5, ALICE, 5_000_000, signers=[0])])

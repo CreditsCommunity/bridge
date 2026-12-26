@@ -37,7 +37,7 @@ N = 64
 SETS = 6 if SMALL else 42              # three-member sets (M0 included): 3 x SETS wallets with four marks each
 MINTS = 70 if SMALL else 1_030         # deposits minted: the last 1,024 orders and 256 records are kept
 OTHERS = 16 if SMALL else 128          # kept records with a second hash by 6 members
-BATCH = 40 if SMALL else 200           # ids per vault view (the window over the vault's next deposit id is 256)
+BATCH = 40 if SMALL else 200           # ids per vault view (below mintedBelow + 256 and the view's + 4,096)
 # the synthetic worst case of unit/mint/StateBudgetTest (245,383 B, Task 21) with a little room
 state_target = 250_000
 RELAYER = cm.key("mb-relayer")
@@ -141,7 +141,7 @@ def build_max(env):
     ks, ms = group(1000, N)
     c.rotate(env, ks, ms, signers=[0, 1])
     T = t_signers(N)
-    # 3. the mint window: `total` deposits in batches below the vault's next deposit id + 256
+    # 3. the mint window: `total` deposits in batches, a view after each
     total = max(MINTS, c.next + (60 if SMALL else 300))
     c.view(env, c.next)
     while c.next < total:

@@ -217,7 +217,7 @@ func (m *mintModel) reportMany(c *callCtx, list []cert.Signed) []string {
 // refusal is the word mint's checks give before any change, "" when a mint of id passes them.
 func (m *mintModel) refusal(id uint64) string {
 	switch {
-	case int64(id-m.view.nextDepositID) >= winSize || int64(id-m.done.below) >= winSize:
+	case int64(id-m.view.nextDepositID) >= mintAhead || int64(id-m.done.below) >= winSize:
 		return "limit"
 	case m.done.has(id):
 		return "done"

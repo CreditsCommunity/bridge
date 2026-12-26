@@ -29,8 +29,6 @@ def test_mint_window(deploy, clock):
     unchanged(m, lambda: m.refused(m.cert(256, ALICE, 1_000_000), "limit"))      # 256 above mintedBelow
     assert m.mint(0, ALICE, 1_000_000) == "applied"
     assert m.c.get("getMintedBelow") == "1|1"
-    unchanged(m, lambda: m.refused(m.cert(256, ALICE, 1_000_000), "limit"))      # still beyond mintedBelow + 256
-    assert m.view(next_deposit=100, clock=clock) == "applied"
     assert m.mint(256, ALICE, 1_000_000) == "applied"                              # 255 above mintedBelow
     assert m.c.get("getMintedBelow") == "1|257"
     unchanged(m, lambda: m.refused(m.cert(257, ALICE, 1_000_000), "limit"))      # 256 above mintedBelow
@@ -55,8 +53,10 @@ def test_mint_window_over_the_view(deploy, clock):
     entries = "\n".join(f"{c.fields}#{c.sigs}" for c in (near, far))
     assert m.c.ok(m.relayer, "mintMany", cm.S(entries)) == "applied\nlimit"
     assert m.c.ok(m.relayer, "mint", *menv.mint_args(last)) == "applied"
+    clock.advance(hours=1)
     assert m.view(next_deposit=1, clock=clock) == "applied"
     assert m.c.ok(m.relayer, "mint", *menv.mint_args(far)) == "applied"            # it was the view
+    clock.advance(hours=1)
     assert m.view(next_deposit=100, clock=clock) == "applied"                      # the view takes ids below 4,196
     over = m.cert(3_856 + 256, ALICE, 1_000_000)
     unchanged(m, lambda: m.refused(over, "limit: window"))                         # mintedBelow + 256 on its own

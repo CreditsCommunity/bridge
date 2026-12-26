@@ -31,6 +31,8 @@ var alarmTexts = func() map[string]string {
 		"Expected before apply. Otherwise check the node wallet and contracts.registry.":                                                                                                                                                    "watch-only",
 		"Add CS or POL.": "cs-low pol-low pause-submitter-funds",
 		"The Polygon RPCs are unreachable or disagree. Check them.": "pause-state-old evm-disagree",
+		"A Polygon RPC no longer has the vault at the start of an hour the relayer did not keep. The next hours are not affected; only providers with older states give that one.":                        "vault-hour-unread",
+		"Critical: a finalized Polygon block changed since the vault was read in it. Check the Polygon RPCs.":                                                                                             "vault-hour-changed",
 		"Two different facts for one key, or something of yours elsewhere differs: that subject is not signed. Check that only one relayer uses these keys, that the store is the newest, and your node.": "cert-conflict",
 		"A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers.": "mint-mismatch mint-differs " +
 			"mint-list-full mint-unreported mint-unverified mint-history-incomplete deposit-gap deposit-invalid order-differs order-missing",

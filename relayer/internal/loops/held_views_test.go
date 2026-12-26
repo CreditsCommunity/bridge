@@ -176,6 +176,8 @@ func TestHeldViewCompared(t *testing.T) {
 				h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
 				must(t, err)
 				e.L.Vault = vaultFailsAt{vault, h.Number.Uint64(), x.vault}
+				// as a relayer that did not keep the hour
+				must(t, e.Store.DeleteReport("vault-hours"))
 			}
 			if x.preDeploy {
 				h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
@@ -186,7 +188,7 @@ func TestHeldViewCompared(t *testing.T) {
 				t.Helper()
 				c.judged(t, e)
 				if e.alarm(loops.AlarmHeldViewDiffers) != differs || e.alarm(loops.AlarmWatchdogUnreadable) != unreadable ||
-					!e.L.WatchdogOK || c.pauseKind() != 0 {
+					e.alarm(loops.AlarmVaultHourUnread) || !e.L.WatchdogOK || c.pauseKind() != 0 {
 					t.Fatal(e.L.Alarms, checksOf(t, e))
 				}
 			}

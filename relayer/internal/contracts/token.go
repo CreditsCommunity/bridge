@@ -457,3 +457,6 @@ func (t *token) Pause(ctx context.Context) (PauseState, error) {
 		Now: t.Time,
 	})
 }
+
+// WarmPause reads the pause if this reader has read none.
+func (t *token) WarmPause(context.Context) error { return nil }

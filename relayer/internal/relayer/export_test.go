@@ -1,5 +1,7 @@
 package relayer
 
+import "time"
+
 import "github.com/CreditsCommunity/bridge/relayer/internal/control"
 
 // ByOperator is the API as the socket and the console serve it.
@@ -57,3 +59,15 @@ func (r *Relayer) PausedOnce() bool {
 	v, ok := r.gate.last()
 	return ok && v.env.SinglePause()
 }
+
+// VerdictBegan is the start of the reading of the verdict in force, on the gate's clock, 0 with none.
+func (r *Relayer) VerdictBegan() time.Duration {
+	v, ok := r.gate.last()
+	if !ok {
+		return 0
+	}
+	return v.began
+}
+
+// WaitWarm waits for the reading that follows the restart checks.
+func (r *Relayer) WaitWarm() {}

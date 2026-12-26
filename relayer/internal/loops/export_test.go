@@ -28,3 +28,14 @@ func (e *Env) Attempt(name string, call func() error) error { return e.attempt(n
 func AbsenceCovers(atMs, nowMs int64) bool { return mintRead{atMs, true}.covers(nowMs) }
 
 var FoldChannel = foldChannel
+
+// SetCheckHook has hook answer for the checks of the watchdog it says it handles.
+func (e *Env) SetCheckHook(hook func(name string) (bool, []Failure, error)) { e.checkHook = hook }
+
+// CheckNames are the checks of the watchdog in their order, those that only alarm marked.
+func CheckNames() (names []string, alarmOnly []bool) {
+	for _, c := range (&wdRun{}).checks() {
+		names, alarmOnly = append(names, c.name), append(alarmOnly, c.alarmOnly)
+	}
+	return names, alarmOnly
+}

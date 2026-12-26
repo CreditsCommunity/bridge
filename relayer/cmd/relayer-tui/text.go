@@ -110,7 +110,7 @@ var criticalAlarms = func() map[string]bool {
 		"false-claim-differs false-claim-unattributed framed-member genesis-differs mint-differs " +
 		"participation-differs pause-polygon-missing pause-submitter-funds payout-differs rebuild-mismatch " +
 		"replay-executor-listener set-grace-key shortfall-void shortfalls step-panic stored-hash unbound-inert " +
-		"unbound-keys uphold-without-record vault-action-unusable vault-view-differs watchdog-blind " +
+		"unbound-keys uphold-without-record vault-action-unusable vault-hour-changed vault-view-differs watchdog-blind " +
 		"watchdog-failure withdrawal-gone") {
 		out[name] = true
 	}

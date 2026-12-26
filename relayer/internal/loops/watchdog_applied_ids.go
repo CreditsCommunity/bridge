@@ -37,6 +37,8 @@ type idsSeen struct {
 	Told uint64 `json:"told,omitempty"`
 	// Bad are the applied ids whose hash is not the source's.
 	Bad map[uint64]badID `json:"bad,omitempty"`
+	// seen are the mismatched ids this run read again.
+	seen map[uint64]bool
 }
 
 type idsStep struct {
@@ -45,11 +47,13 @@ type idsStep struct {
 }
 
 // badID is a mismatch: what was applied and what was issued, hashed together, and the head it was first seen at. Done
-// says that it has stood a confirmation depth: it is not read again and stays in the finding.
+// says that it was read as differing again a confirmation depth later: it is not read again and stays in the finding.
+// Cleared says that the operator accepted it.
 type badID struct {
 	Records [32]byte `json:"records"`
 	Head    int64    `json:"head"`
 	Done    bool     `json:"done,omitempty"`
+	Cleared bool     `json:"cleared,omitempty"`
 }
 
 // digest names exactly the mismatches of s; zero with none.
@@ -237,7 +241,7 @@ func (r *wdRun) compareIDs(ctx context.Context, channel string) error {
 	if s.Above == nil {
 		s.Above, s.Bad = map[uint64]int64{}, orMap(s.Bad)
 	}
-	s.Bad = orMap(s.Bad)
+	s.Bad, s.seen = orMap(s.Bad), map[uint64]bool{}
 	depth, head := e.Cfg.ProofDepth(), r.h.Head
 	s.rewind(head, r.h.LastUncertain, depth)
 	count := end.Counter
@@ -306,6 +310,7 @@ func (r *wdRun) compareIDs(ctx context.Context, channel string) error {
 			if old, had := s.Bad[id]; !had || old.Records != records {
 				s.Bad[id] = badID{Records: records, Head: head}
 			}
+			s.seen[id] = true
 		}
 		if _, settled := s.Above[id]; !settled && open == 0 {
 			open = id + 1

@@ -50,13 +50,33 @@ const (
 // The numbers of the three channels in `relayer ctl accept-incident applied-differs <n>`.
 var appliedChannels = map[string]uint64{"mintOrders": 1, "credits": 2, "payouts": 3}
 
-// appliedBad is a difference found on a channel: the target's sum less the expected one. It is confirmed once it has
-// stood a confirmation depth; only then can the operator accept it.
+// appliedBad is what was found on a channel: the target's sum less the expected one, and the mismatched ids. A
+// difference is believed only in a run that sees the same one again a confirmation depth after its first sight; an id
+// likewise (badID).
 type appliedBad struct {
 	Diff [32]byte `json:"diff"`
+	// Head is the first sight of this Diff, and Deep that it was seen again at depth.
+	Head int64 `json:"head,omitempty"`
+	Deep bool  `json:"deep,omitempty"`
+	// Stood says that a difference has been believed and the channel has differed ever since, unaccepted: it stays
+	// failed while another value of it waits.
+	Stood bool `json:"stood,omitempty"`
+	// Cleared is the difference the operator accepted.
+	Cleared [32]byte `json:"cleared"`
 	// Records names the mismatches of ids (idsSeen.digest).
-	Records   [32]byte `json:"records"`
-	Confirmed bool     `json:"confirmed,omitempty"`
+	Records [32]byte `json:"records"`
+	// Confirmed says that all of the finding is at depth: only then can the operator accept it.
+	Confirmed bool `json:"confirmed,omitempty"`
+	// Said is the failure's words of the last run that judged it.
+	Said string `json:"said,omitempty"`
+}
+
+// setsBad is a difference between the copies of the signer set: its words, hashed, and as appliedBad.
+type setsBad struct {
+	Diff [32]byte          `json:"diff"`
+	Head int64             `json:"head,omitempty"`
+	Deep bool              `json:"deep,omitempty"`
+	Said map[string]string `json:"said,omitempty"`
 }
 
 // dueTerm is the term of a Payout part Rewards showed and Exchange had not received, for when Rewards no longer
@@ -182,16 +202,9 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 	e := r.e
 	var errs []error
 	found := map[string]string{}
-	verdict := func(key string, details map[string]string) bool {
-		out, err := r.verdictAt(appliedCheck+"/"+key, true, details)
-		errs = append(errs, err)
-		if len(out) == 0 {
-			return false
-		}
-		for k, v := range details {
-			found[k] = v
-		}
-		return true
+	kept, err := loadIncidents(e.Store)
+	if err != nil {
+		return nil, err
 	}
 	// Exchange is read before Token, Token before Mint, Exchange before Rewards: each target before its source
 	for _, c := range []struct {
@@ -215,53 +228,123 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 		}
 		n := appliedChannels[c.name]
-		was, ids := r.l.Applied[n], r.l.Ids[c.name]
-		x := appliedBad{Diff: was.Diff, Records: ids.digest()}
+		x, ids := r.l.Applied[n], r.l.Ids[c.name]
 		if got.judged {
-			x.Diff = got.diff
+			if got.diff != x.Diff {
+				x.Diff, x.Head, x.Deep = got.diff, r.h.Head, false
+			}
+			switch {
+			case x.Diff == ([32]byte{}):
+				x.Head, x.Deep, x.Stood, x.Cleared = 0, false, false, [32]byte{}
+			case !x.Deep:
+				x.Head, x.Deep = r.seenAgain(x.Head)
+			}
 		}
-		var details map[string]string
+		x.Records = ids.digest()
 		if x.Diff == ([32]byte{}) && x.Records == ([32]byte{}) {
-			if !got.judged {
-				continue
+			if got.judged {
+				delete(r.l.Applied, n)
+				r.l.Agreed[c.name] = got.count
 			}
-			delete(r.l.Applied, n)
-			r.l.Agreed[c.name] = got.count
-		} else {
-			x.Confirmed = was.Confirmed && was.Diff == x.Diff && was.Records == x.Records
-			r.l.Applied[n] = x
-			if !r.accepted(appliedCheck)[n] {
-				said := fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s", n, got.count, got.issued,
-					hexHash(x.Diff), got.applied)
-				if x.Records != ([32]byte{}) {
-					said += "; ids that differ " + idRanges(sortedKeys(ids.Bad))
-				}
-				details = map[string]string{c.name: said}
-			}
+			continue
 		}
-		if verdict(c.name, details) {
-			x.Confirmed = true
-			r.l.Applied[n] = x
-			if ids != nil {
-				for id, b := range ids.Bad {
-					b.Done = true
+		allDone := true
+		if ids != nil {
+			for id, b := range ids.Bad {
+				if !b.Done && ids.seen[id] {
+					b.Head, b.Done = r.seenAgain(b.Head)
 					ids.Bad[id] = b
 				}
+				allDone = allDone && b.Done
 			}
 		}
+		x.Confirmed = (x.Diff == ([32]byte{}) || x.Deep) && allDone
+		r.l.Applied[n] = x
+
+		accepted := r.accepted(appliedCheck)[n]
+		_, stands := kept.Accepted[incidentKey(appliedCheck, n)]
+		switch {
+		case accepted:
+			x.Cleared, x.Stood = x.Diff, false
+		case !stands:
+			x.Cleared = [32]byte{}
+		}
+		differs := x.Diff != ([32]byte{}) && x.Diff != x.Cleared
+		fails := differs && (x.Deep || x.Stood)
+		waits := differs && !fails
+		x.Stood = x.Stood || differs && x.Deep
+		if ids != nil {
+			for id, b := range ids.Bad {
+				switch {
+				case accepted:
+					b.Cleared = true
+				case !stands:
+					b.Cleared = false
+				}
+				ids.Bad[id] = b
+				fails = fails || b.Done && !b.Cleared
+				waits = waits || !b.Done && !b.Cleared
+			}
+		}
+		if got.judged || x.Said == "" {
+			x.Said = fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s", n, got.count, got.issued,
+				hexHash(x.Diff), got.applied)
+			if x.Records != ([32]byte{}) {
+				x.Said += "; ids that differ " + idRanges(sortedKeys(ids.Bad))
+			}
+		}
+		r.l.Applied[n] = x
+		switch {
+		case accepted:
+		case fails:
+			found[c.name] = x.Said
+		case waits:
+			errs = append(errs, fmt.Errorf("%w: %s/%s is not yet at depth", errNotYet, appliedCheck, c.name))
+		}
 	}
-	details, err := r.comparedSets(ctx)
+	sets, err := r.comparedSets(ctx)
 	if err != nil {
 		errs = append(errs, err)
 	}
-	if err == nil || details != nil {
-		verdict("sets", details)
+	// seen only in a run that read copies which differ, or all of them
+	switch {
+	case sets != nil:
+		var words []byte
+		for _, k := range sortedKeys(sets) {
+			words = fmt.Appendf(words, "%s=%s;", k, sets[k])
+		}
+		x := r.l.AppliedSets
+		if h := [32]byte(crypto.Keccak256(words)); h != x.Diff {
+			x = setsBad{Diff: h, Head: r.h.Head}
+		}
+		if !x.Deep {
+			x.Head, x.Deep = r.seenAgain(x.Head)
+		}
+		x.Said = sets
+		r.l.AppliedSets = x
+	case err == nil:
+		r.l.AppliedSets = setsBad{}
+	}
+	switch x := r.l.AppliedSets; {
+	case x.Deep:
+		maps.Copy(found, x.Said)
+	case x.Diff != ([32]byte{}):
+		errs = append(errs, fmt.Errorf("%w: %s/sets is not yet at depth", errNotYet, appliedCheck))
 	}
 	var out []Failure
 	if len(found) > 0 {
 		out = []Failure{{Check: appliedCheck, Critical: true, Details: found}}
 	}
 	return out, errors.Join(errs...)
+}
+
+// seenAgain says whether what was first seen at head first, and is seen now, has stood a confirmation depth; a first
+// sight that a replaced block reaches starts again.
+func (r *wdRun) seenAgain(first int64) (int64, bool) {
+	if first <= r.h.LastUncertain || first > r.h.Head {
+		return r.h.Head, false
+	}
+	return first, r.h.Head-first >= r.e.Cfg.Credits.Confirmations
 }
 
 // comparedSets says which copies hold other members than one another at the same nonce; nil when none.
@@ -619,6 +702,10 @@ const payoutsOver = 4
 // Exchange applied that Rewards never issued; fewer is a part this relayer never saw, which only alarms.
 func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 	r.dropPayoutTerms()
+	// parts set aside are told of until the operator has accepted exactly how many and what sum
+	if base := r.l.PayoutsBase; base.Count > 0 && !r.accepted(AlarmPayoutsUnverified)[1] {
+		r.e.alarm(AlarmPayoutsUnverified, "setAside", true, "parts", base.Count, "sum", hexHash(base.Sum))
+	}
 	for try := range appliedTries {
 		dst, src, err := r.bothEnds(ctx, "payouts", cert.TargetExchange, cert.TargetRewards, try > 0)
 		if err != nil {
@@ -628,6 +715,11 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 		if dst.Counter == src.Counter {
 			out.diff = less(dst.Acc, src.Acc)
 			return out, nil
+		}
+		// without the clock of the epochs the parts on their way are not known: nothing is judged or kept
+		if _, _, _, ok := r.e.rewardsClock(); !ok {
+			r.e.alarm(AlarmPayoutsUnverified)
+			return compared{}, nil
 		}
 		waiting, err := r.payoutsWaiting(ctx)
 		if err != nil {
@@ -641,6 +733,11 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 			return compared{}, err
 		}
 		out.issued = src.Counter
+		if dst.Counter+uint64(len(waiting))+r.l.PayoutsBase.Count < src.Counter {
+			if err := r.payoutsSigned(ctx, waiting); err != nil {
+				return compared{}, err
+			}
+		}
 		expected := less(src.Acc, r.l.PayoutsBase.Sum)
 		known := dst.Counter + uint64(len(waiting)) + r.l.PayoutsBase.Count
 		for _, term := range waiting {
@@ -672,7 +769,7 @@ func (r *wdRun) payoutsUnknown(count uint64, sum [32]byte) {
 		r.l.PayoutsGap = payoutsGap{count, sum, epoch}
 	case ok && epoch >= gap.Epoch+payoutsOver:
 		r.l.PayoutsBase = gap
-		r.e.alarm(AlarmPayoutsUnverified, "parts", count, "setAside", true)
+		r.e.alarm(AlarmPayoutsUnverified, "setAside", true, "parts", count, "sum", hexHash(sum))
 		return
 	}
 	r.e.alarm(AlarmPayoutsUnverified)
@@ -739,7 +836,7 @@ func (r *wdRun) payoutsShown(ctx context.Context) (map[string][32]byte, error) {
 // payoutsWaiting gives the terms of the parts Exchange certainly has not received: as Rewards shows them now, else as
 // kept. A part Exchange received leaves; of an epoch Exchange closed it says only how many parts it had.
 func (r *wdRun) payoutsWaiting(ctx context.Context) (map[string][32]byte, error) {
-	e, due := r.e, r.l.PayoutsDue
+	due := r.l.PayoutsDue
 	shown, err := r.payoutsShown(ctx)
 	if err != nil {
 		return nil, err
@@ -755,6 +852,12 @@ func (r *wdRun) payoutsWaiting(ctx context.Context) (map[string][32]byte, error)
 		}
 		terms[key] = x.Term
 	}
+	return r.notReceived(ctx, terms)
+}
+
+// notReceived are those of terms, by part, that Exchange certainly has not received; the others leave the kept ones.
+func (r *wdRun) notReceived(ctx context.Context, terms map[string][32]byte) (map[string][32]byte, error) {
+	e, due := r.e, r.l.PayoutsDue
 	out := map[string][32]byte{}
 	for all := sortedKeys(terms); len(all) > 0; {
 		keys := all[:min(len(all), contracts.MaxKeys)]
@@ -789,4 +892,35 @@ func (r *wdRun) payoutsWaiting(ctx context.Context) (map[string][32]byte, error)
 		}
 	}
 	return out, nil
+}
+
+// payoutsSigned adds to waiting the parts of the epochs Exchange may still hold open that this relayer signed a
+// certificate for and has no term of: it signed what Rewards showed at depth.
+func (r *wdRun) payoutsSigned(ctx context.Context, waiting map[string][32]byte) error {
+	e := r.e
+	_, _, cur, _ := e.rewardsClock()
+	signed := map[string][32]byte{}
+	for back := uint64(1); back <= payoutsOver && back <= cur; back++ {
+		for n := range rwPartWallets {
+			key := dec(cur-back) + ":" + strconv.Itoa(n)
+			if _, ok := waiting[key]; ok {
+				continue
+			}
+			rec, ok, err := e.signed(cert.Payout, key)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			f, err := cert.Parse(rec.Type, rec.Fields, rec.Payload)
+			if err != nil {
+				return fmt.Errorf("payout %s: %w", key, err)
+			}
+			signed[key] = term("payouts", f.Key(), f.StructHash(e.bridge()))
+		}
+	}
+	more, err := r.notReceived(ctx, signed)
+	maps.Copy(waiting, more)
+	return err
 }

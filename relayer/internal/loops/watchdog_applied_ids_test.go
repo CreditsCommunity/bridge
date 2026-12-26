@@ -445,20 +445,29 @@ func TestOnlyADifferenceSeenAgainIsConfirmed(t *testing.T) {
 	}
 }
 
-// A difference that changes starts its wait again.
+// A difference that changes starts its wait again: two false parts, a channel with no ids to name.
 func TestAnotherDifferenceWaitsItsOwnDepth(t *testing.T) {
 	t.Parallel()
-	c, e, _ := tapped(t)
-	c.falseOrder(t)
-	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+	c, e := started(t)
+	advanceTo(t, c.W, 1, 20*time.Minute)
+	c.jump(t, 20*time.Second)
+	part := func(n uint32) {
+		f, err := cert.NewPayout(0, n, []cert.Share{{Wallet: user(9), Ppb: 500_000_000}})
+		must(t, err)
+		if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
+			t.Fatal(err, c.W.LastRefusal())
+		}
+	}
+	part(0)
+	if w := c.clocked(t, e, 1); w.seen[appliedFailure] {
 		t.Fatal(w.seen)
 	}
 	deepen(c.W)
-	c.falseOrder(t)
-	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+	part(1)
+	if w := c.clocked(t, e, 1); w.seen[appliedFailure] {
 		t.Fatal("confirmed on the wait of another difference", w.seen)
 	}
-	if w := c.honest(t, e, 4); !w.seen[appliedFailure] {
+	if w := c.clocked(t, e, 4); !w.seen[appliedFailure] {
 		t.Fatal(w.seen, w.err)
 	}
 }

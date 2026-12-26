@@ -3056,10 +3056,15 @@ first), so a restart never repeats an action with different data.
   a failure: the reads are made again, three times, after which the run is not complete. More `payouts` parts on their
   way than the two counts allow is a difference (Exchange applied a part that was never issued). Fewer, because this
   relayer never saw a part, is the alarm `payouts-unverified` and no failure; once the same parts have been missing
-  for four epochs none of them can be received any more (§5.7.4), and what the ends differ by is set aside, said once,
-  so that everything after it is judged. In the copies of the signer set, those
-  at the same nonce have the same members. A difference is believed one confirmation depth after the first sight and
-  until then the run is not complete. It is an accumulator of sums: colluders who choose many records together can
+  for four epochs none of them can be received any more (§5.7.4), and what the ends differ by is set aside, so that
+  everything after it is judged; `payouts-unverified` then stays, with the number of parts and their sum, until the
+  operator accepts exactly those. **What a set-aside gap can hide:** false parts applied before it was set aside, among
+  parts the relayer never saw (their number is the gap's, their sum is not the parts'); only the operator's own check of
+  that number and sum against Rewards can tell. A run without the clock of the epochs judges and keeps nothing of the
+  parts on their way. In the copies of the signer set, those at the same nonce have the same members. A difference is
+  believed only in a run that sees the same difference again one confirmation depth after its first sight (an id
+  likewise, each by its own first sight); until then, and in runs that cannot read it, the run is not complete, and a
+  difference already believed stays failed. It is an accumulator of sums: colluders who choose many records together can
   forge it, and it does not say which record is false, so on `mintOrders` and `credits` **the ids are compared one by
   one** beside it: for every id applied and still held by `getApplied` of Token or Exchange
   ([§7.11](#711-channel-checksums)) the hash must be that of what the source issued under the id, read from the source

@@ -117,6 +117,8 @@ type wdLedger struct {
 	PayoutsBase payoutsGap `json:"payoutsBase"`
 	// Ids is the comparison id by id of each channel (watchdog_applied_ids.go).
 	Ids map[string]*idsSeen `json:"ids,omitempty"`
+	// AppliedSets is a difference between the copies of the signer set.
+	AppliedSets setsBad `json:"appliedSets"`
 
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record

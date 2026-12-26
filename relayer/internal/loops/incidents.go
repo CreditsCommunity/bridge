@@ -47,6 +47,14 @@ var acceptable = map[string]acceptedCheck{
 	"unknown-claim":       claimFindings,
 	// the id is the channel's number
 	"applied-differs": appliedFindings,
+	// payout parts never seen and set aside; the id is 1
+	AlarmPayoutsUnverified: func(l *wdLedger) map[uint64]finding {
+		out := map[uint64]finding{}
+		if x := l.PayoutsBase; x.Count > 0 {
+			out[1] = finding{values: map[string]string{"parts": dec(x.Count), "sum": hexHash(x.Sum)}}
+		}
+		return out
+	},
 	// the id is the first of the range
 	"debit-record-differs": debitFindings,
 }

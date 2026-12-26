@@ -167,7 +167,31 @@ func TestFalsePayoutPart(t *testing.T) {
 	if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
 		t.Fatalf("relay: %v (%s)", err, c.W.LastRefusal())
 	}
-	c.wantDiffers(t, e)
+	if w := c.clocked(t, e, 8); !w.seen[appliedFailure] || e.L.WatchdogOK {
+		t.Fatal("no failure:", w.seen, w.err)
+	}
+	e.restart()
+	if w := c.clocked(t, e, 8); !w.seen[appliedFailure] || e.L.WatchdogOK {
+		t.Fatal("after a restart:", w.seen, w.err)
+	}
+}
+
+// clocked is honest with the clock of the epochs, which the genesis command gives and without which payouts are not
+// judged.
+func (c *cluster) clocked(t *testing.T, e *env, n int) runOutcome {
+	t.Helper()
+	w := runOutcome{seen: map[string]bool{}}
+	for range n {
+		c.jump(t, 20*time.Second)
+		must(t, e.L.Refresh(ctx))
+		e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, e.W))}
+		w.found, w.err = loops.RunWatchdog(ctx, e.L)
+		for _, x := range w.found {
+			w.seen["FAILURE "+x.Check] = true
+		}
+		e.L.WatchdogOK = w.err == nil && len(w.found) == 0
+	}
+	return w
 }
 
 // One copy takes, at the nonce the others are at, a set with another member.

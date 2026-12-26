@@ -22,6 +22,9 @@ const (
 	ForOperator
 	// ForBootstrap is what the first wave signs, which has no watchdog.
 	ForBootstrap
+	// ForRelease is a raise of the vault's cap or a migration, which let USDC leave: the watchdog must have passed
+	// and no suspicion of a false signature be open.
+	ForRelease
 )
 
 // PurposeSigner is a Signer that is told what a signature is for.

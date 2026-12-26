@@ -452,8 +452,12 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 			continue
 		}
 		chosen = m
-		if lowering {
+		switch {
+		case lowering:
 			purpose = ForLowering
+		case kind == "cap" || kind == "migration":
+			// the gate asks of every verdict what is asked above of the step's own values
+			purpose = ForRelease
 		}
 		break
 	}

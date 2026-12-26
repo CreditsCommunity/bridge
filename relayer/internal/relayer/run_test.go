@@ -98,12 +98,18 @@ func slowly(d time.Duration) *atomic.Pointer[func()] {
 // until moves the time on, with cycles of the other relayers, until done says so.
 func (l *together) until(t *testing.T, what string, done func() bool) {
 	t.Helper()
+	l.wait(t, what, l.g.Nodes[1:], done)
+}
+
+// wait is until with the cycles of others only.
+func (l *together) wait(t *testing.T, what string, others []*node, done func() bool) {
+	t.Helper()
 	for end := time.Now().Add(3 * time.Minute); !done(); {
 		if time.Now().After(end) {
 			t.Fatal("never:", what, l.x.r.Alarms(), l.g.Nodes[1].r.Alarms())
 		}
 		l.g.W.Advance(time.Second)
-		for _, x := range l.g.Nodes[1:] {
+		for _, x := range others {
 			x.cycle(t)
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -197,8 +203,10 @@ func TestTheThreeLoopsAndAFailingWatchdog(t *testing.T) {
 	second := l.g.W.Deposit(user(1), 100_000_000, 0)
 	burn, err := l.g.W.BurnForEvm(user(1), 10_000_000, to)
 	must(t, err)
+	// from here on the others stand still: their two signatures would take the burn to Custody, and then the first has
+	// nothing left to certify
 	l.bad.Store(true)
-	l.until(t, "the failure", func() bool { return !l.x.r.Verdict() })
+	l.wait(t, "the failure", nil, func() bool { return !l.x.r.Verdict() })
 	// all signed up to here was signed before the failure or is allowed; the verdict is gone and the next one fails
 	signed := func() map[string]bool {
 		out := map[string]bool{}
@@ -213,7 +221,7 @@ func TestTheThreeLoopsAndAFailingWatchdog(t *testing.T) {
 	}
 	before := signed()
 	// the Burn is allowed, and says that the lane still runs
-	l.until(t, "the burn certified", func() bool {
+	l.wait(t, "the burn certified", nil, func() bool {
 		return before["Burn/"+strconv.FormatUint(burn, 10)] || signed()["Burn/"+strconv.FormatUint(burn, 10)]
 	})
 	for range 60 {

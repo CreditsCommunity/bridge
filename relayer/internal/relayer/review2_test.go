@@ -2,6 +2,9 @@ package relayer_test
 
 import (
 	"context"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+	"github.com/ethereum/go-ethereum/common"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -212,5 +215,99 @@ func TestTheGuardsOwnReadingDoesNotVoidItsRun(t *testing.T) {
 	l.guard(t)
 	if !l.x.r.Verdict() {
 		t.Fatal("no verdict from the run that saw the head go back", l.x.r.Alarms())
+	}
+}
+
+// midStep runs hook between the simulation of a queue payment and its sending, as the guard does beside a step.
+type midStep struct {
+	evm.Submitter
+	payer evm.QueuePayer
+	hook  *atomic.Pointer[func()]
+}
+
+func (m midStep) SimulateQueued(ctx context.Context, call evm.QueueCall) (uint64, error) {
+	paid, err := m.payer.SimulateQueued(ctx, call)
+	if f := m.hook.Load(); f != nil && paid > 0 {
+		(*f)()
+	}
+	return paid, err
+}
+
+func (m midStep) SubmitQueued(ctx context.Context, call evm.QueueCall) (common.Hash, error) {
+	return m.payer.SubmitQueued(ctx, call)
+}
+
+// A verdict dropped in the middle of a step, although one that passes came after it, stops the step's payment; an
+// ordinary newer verdict does not (spec 7.5).
+func TestAPaymentAndAVerdictThatBrokeInMidStep(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Relayers: 3, Founders: 3, DailyCap: 2_000_000_000}, 3)
+	to := common.Address{19: 7}
+	g.W.Deposit(user(1), 10_000_000_000, 0)
+	g.jump(t, 30*time.Second)
+	g.run(t, 8)
+	var ids []uint64
+	for _, amount := range []units.CsUSDC{1_500_000_000, 600_000_000} {
+		id, err := g.W.BurnForEvm(user(1), amount, to)
+		must(t, err)
+		ids = append(ids, id)
+	}
+	g.jump(t, 30*time.Second)
+	g.run(t, 8)
+	pay(t, g, ids[0])
+	pay(t, g, ids[1]) // over the day's cap: queued
+	queued := ids[1]
+	if g.W.Paid(queued) {
+		t.Fatal("not queued")
+	}
+	g.jump(t, 25*time.Hour)
+	x := g.Nodes[0]
+	var odd atomic.Int32
+	var hook atomic.Pointer[func()]
+	x.change = func(d *relayer.Deps) {
+		d.Chain = oddChain{d.Chain, &odd, nil}
+		d.Submitter = midStep{d.Submitter, d.Submitter.(evm.QueuePayer), &hook}
+		d.Cfg.Polygon.QueuePayments, d.Cfg.Polygon.QueueMinUSDC, d.Cfg.Polygon.MinSubmitterPOL = true, "0.1", "2"
+	}
+	x.restart(t)
+	must(t, x.r.Recover(ctx))
+	var reached int
+	rounds := func(f func()) {
+		hook.Store(&f)
+		for range 10 {
+			if g.W.Paid(queued) {
+				return
+			}
+			must(t, x.r.GuardRun(ctx))
+			must(t, x.r.LaneRun(ctx))
+			must(t, x.r.SlowRun(ctx))
+			x.r.Settle()
+			g.jump(t, 31*time.Second)
+		}
+	}
+	rounds(func() {
+		reached++
+		odd.Store(1) // the head went back: the verdict is dropped, and one that passes follows
+		must(t, x.r.GuardRun(ctx))
+		odd.Store(0)
+		must(t, x.r.GuardRun(ctx))
+		if !x.r.Verdict() || !x.r.InForceSafe() {
+			t.Error("no verdict that passed after the drop", x.r.Alarms())
+		}
+	})
+	if reached == 0 {
+		t.Fatal("no payment was about to be sent", x.r.Alarms())
+	}
+	if g.W.Paid(queued) {
+		t.Fatal("sent after a verdict was dropped in mid-step")
+	}
+	reached = 0
+	g.jump(t, time.Hour) // the wait of the entry
+	rounds(func() {
+		reached++
+		must(t, x.r.GuardRun(ctx))
+	})
+	if reached == 0 || !g.W.Paid(queued) {
+		t.Fatal("not sent under an ordinary newer verdict", reached, x.r.Alarms())
 	}
 }

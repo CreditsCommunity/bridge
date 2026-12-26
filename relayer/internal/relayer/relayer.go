@@ -440,7 +440,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Pauser: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Current: r.current, Reads: r.pauseReads, Run: r.base,
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Current: r.currentOf(0), Reads: r.pauseReads, Run: r.base,
 		Sends: r.pauseSends, Rewinds: &r.rewinds, DeployWarned: &r.deployWarned, Genesis: &r.genesis,
 		IndexUnread: r.indexUnread,
 	}
@@ -628,6 +628,7 @@ func (r *Relayer) ControlEnv() *loops.Env {
 // adopt takes into e the values of from, and signs under the verdict id.
 func (r *Relayer) adopt(e, from *loops.Env, id uint64) {
 	e.Adopt(from)
+	e.Current = r.currentOf(id)
 	// nil stays nil: a watch-only relayer signs nothing
 	if e.Signer != nil {
 		e.Signer = envSigner{r: r, e: e, id: id}
@@ -676,6 +677,23 @@ func (r *Relayer) current() (*loops.Env, bool) {
 		return nil, false
 	}
 	return v.env, true
+}
+
+// currentOf is what a step that began with verdict id asks right before USDC is sent: the values of the verdict in
+// force, or none when since its own one was revoked or dropped, or the one in force was read on a node not in sync
+// (spec 7.5).
+func (r *Relayer) currentOf(id uint64) func() (*loops.Env, bool) {
+	broke, held := r.gate.brokeAt(id)
+	return func() (*loops.Env, bool) {
+		if !held {
+			return nil, false
+		}
+		v, ok := r.gate.currentSince(broke)
+		if !ok {
+			return nil, false
+		}
+		return v.env, true
+	}
 }
 
 // Pipeline is the relayer's signature pipeline.

@@ -90,6 +90,27 @@ func TestAnEarlierVerdictIsSignedUnder(t *testing.T) {
 			}
 		})
 	}
+	// a raise of the cap and a migration let USDC leave: no suspicion may be open, in either verdict; Token's pause
+	// and a mismatch of Mint hold back no vault message
+	for name, c := range map[string]struct {
+		own, newer func(*loops.Env)
+		want       bool
+	}{
+		"release, a newer one passed":     {nil, nil, true},
+		"release, newer with a suspicion": {nil, holdBack["suspicion"], false},
+		"release, own with a suspicion":   {holdBack["suspicion"], nil, false},
+		"release, newer with full pause":  {nil, holdBack["full pause"], true},
+		"release, newer with a mismatch":  {nil, holdBack["mint mismatch"], true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBench()
+			own := b.publish(t, true, c.own)
+			b.publish(t, true, c.newer)
+			if got := b.signs(own, b.r.allows(loops.ForRelease)); got != c.want {
+				t.Error("signed", got)
+			}
+		})
+	}
 	t.Run("its own at 61 s, the newer one published before that", func(t *testing.T) {
 		b := newBench()
 		own := b.publish(t, true, nil)
@@ -125,7 +146,7 @@ func TestWhatIsSignedUnderAFailedVerdict(t *testing.T) {
 	id := b.publish(t, false, nil)
 	for p, want := range map[loops.Purpose]bool{loops.ForNothing: false, loops.ForClaim: false,
 		loops.ForSignerSet: true, loops.ForLowering: true, loops.ForWitness: true, loops.ForOperator: true,
-		loops.ForBootstrap: false} {
+		loops.ForBootstrap: false, loops.ForRelease: false} {
 		if got := b.signs(id, b.r.allows(p)); got != want {
 			t.Errorf("purpose %d: %v, want %v", p, got, want)
 		}
@@ -144,5 +165,35 @@ func TestWhatIsSignedUnderAFailedVerdict(t *testing.T) {
 	b.r.firstWave = true
 	if !b.signs(id, b.r.allows(loops.ForBootstrap)) {
 		t.Error("the first wave signs nothing")
+	}
+}
+
+// What a step asks before it sends USDC is the verdict in force, or none when since the verdict it began with one was
+// revoked or dropped, or when the one in force was read on a node not in sync (spec 7.5).
+func TestCurrentOfAStep(t *testing.T) {
+	t.Parallel()
+	synced := func(e *loops.Env) { e.Health.Synced = true }
+	for name, c := range map[string]struct {
+		after func(t *testing.T, b *bench)
+		want  bool
+	}{
+		"the same one":    {func(*testing.T, *bench) {}, true},
+		"a newer one":     {func(t *testing.T, b *bench) { b.publish(t, true, synced) }, true},
+		"revoked, again":  {func(t *testing.T, b *bench) { b.r.gate.revoke("test"); b.publish(t, true, synced) }, false},
+		"dropped, again":  {func(t *testing.T, b *bench) { b.r.gate.drop(); b.publish(t, true, synced) }, false},
+		"not in sync":     {func(t *testing.T, b *bench) { b.publish(t, true, nil) }, false},
+		"older than 60 s": {func(_ *testing.T, b *bench) { b.now = 61 * time.Second }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			b := newBench()
+			own := b.publish(t, true, synced)
+			step := &loops.Env{}
+			b.r.adopt(step, &loops.Env{}, own)
+			c.after(t, b)
+			if _, ok := step.Current(); ok != c.want {
+				t.Error("in force", ok)
+			}
+		})
 	}
 }

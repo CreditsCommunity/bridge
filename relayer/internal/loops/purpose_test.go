@@ -2,10 +2,13 @@ package loops_test
 
 import (
 	"context"
+	"github.com/ethereum/go-ethereum/common"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/mr-tron/base58"
 
@@ -79,5 +82,54 @@ func TestAClaimIsAskedForAsAClaim(t *testing.T) {
 	must(t, a.L.Republish(ctx, id))
 	if len(asked) != 1 || asked[0] != loops.ForClaim {
 		t.Fatal("Republish asked for", asked)
+	}
+}
+
+// A raise of the cap and a migration let USDC leave the vault: they are asked for as such; a cut as lowering, gas
+// parameters as neither (spec 7.5).
+func TestWhatAVaultMessageIsAskedForAs(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		govern func(t *testing.T, c *cluster)
+		want   loops.Purpose
+	}{
+		"a raise of the cap": {func(t *testing.T, c *cluster) {
+			v := c.vaultValues(t)
+			c.govern(t, "cap", "", capValue(v.Cap/2, v.DailyCap/2))
+			c.update(t)
+			c.submitRounds(t)
+			v = c.vaultValues(t)
+			c.govern(t, "cap", "", capValue(v.Cap+v.Cap/10, v.DailyCap))
+		}, loops.ForRelease},
+		"a cut of the cap": {func(t *testing.T, c *cluster) {
+			v := c.vaultValues(t)
+			c.govern(t, "cap", "", capValue(v.Cap/2, v.DailyCap/2))
+		}, loops.ForLowering},
+		"a migration": {func(t *testing.T, c *cluster) {
+			c.govern(t, "block", "", "")
+			c.decide(t)
+			c.jump(t, time.Minute)
+			c.applyActions(t)
+			target := common.HexToAddress("0xaa")
+			c.W.SetCode(target, true)
+			key := [32]byte{31: 5}
+			c.govern(t, "migration", base58.Encode(key[:]), target.Hex())
+		}, loops.ForRelease},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cl := newCluster(t, 3)
+			cl.fund()
+			c.govern(t, cl)
+			cl.W.AdvanceCreditsBlocks(40)
+			e := cl.Envs[0]
+			e.refresh(t)
+			var asked []loops.Purpose
+			e.purposes = func(p loops.Purpose) { asked = append(asked, p) }
+			must(t, loops.UpdatesStep(ctx, e.L))
+			if !slices.Contains(asked, c.want) {
+				t.Fatal("asked", asked, e.L.Alarms)
+			}
+		})
 	}
 }

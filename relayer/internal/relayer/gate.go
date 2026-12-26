@@ -153,6 +153,28 @@ func (g *gate) current() (*verdict, bool) {
 	return g.cur, true
 }
 
+// brokeAt is the count of revocations and drops that verdict id was published at; false: it is not held.
+func (g *gate) brokeAt(id uint64) (uint64, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	i := slices.IndexFunc(g.recent, func(v *verdict) bool { return v.id == id })
+	if i < 0 {
+		return 0, false
+	}
+	return g.recent[i].broke, true
+}
+
+// currentSince is current, and none when something was revoked or dropped since the count broke, or when the verdict
+// in force was read on a node not in sync.
+func (g *gate) currentSince(broke uint64) (*verdict, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.cur == nil || !g.fresh(g.cur) || g.broke != broke || !g.cur.env.Health.Synced {
+		return nil, false
+	}
+	return g.cur, true
+}
+
 // sign runs f under the read lock, only if the verdict id may still be signed under and allows says so of it and of
 // the one in force. A step may finish under the verdict it began with after a newer one was published: while that
 // verdict is at most verdictLife old, nothing was revoked or dropped since, and none published since allows less.
@@ -199,6 +221,8 @@ func (r *Relayer) allows(p loops.Purpose) func(*verdict) bool {
 		switch p {
 		case loops.ForClaim:
 			return v.ok && v.env.ReleaseAllowed()
+		case loops.ForRelease:
+			return v.ok && !v.env.SuspicionOpen()
 		case loops.ForSignerSet, loops.ForLowering, loops.ForWitness, loops.ForOperator:
 			return true
 		case loops.ForBootstrap:

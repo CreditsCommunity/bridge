@@ -54,6 +54,9 @@ func (e *Env) mayRelease() bool {
 	return deep && e.ReleaseAllowed()
 }
 
+// SuspicionOpen says that a comparison with Polygon is open: what lets USDC leave the vault waits (spec 7.5).
+func (e *Env) SuspicionOpen() bool { return e.openSuspicion }
+
 // ReleaseAllowed is the part of it the verdict says: the watchdog passed, no suspicion is open, Token is not fully
 // paused and Mint is not in mismatch.
 func (e *Env) ReleaseAllowed() bool {

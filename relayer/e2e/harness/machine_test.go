@@ -32,6 +32,21 @@ func TestByDefaultTheHarnessNodeGetsNoReader(t *testing.T) {
 	}
 }
 
+// The runner's figures: three relayers with an executor each took 5 GB, a read executor 0.7 GB beside its heap.
+func TestThePreflightCountsWhatAnExecutorTakesBesideItsHeap(t *testing.T) {
+	for relayers, heap := range map[int]int{3: 384, 7: 256} {
+		if err := preflight(relayers, heap, 15000); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := preflight(3, 384, 4500); err == nil {
+		t.Error("three fit in 4.5 GB")
+	}
+	if err := preflight(14, 256, 15000); err == nil {
+		t.Error("fourteen fit on the runner")
+	}
+}
+
 func TestARunThatWouldSwapIsRefusedByName(t *testing.T) {
 	if err := preflight(7, 256, 15000); err != nil {
 		t.Fatal("the runner's 16 GB hold seven:", err)
@@ -67,6 +82,8 @@ func TestProcessesAreGroupedByWhatTheyAre(t *testing.T) {
 		{[]string{"/b/relayer", "run", "-config", "c"}, "other", "relayers"},
 		{[]string{"/b/relayer-unadmitted", "run", "-config", "c"}, "other", "relayers"},
 		{[]string{"sudo", "-n", "-u", "relayer1", "env", "A=1", "/b/relayer", "run"}, "harness", "other"},
+		// an operator's command replays too: its executor is a replay executor
+		{[]string{"/b/relayer", "genesis-sign", "-config", "c"}, "other", "relayers"},
 		{java, "relayers", "replayExecutors"},
 		{java, "node", "writeExecutor"},
 		{read, "node", "readExecutors"},

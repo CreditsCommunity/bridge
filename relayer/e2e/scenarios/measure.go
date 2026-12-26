@@ -6,6 +6,7 @@ package scenarios
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -201,6 +202,23 @@ func callReport(log io.Reader, relayers map[string]bool, rows []credits.Contract
 	return out, lines.Err()
 }
 
+// writeCalls adds the relayers' calls of the histories to logs/calls.tsv: block, place, time, method, state, caller.
+func writeCalls(e *harness.Env, rows []credits.ContractTx, members map[[32]byte]bool, sinceMs int64) error {
+	f, err := os.OpenFile(filepath.Join(e.Work, "logs", "calls.tsv"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	for _, t := range rows {
+		if t.Kind == credits.KindCall && members[t.Source] && t.TimeMs >= sinceMs {
+			if _, err := fmt.Fprintf(f, "%d\t%d\t%d\t%s\t%d\t%s\n", t.ID.Seq, t.ID.Index, t.TimeMs, t.Method, t.State,
+				base58.Encode(t.Source[:])); err != nil {
+				return errors.Join(err, f.Close())
+			}
+		}
+	}
+	return f.Close()
+}
+
 // runFigures are the figures of one wave of a load run.
 type runFigures struct {
 	// Start names the instant each hop is measured from.
@@ -260,16 +278,19 @@ func figures(ctx context.Context, e *harness.Env, w window, items hopItems) (run
 	out := runFigures{Start: w.start, Relayers: len(e.Relayers), SubmitTurn: e.SubmitTurn(), Readers: e.Readers()}
 	var rows hopRows
 	var all []credits.ContractTx
-	for _, c := range []struct {
+	var other []credits.ContractTx
+	c := e.Contracts
+	for _, x := range []struct {
 		address string
 		into    *[]credits.ContractTx
-	}{{e.Contracts.Mint, &rows.mint}, {e.Contracts.Token, &rows.token}, {e.Contracts.Custody, &rows.custody},
-		{e.Contracts.Exchange, &rows.exchange}} {
-		list, err := e.Rows(ctx, c.address)
+	}{{c.Mint, &rows.mint}, {c.Token, &rows.token}, {c.Custody, &rows.custody}, {c.Exchange, &rows.exchange},
+		{c.Registry, &other}, {c.Bonds, &other}, {c.Attest, &other}, {c.Tally, &other}, {c.Rewards, &other},
+		{c.Gov, &other}} {
+		list, err := e.Rows(ctx, x.address)
 		if err != nil {
 			return out, err
 		}
-		*c.into, all = list, append(all, list...)
+		*x.into, all = list, append(all, list...)
 	}
 	var err error
 	if rows.exchangeKey, err = harness.Key(e.Contracts.Exchange); err != nil {
@@ -292,6 +313,9 @@ func figures(ctx context.Context, e *harness.Env, w window, items hopItems) (run
 		log = f
 	}
 	if out.Calls, err = callReport(log, relayers, all, members, w.from.UnixMilli()); err != nil {
+		return out, err
+	}
+	if err := writeCalls(e, all, members, w.from.UnixMilli()); err != nil {
 		return out, err
 	}
 	paid, err := relayerCS(ctx, e)

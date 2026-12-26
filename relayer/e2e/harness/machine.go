@@ -27,9 +27,10 @@ import (
 
 const (
 	sampleEvery = 3 * time.Second
-	// What the preflight counts, in MB: the harness node, its executor, Anvil and the harness; a relayer and the replay
-	// executor it runs; what a JVM takes beside its heap.
-	baseMB, relayerMB, jvmMB = 1500, 900, 200
+	// What the preflight counts, in MB, as measured on a 4 processor runner: the harness node, its executor, Anvil, the
+	// harness and the system; a relayer and its share of the replays; what a read executor takes beside its heap (about
+	// 1.1 GB resident with -Xmx384m).
+	baseMB, relayerMB, jvmMB = 1800, 200, 750
 	// below minAvailableMB free, or with maxSwapGrowthMB more swapped than at the start, a run with readers ends
 	minAvailableMB, maxSwapGrowthMB = 600, 512
 	// verdictLife of the relayer (internal/relayer/gate.go) and the pause between two runs of its guard (lane.go)
@@ -114,7 +115,7 @@ func groupOf(argv []string, parent string) string {
 	switch {
 	case base == "relayer-e2e":
 		return "harness"
-	case strings.HasPrefix(base, "relayer") && len(argv) > 1 && argv[1] == "run":
+	case strings.HasPrefix(base, "relayer") && len(argv) > 1:
 		return "relayers"
 	case base == "anvil":
 		return "anvil"

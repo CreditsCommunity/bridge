@@ -49,6 +49,9 @@ func VaultHourStep(ctx context.Context, e *Env) error {
 		return nil
 	}
 	hour := e.Finalized.Time / 3600
+	if hour == e.noVaultHour {
+		return nil
+	}
 	kept, err := e.vaultHours()
 	if err != nil {
 		return err
@@ -57,7 +60,12 @@ func VaultHourStep(ctx context.Context, e *Env) error {
 		return nil
 	}
 	_, err = e.vaultAt(ctx, hour)
-	if errors.Is(err, errVaultStateGone) || errors.Is(err, errNoVaultYet) || errors.Is(err, evm.ErrNotFinal) {
+	if errors.Is(err, errNoVaultYet) {
+		// nothing to keep of it, ever: finding its block again would cost as much each cycle
+		e.noVaultHour = hour
+		return nil
+	}
+	if errors.Is(err, errVaultStateGone) || errors.Is(err, evm.ErrNotFinal) {
 		return nil
 	}
 	return err

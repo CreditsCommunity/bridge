@@ -79,17 +79,17 @@ func (e *Env) vaultAt(ctx context.Context, hour uint64) (none cert.VaultValues, 
 	if err != nil {
 		return none, err
 	}
+	var gone common.Hash // that of the kept block when the chain no longer has it
 	// one kept from below the deploy block is read again: the configuration has changed
 	if k, ok := kept[hour]; ok && !k.Unread && k.Block >= e.Cfg.Polygon.VaultDeployBlock {
-		h, err := e.Polygon.Header(ctx, k.Block)
+		stands, err := e.stands(ctx, hour, k)
 		if err != nil {
-			return none, e.evmError(err)
+			return none, err
 		}
-		if h.Hash() == k.Hash {
+		if stands {
 			return k.Values, nil
 		}
-		e.alarm(AlarmVaultHourChanged, "critical", true, "hour", hour, "block", k.Block, "kept", k.Hash.Hex(),
-			"chain", h.Hash().Hex())
+		gone = k.Hash
 	}
 	h, err := e.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.Finalized)
 	if err != nil {
@@ -101,7 +101,7 @@ func (e *Env) vaultAt(ctx context.Context, hour uint64) (none cert.VaultValues, 
 	}
 	v, err := e.Vault.Values(ctx, h.Number.Uint64())
 	if errors.Is(err, evm.ErrNoState) {
-		return none, e.vaultUnread(hour, err)
+		return e.vaultUnread(ctx, hour, err, gone)
 	}
 	if err != nil {
 		return none, e.evmError(err)
@@ -109,22 +109,36 @@ func (e *Env) vaultAt(ctx context.Context, hour uint64) (none cert.VaultValues, 
 	if !e.keepable(hour) {
 		return v, nil
 	}
-	_, err = e.keepVaultHour(hour, keptHour{Block: h.Number.Uint64(), Hash: h.Hash(), Values: v})
+	_, _, err = e.keepVaultHour(hour, keptHour{Block: h.Number.Uint64(), Hash: h.Hash(), Values: v}, common.Hash{})
 	return v, err
 }
 
-// keepVaultHour keeps k for hour and drops the hours too old to keep; first is false when the hour was already marked
-// unread.
-func (e *Env) keepVaultHour(hour uint64, k keptHour) (first bool, err error) {
+// stands says whether the block of a kept hour is still the chain's, and raises the alarm when it is not.
+func (e *Env) stands(ctx context.Context, hour uint64, k keptHour) (bool, error) {
+	h, err := e.Polygon.Header(ctx, k.Block)
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	if h.Hash() == k.Hash {
+		return true, nil
+	}
+	e.alarm(AlarmVaultHourChanged, "critical", true, "hour", hour, "block", k.Block, "kept", k.Hash.Hex(),
+		"chain", h.Hash().Hex())
+	return false, nil
+}
+
+// keepVaultHour keeps k for hour and drops the hours too old to keep. A mark of unread never takes the place of
+// values, another step having read them, unless gone is the hash of their block. now is what the hour holds after it;
+// marked says that this call put the first mark.
+func (e *Env) keepVaultHour(hour uint64, k keptHour, gone common.Hash) (now keptHour, marked bool, err error) {
 	vaultHoursMu.Lock()
 	defer vaultHoursMu.Unlock()
 	kept, err := e.vaultHours()
 	if err != nil {
-		return false, err
+		return now, false, err
 	}
-	first = !kept[hour].Unread
-	if k.Unread && !first {
-		return false, nil
+	if cur, ok := kept[hour]; k.Unread && ok && (cur.Unread || cur.Hash != gone) {
+		return cur, false, nil
 	}
 	kept[hour] = k
 	for h := range kept {
@@ -132,22 +146,34 @@ func (e *Env) keepVaultHour(hour uint64, k keptHour) (first bool, err error) {
 			delete(kept, h)
 		}
 	}
-	return first, e.saveReport(vaultHoursReport, kept)
+	return k, k.Unread, e.saveReport(vaultHoursReport, kept)
 }
 
-// vaultUnread says, once for an hour, that its state is gone from the provider. An hour too old to keep is not said:
-// nothing is waiting for it but the check of a view that was not replaced.
-func (e *Env) vaultUnread(hour uint64, cause error) error {
-	if e.keepable(hour) {
-		first, err := e.keepVaultHour(hour, keptHour{Unread: true})
-		if err != nil {
-			return err
-		}
-		if first {
-			e.alarm(AlarmVaultHourUnread, "hour", hour, "reason", "a Polygon provider no longer has the vault's "+
-				"state at the start of this hour, and it was not kept: a provider with older states is needed for it",
-				"error", cause)
-		}
+// vaultUnread is what is left when a provider refused the state of hour: the values another step kept meanwhile, else
+// errVaultStateGone, said once for the hour. An hour too old to keep is not said: nothing is waiting for it but the
+// check of a view that was not replaced.
+func (e *Env) vaultUnread(ctx context.Context, hour uint64, cause error, gone common.Hash) (none cert.VaultValues, _ error) {
+	if !e.keepable(hour) {
+		return none, errVaultStateGone
 	}
-	return errVaultStateGone
+	now, marked, err := e.keepVaultHour(hour, keptHour{Unread: true}, gone)
+	if err != nil {
+		return none, err
+	}
+	if !now.Unread {
+		stands, err := e.stands(ctx, hour, now)
+		if err != nil {
+			return none, err
+		}
+		if stands {
+			return now.Values, nil
+		}
+		return e.vaultUnread(ctx, hour, cause, now.Hash)
+	}
+	if marked {
+		e.alarm(AlarmVaultHourUnread, "hour", hour, "reason", "a Polygon provider no longer has the vault's "+
+			"state at the start of this hour, and it was not kept: a provider with older states is needed for it",
+			"error", cause)
+	}
+	return none, errVaultStateGone
 }

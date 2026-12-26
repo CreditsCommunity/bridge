@@ -232,8 +232,10 @@ longer the chain's is read again, with the alarm `vault-hour-changed`.
 **What is lost with providers that drop older states** (every provider must have them, as all must answer):
 
 - an hour the relayer did not see begin, because it was down or started more than some minutes after it: no vault view
-  is signed for it, no digest of it is published by this relayer, and a held view of it is not checked. The alarm
-  `vault-hour-unread` says it once for that hour; the next hour is unaffected;
+  is signed for it, no digest of it is published by this relayer, and a held view of it cannot be checked, so the
+  watchdog raises `watchdog-unreadable`, in time `watchdog-blind`, while such a view of the last three hours is held
+  (nothing is paused or unsigned for it). The alarm `vault-hour-unread` says the cause once for that hour; the next
+  hour is unaffected;
 - after a stop or on a first start, the judging of older vault claims, which reads the vault's signers and the traces
   at the claim's block;
 - in the end of life of a blocked vault, the early bond release, which reads the vault hour by hour since the block.

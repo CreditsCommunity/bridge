@@ -97,6 +97,7 @@ type Store interface {
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
+	UncertainSeq() (int64, error)
 	Cursor(cursor string) (uint64, error)
 	SetCursor(cursor string, v uint64) error
 }
@@ -726,6 +727,20 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// leftToItsStep says that rec has no signature and its block is one that became uncertain, or an older one: the fact
+// may be in no contract any more. What signs stored records again leaves it to the step it came from, which reads the
+// fact anew. A record of no Credits block is not one of these.
+func (p *Pipeline) leftToItsStep(rec store.CertRecord) (bool, error) {
+	if rec.Sig != ([65]byte{}) || rec.Seq <= 0 {
+		return false, nil
+	}
+	uncertain, err := p.d.Store.UncertainSeq()
+	if err != nil {
+		return false, fmt.Errorf("pipeline: %w", err)
+	}
+	return rec.Seq <= uncertain, nil
+}
+
 // restore is Restore for one record. known: an earlier start found it settled and published. ok says that it is
 // settled and published now.
 func (p *Pipeline) restore(ctx context.Context, rec store.CertRecord, known bool) (ok bool, err error) {
@@ -760,6 +775,9 @@ func (p *Pipeline) restore(ctx context.Context, rec store.CertRecord, known bool
 		// a deleted file is written again. Nobody needs a signature of the present key: none is made
 		digest := cert.Digest(p.d.ChainID, it.Fact, p.d.Bridge, p.d.Vault)
 		return true, p.publish(it.Fact, rec.Hash, digest, rec.Sig)
+	}
+	if left, err := p.leftToItsStep(rec); err != nil || left {
+		return false, err
 	}
 	return false, p.sign(ctx, it)
 }
@@ -1130,6 +1148,11 @@ func (p *Pipeline) resend(ctx context.Context, channel string, k id, targets []c
 	rec, found, err := p.d.Store.Cert(k.t, k.key)
 	if err != nil {
 		return false, fmt.Errorf("pipeline: %w", err)
+	}
+	if found {
+		if left, err := p.leftToItsStep(rec); err != nil || left {
+			return false, err
+		}
 	}
 	var it Item
 	switch {

@@ -114,6 +114,8 @@ type Status struct {
 	// Queue is nil while nothing waits.
 	Queue *QueueStatus
 	Mint  *MintStatus
+	// Parked is Token's parked balances, nil while they are not read.
+	Parked *ParkedStatus
 	// OpenMints are the deposits Mint holds other data of, that no decision has closed.
 	OpenMints []uint64
 	Watchdog  string // ok, failing or unknown
@@ -132,6 +134,12 @@ type Status struct {
 	Incidents []loops.Incident
 	// Unread are the parts that could not be read.
 	Unread []string
+}
+
+// ParkedStatus is getParkedInfo: the buckets made of the most there can be, and the sum still parked.
+type ParkedStatus struct {
+	Buckets, Max uint64
+	CsUSDC       string
 }
 
 // RelayerStatus is Registry's record of this node wallet.

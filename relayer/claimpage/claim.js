@@ -332,7 +332,7 @@ export async function fetchJson(url, { fetch = globalThis.fetch, timeoutMs = TIM
     const res = await fetch(url, {
       signal: stop.signal, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
     });
-    if (!res.ok) throw new Error('relayer has no such file');
+    if (!res.ok) throw Object.assign(new Error('relayer has no such file'), { status: res.status });
     const reader = res.body.getReader();
     const text = new TextDecoder();
     let body = '';
@@ -923,4 +923,5 @@ function boot() {
   urgent();
 }
 
-if (typeof document !== 'undefined') boot();
+// parked.js imports this module: it starts only on the claim page
+if (typeof document !== 'undefined' && document.getElementById('urgent')) boot();

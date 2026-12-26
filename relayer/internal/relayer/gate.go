@@ -28,7 +28,7 @@ const operatorRead = 10 * time.Second
 
 // ErrRefused is a signature the gate does not allow now. A step that gets it has not failed: its next run takes the
 // new values.
-var ErrRefused = errors.New("relayer: no verdict allows this signature now")
+var ErrRefused = loops.ErrRefused
 
 // verdict is what one finished run of the guard leaves. It is never changed once published.
 type verdict struct {
@@ -61,6 +61,8 @@ type gate struct {
 	lastBegan time.Duration
 	published bool
 	late      int
+	// seen is the highest block seen uncertain that a verdict was published with or a revocation made for.
+	seen int64
 	// before, when set, runs before each signature asks the gate (tests).
 	before atomic.Pointer[func()]
 }
@@ -107,6 +109,9 @@ func (g *gate) publish(v *verdict, since uint64) bool {
 	if !v.ok {
 		g.lastFail = v.id
 	}
+	if v.env != nil {
+		g.seen = max(g.seen, v.env.Health.LastUncertain)
+	}
 	g.recent = append(slices.DeleteFunc(g.recent, func(x *verdict) bool { return !g.fresh(x) }), v)
 	// late: the run took longer than a verdict lasts, or the one before ran out while it was under way
 	now, out := g.now(), g.lastBegan+verdictLife
@@ -127,6 +132,20 @@ func (g *gate) revoke(string) {
 	g.cur = nil
 	g.revoked++
 	g.broke++
+}
+
+// uncertain is the highest block seen uncertain that the gate knows of.
+func (g *gate) uncertain() int64 {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.seen
+}
+
+// know records that the revocation just made was for block u.
+func (g *gate) know(u int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.seen = max(g.seen, u)
 }
 
 // drop ends the verdict and leaves the run under way its own: the watchdog's first failure, after which the run
@@ -221,6 +240,8 @@ func (r *Relayer) allows(p loops.Purpose) func(*verdict) bool {
 		switch p {
 		case loops.ForClaim:
 			return v.ok && v.env.ReleaseAllowed()
+		case loops.ForDelayedClaim:
+			return v.ok && v.env.ReleaseAllowed() && !v.env.SinglePause()
 		case loops.ForRelease:
 			return v.ok && !v.env.SuspicionOpen()
 		case loops.ForSignerSet, loops.ForLowering, loops.ForWitness, loops.ForOperator:
@@ -341,17 +362,14 @@ func (g *gate) last() (*verdict, bool) {
 }
 
 // back says whether a reading h finds blocks gone that a verdict may name: a head below the H of before, the verdict
-// published when the reading began, or a block seen uncertain that the one published now does not know. The head is
-// the one the node gave, not one bounded by a verdict.
+// published when the reading began, or a block seen uncertain that the gate does not know of yet, whether a verdict
+// stands or not: a run of the guard may have read its head before. The head is the one the node gave, not one bounded
+// by a verdict.
 func (r *Relayer) back(before *verdict, h credits.Health) bool {
 	if h.Head == 0 {
 		return false
 	}
-	known := before
-	if v, ok := r.gate.last(); ok {
-		known = v
-	}
-	gone := before != nil && h.Head < before.head() || known != nil && h.LastUncertain > known.env.Health.LastUncertain
+	gone := before != nil && h.Head < before.head() || h.LastUncertain > r.gate.uncertain()
 	if gone {
 		r.log.Warn("the verdict is revoked: the head went back or a block is uncertain", "head", h.Head,
 			"uncertain", h.LastUncertain)
@@ -363,6 +381,7 @@ func (r *Relayer) back(before *verdict, h credits.Health) bool {
 func (r *Relayer) revokeIfBack(before *verdict, h credits.Health) {
 	if r.back(before, h) {
 		r.gate.revoke("head")
+		r.gate.know(h.LastUncertain)
 	}
 }
 

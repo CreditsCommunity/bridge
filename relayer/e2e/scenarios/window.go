@@ -6,8 +6,11 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 )
 
 // mintWindow is the ids above the held view's next deposit id that Mint takes.
@@ -33,8 +36,9 @@ func (s *stress) window(ctx context.Context, fact map[string]any, name string, f
 	if len(fresh) == 0 {
 		return 0, nil
 	}
+	// before the first view Mint holds its genesis one, with no deposit: the next id is 0, at hour 0
 	view, hour, err := s.e.Ten.Mint.VaultView(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, contracts.ErrNoRecord) {
 		return 0, fmt.Errorf("Mint's vault view: %w", err)
 	}
 	first, last := fresh[0].deposit.ID, fresh[0].deposit.ID

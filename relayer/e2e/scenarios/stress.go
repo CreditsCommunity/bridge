@@ -174,6 +174,24 @@ func (s *stress) getters(ctx context.Context) (string, error) {
 // getterMs is the median of n readings of a getter of four contracts: the state of Mint, Token and Custody grows with every
 // transfer, that of Bonds does not.
 func (s *stress) getterMs(ctx context.Context, n int) (map[string]float64, error) {
+	return s.getters4(ctx, n, func(took []time.Duration) time.Duration {
+		slices.Sort(took)
+		return took[len(took)/2]
+	})
+}
+
+// meanGetterMs is getterMs with the mean.
+func (s *stress) meanGetterMs(ctx context.Context, n int) (map[string]float64, error) {
+	return s.getters4(ctx, n, func(took []time.Duration) (sum time.Duration) {
+		for _, d := range took {
+			sum += d
+		}
+		return sum / time.Duration(len(took))
+	})
+}
+
+func (s *stress) getters4(ctx context.Context, n int,
+	of func([]time.Duration) time.Duration) (map[string]float64, error) {
 	ten := s.e.Ten
 	ms := map[string]float64{}
 	for _, g := range []struct {
@@ -193,8 +211,7 @@ func (s *stress) getterMs(ctx context.Context, n int) (map[string]float64, error
 			}
 			took = append(took, time.Since(begun))
 		}
-		slices.Sort(took)
-		ms[g.name] = float64(took[n/2].Microseconds()) / 1000
+		ms[g.name] = float64(of(took).Microseconds()) / 1000
 	}
 	return ms, nil
 }
@@ -244,6 +261,11 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	fact := map[string]any{"wave": name}
 	s.facts = append(s.facts, fact)
 	e.Facts["waves"] = s.facts
+	// before the wave's window: what the relayers wait for the new one is no part of its figures
+	freshExecutor, err := e.FreshExecutor(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%s: a fresh executor: %w", name, err)
+	}
 	if err := s.offer(ctx, o.n); err != nil {
 		return "", fmt.Errorf("%s: the offer: %w", name, err)
 	}
@@ -259,6 +281,8 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	leaving := s.pool
 	s.pool = nil
+	// with the relayers running, as at the wave's end
+	started := s.executorStart(ctx)
 	if s.p.Break && !o.cold {
 		for i := range (len(e.Relayers) + 1) / 2 {
 			if err := restart(e, "withhold=Burn", i); err != nil {
@@ -298,6 +322,11 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	close(s.acted)
 	fact["submitSeconds"] = time.Since(begun).Seconds()
+	// with a cold wave's relayers still stopped
+	held, err := s.window(ctx, fact, name, fresh)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
+	}
 	from := time.Time{}
 	if o.cold {
 		if err := e.WaitFinalized(ctx); err != nil {
@@ -309,7 +338,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 			return "", err
 		}
 	}
-	limit := 15*time.Minute + time.Duration(o.n)*4*time.Second + o.slack
+	limit := 15*time.Minute + time.Duration(o.n)*4*time.Second + o.slack + held
 	if s.p.Break && len(leaving) > 0 {
 		limit = 4 * time.Minute
 	}
@@ -328,6 +357,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 		stop()
 		<-sampled
 		s.figures(ctx, fact, measured, waveItems(from, fresh, leaving))
+		s.executorEnd(ctx, fact, started, freshExecutor, name)
 		return "", errors.Join(fmt.Errorf("%s: %w", name, served), <-during)
 	}
 	if err := <-during; err != nil {
@@ -344,6 +374,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	fact["relayersPaidCs"] = (before - after).String()
 	s.figures(ctx, fact, measured, waveItems(from, fresh, leaving))
+	s.executorEnd(ctx, fact, started, freshExecutor, name)
 	if err := s.claim(ctx, leaving, fact); err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
@@ -513,6 +544,9 @@ func until(ctx context.Context, end time.Time, what string, cond func() (bool, e
 		if ok && err == nil {
 			return nil
 		}
+		if final := (finalError{}); errors.As(err, &final) {
+			return fmt.Errorf("%s: %w", what, err)
+		}
 		last = err
 		if !time.Now().Before(end) {
 			return fmt.Errorf("not in time: %s: %v", what, last)
@@ -525,17 +559,17 @@ func until(ctx context.Context, end time.Time, what string, cond func() (bool, e
 	}
 }
 
-// served waits until every deposit is minted, credited and its CS delivered, every withdrawal recorded and every credit
-// applied in Exchange and settled in Token. What is missing at the end is counted in fact and in the error.
-func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving []*customer,
-	fact map[string]any) error {
-	e, end := s.e, time.Now().Add(limit)
-	type hop struct {
-		name string
-		left []*customer
-		done func(*customer) (bool, error)
-	}
-	hops := []hop{
+// waveHop is something a wave waits for: left are those it has not been seen for. What is seen once stays seen.
+type waveHop struct {
+	name string
+	left []*customer
+	done func(*customer) (bool, error)
+}
+
+// hops are what served waits for, in order.
+func (s *stress) hops(ctx context.Context, fresh, leaving []*customer) []waveHop {
+	e := s.e
+	return []waveHop{
 		{"minted", fresh, func(c *customer) (bool, error) {
 			r, err := e.Ten.Mint.MintRecord(ctx, c.deposit.ID)
 			return r.Status != 0, err
@@ -545,8 +579,8 @@ func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving
 			return b > 0, err
 		}},
 		{"recorded", leaving, func(c *customer) (bool, error) {
-			_, ok, err := e.Ten.Custody.Withdrawal(ctx, c.burn)
-			return ok, err
+			_, _, recorded, err := s.withdrawn(ctx, c.burn)
+			return recorded, err
 		}},
 		{"settled", leaving, func(c *customer) (bool, error) {
 			r, ok, err := e.Ten.Token.Credit(ctx, c.credit)
@@ -555,9 +589,20 @@ func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving
 		}},
 		{"delivered", fresh, func(c *customer) (bool, error) {
 			b, err := e.Credits.Node.Balance(ctx, c.wallet.Public())
-			return b > 0, err
+			if err != nil || b > 0 {
+				return b > 0, err
+			}
+			return false, s.conversionBack(ctx, c)
 		}},
 	}
+}
+
+// served waits until every deposit is minted, credited and its CS delivered, every withdrawal recorded and every credit
+// applied in Exchange and settled in Token. What is missing at the end is counted in fact and in the error.
+func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving []*customer,
+	fact map[string]any) error {
+	e, end := s.e, time.Now().Add(limit)
+	hops := s.hops(ctx, fresh, leaving)
 	for i := range hops {
 		h := &hops[i]
 		h.left = slices.Clone(h.left)
@@ -847,11 +892,15 @@ func (s *stress) settled(ctx context.Context, fresh, leaving []*customer) error 
 		c.net = held
 	}
 	for _, c := range leaving {
-		w, ok, err := e.Ten.Custody.Withdrawal(ctx, c.burn)
-		if err != nil || !ok {
+		w, kept, recorded, err := s.withdrawn(ctx, c.burn)
+		if err != nil || !recorded {
 			return fmt.Errorf("Custody has no withdrawal %d: %v", c.burn, err)
 		}
-		if w.To != c.polygon.Address || w.Amount <= 0 || w.Amount > c.burnt {
+		if !kept {
+			if err := s.paidWithoutRecord(ctx, c); err != nil {
+				return err
+			}
+		} else if w.To != c.polygon.Address || w.Amount <= 0 || w.Amount > c.burnt {
 			return fmt.Errorf("withdrawal %d: %s to %s, the user burnt %s for %s", c.burn, w.Amount, w.To, c.burnt,
 				c.polygon.Address)
 		}
@@ -859,12 +908,12 @@ func (s *stress) settled(ctx context.Context, fresh, leaving []*customer) error 
 		if err != nil {
 			return err
 		}
-		if got != uint64(w.Amount) && got != 0 {
+		if kept && got != uint64(w.Amount) && got != 0 {
 			return fmt.Errorf("withdrawal %d of %s paid %d units", c.burn, w.Amount, got)
 		}
-		if got == 0 && c.outcome == "queued" {
+		if kept && got == 0 && c.outcome == "queued" {
 			s.owed += w.Amount
-		} else if got == 0 {
+		} else if kept && got == 0 {
 			if err := e.WaitPaid(ctx, c.burn); err != nil {
 				return err
 			}

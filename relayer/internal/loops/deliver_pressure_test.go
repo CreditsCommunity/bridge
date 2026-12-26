@@ -203,6 +203,7 @@ func TestUndeliverableClaimsHoldNoPlaceUnderPressure(t *testing.T) {
 			break
 		}
 	}
+	t.Log("steps", steps+1)
 	if steps == 60 {
 		t.Fatal("the deliverable claims did not go out")
 	}
@@ -211,6 +212,7 @@ func TestUndeliverableClaimsHoldNoPlaceUnderPressure(t *testing.T) {
 			t.Fatal("delivered", n)
 		}
 	}
+	x.step(t, 0, 0) // the last sent are seen to be gone
 	if n := len(x.swept(t, 0)); n > x.claimCount(t) {
 		t.Fatal("back-off of more claims than there are", n)
 	}
@@ -252,17 +254,19 @@ func TestPressureTurnIsTheSameForEveryRelayer(t *testing.T) {
 func TestTurnIsForgottenWhenThePressureEnds(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
-	x.fill(t, 2000, 515, 0)
+	ws := x.fill(t, 2000, 515, time.Second)
 	x.jump(t, time.Hour)
-	x.step(t, 2*time.Minute, 0) // draws
-	x.step(t, 2*time.Minute, 1)
-	x.step(t, 2*time.Minute, 1) // the other delivers them
-	if n := x.claimCount(t); n != 511 {
-		t.Fatal("claims", n)
+	x.step(t, time.Minute, 0) // draws
+	if n := len(x.swept(t, 0)); n != 4 {
+		t.Fatal("turns drawn", n)
+	}
+	// the owners of the youngest collect theirs
+	for _, w := range ws[511:] {
+		must(t, x.W.Exchange(1).DeliverCs(ctx, w))
 	}
 	x.step(t, 0, 0)
-	if n := len(x.swept(t, 0)); n != 0 {
-		t.Fatal("turns kept", n)
+	if n := len(x.swept(t, 0)); n != 0 || total(x.delivered(t)) != 4 {
+		t.Fatal("turns kept", n, total(x.delivered(t)))
 	}
 }
 
@@ -293,12 +297,14 @@ func TestSevenRelayersPayOnceForEachSweptClaim(t *testing.T) {
 func TestDepositorIsNotSweptBeforeItsTurn(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
-	x.fill(t, 2000, 699, 0)
+	// the depositor's claim is the oldest: the first that the pressure rule would take
 	depositor := wallet(9000)
 	credit, got := x.convert(t, depositor)
 	if got == 0 {
 		t.Fatal("no claim")
 	}
+	x.W.Advance(time.Minute)
+	x.fill(t, 2000, 699, 0)
 	must(t, x.Envs[0].Store.PutReport("deliveries",
 		[]byte(`{"Depositors":{"`+base58.Encode(depositor[:])+`":{"Credit":`+strconv.FormatUint(credit, 10)+`}}}`)))
 	x.jump(t, time.Hour)
@@ -311,5 +317,32 @@ func TestDepositorIsNotSweptBeforeItsTurn(t *testing.T) {
 	// the depositor goes first of the step's 16
 	if m := x.delivered(t); m[depositor] != 1 || total(m) != 16 {
 		t.Fatal(m[depositor], total(m))
+	}
+}
+
+// TestDepositorsDeliveryCountsForTheRoom: at 512 claims the depositor's delivery brings the table below, and no other
+// claim goes.
+func TestDepositorsDeliveryCountsForTheRoom(t *testing.T) {
+	t.Parallel()
+	x := newPressure(t, 3)
+	x.fill(t, 2000, 511, 0)
+	depositor := wallet(9000)
+	credit, got := x.convert(t, depositor)
+	if got == 0 {
+		t.Fatal("no claim")
+	}
+	x.jump(t, time.Hour)
+	// its turn comes a minute after the step that draws the others'
+	x.Envs[0].refresh(t)
+	must(t, x.Envs[0].Store.PutReport("deliveries", []byte(`{"Depositors":{"`+base58.Encode(depositor[:])+
+		`":{"Credit":`+strconv.FormatUint(credit, 10)+`,"NotBeforeMs":`+
+		strconv.FormatInt(x.Envs[0].L.View.NowMs+60_000, 10)+`}}}`)))
+	x.step(t, 3*time.Minute, 0)
+	if n := total(x.delivered(t)); n != 0 || len(x.swept(t, 0)) != 1 {
+		t.Fatal("not one turn drawn and nothing sent", n, len(x.swept(t, 0)))
+	}
+	x.step(t, 0, 0)
+	if m := x.delivered(t); total(m) != 1 || m[depositor] != 1 {
+		t.Fatal(total(m), m[depositor])
 	}
 }

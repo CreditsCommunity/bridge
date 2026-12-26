@@ -27,6 +27,12 @@ const (
 	minDelivery = units.CS(1000)
 	// sweepAfterMs is how long a claim is untouched before anybody's relayer delivers it (spec 7.6).
 	sweepAfterMs = 30 * 24 * 3_600_000
+	// Exchange takes a new claim of a buy or conversion only below 768 claims. From pressureFrom up, claims are
+	// delivered without waiting 30 days until the table is below it again; one younger than pressureAgeMs is left to
+	// its owner, up to urgentFrom claims (spec 7.6).
+	pressureFrom  = 512
+	urgentFrom    = 700
+	pressureAgeMs = 10 * 60 * 1000
 	// deliveriesPerStep bounds the deliverCs calls of one DeliverStep.
 	deliveriesPerStep = 16
 	claimPage         = 100
@@ -175,8 +181,8 @@ func (e *Env) storeDeliveries(r *deliverRun) error {
 }
 
 // DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have no
-// CS of their own, then for the claims untouched for 30 days, the oldest first (spec 7.3 step 6, 7.6). A refused
-// delivery backs off and leaves its place to the next one.
+// CS of their own, then for the claims untouched for 30 days, and from 512 claims up for younger ones, the oldest first
+// (spec 7.3 step 6, 7.6). A refused delivery backs off and leaves its place to the next one.
 func DeliverStep(ctx context.Context, e *Env) error {
 	if e.Ten.Exchange == nil || e.View.NowMs == 0 {
 		return nil
@@ -272,30 +278,68 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 	return nil
 }
 
+// sweep delivers the claims nobody waits for: those untouched for 30 days and, while the table holds pressureFrom or
+// more, as many younger ones as are over that. A claim has a turn only while it is one of these, or backs off.
 func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
-	var old []string
+	pressed, minAge := len(claims) >= pressureFrom, int64(pressureAgeMs)
+	if len(claims) >= urgentFrom {
+		minAge = 0
+	}
+	isOld := func(k string) bool { return claims[k].UntouchedSinceMs <= e.View.NowMs-sweepAfterMs }
+	var due []string
 	for k, c := range claims {
-		if c.CS >= minDelivery && c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs {
-			old = append(old, k)
+		if c.CS < minDelivery {
+			continue
+		}
+		// a queued depositor's claim goes by its own turn
+		_, queued := run.book.Depositors[k]
+		if isOld(k) || pressed && !queued && (minAge == 0 || c.UntouchedSinceMs <= e.View.NowMs-minAge) {
+			due = append(due, k)
 		}
 	}
-	slices.SortFunc(old, func(a, b string) int {
-		x, y := claims[a], claims[b]
-		return cmp.Or(cmp.Compare(x.UntouchedSinceMs, y.UntouchedSinceMs), bytes.Compare(x.Wallet[:], y.Wallet[:]))
-	})
 	q := run.book.Swept
+	refusals := func(k string) int {
+		if d := q[k]; pressed && d.UntouchedMs == claims[k].UntouchedSinceMs {
+			return d.Refusals
+		}
+		return 0
+	}
 	for k, d := range q {
 		if c, ok := claims[k]; !ok || c.UntouchedSinceMs != d.UntouchedMs || c.CS < minDelivery {
 			run.drop(true, k)
 		}
 	}
-	for _, k := range old {
+	// the oldest first; under pressure the refused after those never tried
+	slices.SortFunc(due, func(a, b string) int {
+		x, y := claims[a], claims[b]
+		return cmp.Or(cmp.Compare(refusals(a), refusals(b)), cmp.Compare(x.UntouchedSinceMs, y.UntouchedSinceMs),
+			bytes.Compare(x.Wallet[:], y.Wallet[:]))
+	})
+	// the claims of this step: every old one, and of the younger only as many as bring the table below pressureFrom.
+	// Under pressure one that backs off sorts behind all that were never tried, so it takes none of their places
+	over, taken := len(claims)-len(run.sent)-pressureFrom+1, 0
+	var front []string
+	wanted := map[string]bool{}
+	for _, k := range due {
+		if !isOld(k) && taken >= over {
+			continue
+		}
+		taken++
+		front, wanted[k] = append(front, k), true
+	}
+	// a turn drawn and not used is not kept: long due at all the relayers at once, it would be no turn
+	for k, d := range q {
+		if d.Refusals == 0 && !wanted[k] {
+			run.drop(true, k)
+		}
+	}
+	for _, k := range front {
 		if _, ok := q[k]; !ok {
 			run.set(true, k, Delivery{UntouchedMs: claims[k].UntouchedSinceMs,
 				NotBeforeMs: e.turnAt(k, uint64(claims[k].UntouchedSinceMs))})
 		}
 	}
-	for _, k := range old {
+	for _, k := range front {
 		if len(run.sent) >= deliveriesPerStep {
 			break
 		}

@@ -1175,6 +1175,12 @@ func TestSignedWalkReachesTheOldestAndKeepsIt(t *testing.T) {
 
 type wdMint = contracts.Mint
 
+type noOrders struct{ wdMint }
+
+func (noOrders) Order(context.Context, uint64) (o contracts.OrderRecord, ok bool, err error) {
+	return o, false, nil
+}
+
 type evictedMint struct{ wdMint }
 
 func (m evictedMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
@@ -1214,8 +1220,19 @@ func TestEvictedMintRecords(t *testing.T) {
 			t.Fatalf("%v", e.L.Alarms)
 		}
 	})
-	t.Run("no archived record", func(t *testing.T) {
+	// a mint of this ledger's time is compared with the order Mint still holds
+	t.Run("no archived record, the order held", func(t *testing.T) {
 		_, e := fresh(t)
+		must(t, e.Store.SetCursor("nextMintToReport", 1))
+		watch(t, e)
+		if e.alarm(loops.AlarmMintUnverified) || !e.L.WatchdogOK {
+			t.Fatalf("%v", e.L.Alarms)
+		}
+	})
+	t.Run("no archived record of a mint before the ledger", func(t *testing.T) {
+		_, e := fresh(t)
+		must(t, e.Store.PutReport("watchdog/ledger", []byte(`{"mintSince":1}`)))
+		e.L.Ten.Mint = noOrders{e.L.Ten.Mint.(wdMint)}
 		must(t, e.Store.SetCursor("nextMintToReport", 1))
 		watch(t, e)
 		if !e.alarm(loops.AlarmMintUnverified) || !e.L.WatchdogOK {

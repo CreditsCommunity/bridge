@@ -70,7 +70,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.20 | 2026-12-26 | Mint takes a deposit id below `vaultView.nextDepositId + 4,096`, was + 256 (owner): the view comes once an hour, so about 256 deposits an hour were credited and 256 small ones delayed everybody (§5.5b, §9, §11). `mintedBelow + 256`, `T`, the view, the certificates, Token's windows and every record count are unchanged |
+| 9.20 | 2026-12-26 | Mint takes a deposit id below `vaultView.nextDepositId + 4,096`, was + 256 (owner): the view comes once an hour, so about 256 deposits an hour were credited and 256 small ones delayed everybody (§5.5b, §9, §11). `mintedBelow + 256`, `T`, the view, the certificates, Token's windows and every record count are unchanged. The watchdog compares an evicted, unarchived mint by its order or from Mint's history, and does not judge I1 while unseen applied mints exceed what it can take off (§5.5b, §7.5) |
 | 9.19 | 2026-12-25 | Speed and holders (owner, 2026-12-25). **Batches** (§5.4): `relayMany` in Token (`MintOrder`), Custody (`Burn`) and Exchange (`ExchangeCredit`), `mintMany` and `reportMany` in Mint: up to 16 certificates in one call, each signed as before, one answer for each. No certificate, threshold, window or channel changes. New getters `getCertsDone` (Token, Mint, Custody, Exchange) and `getMintsFrom` (Mint). **Parking** (§5.5.2): near `HOLDER_CAP` Token moves the 256 smallest balances below 1 csUSDC into a Merkle root; `unpark` gives them back; `getParked`, `getParkedInfo`; `getAccounts` gains `parked`, and I5 with it. **Relayer** (§7.5, §7.10): the money lane and its gate, turns by groups of 16 ids, every collected signature sent with a mint, fixed turns for `deliverCs`. Limits in §3.3 items 42 to 44 **Vault queue** (owner, §6.3, §7.10): the relayers pay it by themselves, beside the claim page's button; the vault does not refund that gas. `maxRefundPerTx` is 1 POL at launch, was 0.5 (§11). |
 | 9.18 | 2026-12-25 | Second full review, contracts and vault. **Vault** (§6): nothing in the queue is set aside while USDC refuses every transfer of the vault (`TokenRefusesAll`); small claims go on during a pause whatever waits in the queue; a `kind 1` target gets 1,000,000 gas. **Exchange** (§5.7): undeliverable claims give way from 768 on; purchases use at most 150,000 of the daily window of 200,000, the rest is for conversions; `register()`. **Token**: `register()` runs the lazy work; a second migration is skipped. **Rewards** (§5.9.4): an epoch is split with the `ownerShare` in force when it ended; what the payees do not get (below the floor, or no `Payees` list) returns to the pot, not to the operator (to be confirmed by the owner). **Bonds**: every lowering of `bondAmount` starts its 30 days anew; a whole bond paid at once finds a place. **Registry**: a `Slashed` applies in every status. Limits stated in §3.3 items 40 to 42 |
 | 9.17 | 2026-12-25 | What the stress tests of the relayer changed; no contract changes. **Turns** (§7.10): a relayer's turn for a certificate begins when the target can take it (the id before it applied on a strict channel, the window open, no pause), not when the certificate got its signatures: under load the turns ran out while a certificate was queued, every relayer sent it at the same moment, and all but one were refused and paid (56 % of the `Burn` relays measured). On a strict channel the turn order is shared by runs of 16 consecutive ids. **Payees** (§5.9.4): the lists are still read only on the first day of the epoch, and are the same; a relayer that may not sign on that day (its watchdog has not passed) keeps them and signs them when it may, until the end of the next epoch. Before, it signed none, and a member whose list stayed below `T` lost the epoch for all its delegators. Relayer software only: the head of the node is read again in a slow cycle and vouches for no block above the one the cycle began with; a step that is cut keeps its place; the restart checks pass over what an earlier start found settled; a signature made with a former key stays until a target holds the new one. |
@@ -1589,7 +1589,10 @@ finite (the watermark and its window) and allows at most 256 ids to be minted pa
 defect or from signers who did not also sign a false view. It is **not** a defence against `T` signers who collude: they
 sign the `VaultView` too, at the same threshold, and may give it any `nextDepositId`. Against them the limits are the
 two-window pace above, `MAX_DEPOSIT` and Token's order caps on each mint, and the watchdogs, which compare every record
-with the finalized deposits of Polygon (`mint-beyond-deposits`, `mint-hash`, I1) and pause. The view comes once an hour,
+with the finalized deposits of Polygon (`mint-beyond-deposits`, `mint-hash`, I1) and pause. Those `T` signers can
+mint enough real deposits after a false one to move its record, and its order, out of Mint at once; the watchdog then
+compares the order Mint holds, or reads the mint from Mint's history, and does not count the run as complete until it
+has ([§7.5](#75-watchdog-every-cycle)). The view comes once an hour,
 so this bound is also the most deposits of one hour, beyond those the view already counted, that are credited without
 waiting for the next view.
 
@@ -2982,7 +2985,15 @@ first), so a restart never repeats an action with different data.
   Mint's own highest minted id + 1, the highest first; a record found good at depth is not read again; an id read
   without a record less than 2 minutes ago counts as read when a run's time budget ends (revision 9.12). So a slow node still
   completes a run, and sees a forged mint in such a gap at most 2 minutes later. A mint record that has left Mint and is missing from
-  a complete archive is the alarm `mint-unverified` only: else a new relayer could never sign.
+  a complete archive is compared by its order with the relayer's own deposit (recipient, net + fee + conversion =
+  amount, `maxCsPrice`): the order Mint holds, else the one of Mint's history; a difference is the critical failure
+  `mint-hash`. While neither can be read the run is not complete, with the alarm `mint-unverified`. Only a mint from
+  before the relayer's watchdog first read Mint (its lowest id then not minted, kept in its records) may stay
+  `mint-unverified` alone: else a new relayer could never sign (revision 9.20).
+- **A source that lags** (revision 9.20): Mint takes up to 4,096 ids above the vault view, more than the 1,024 the
+  watchdog takes off I1 for the applied mints of deposits its finalized block does not show yet. When there are more
+  than that, or Mint no longer holds their orders, I1 is neither a failure nor holding in that run, which is not
+  complete. Ids of no deposit still fail as `mint-beyond-deposits` once the source would show them.
 - **`EXCHANGE`** (I23): `EXCHANGE` balance in Token = Σ credits recorded in Token and not yet applied in
   Exchange + Σ credits applied in Exchange still unspent within the call (always 0 between calls) + Σ
   debits recorded in Exchange and not yet applied in Token; every applied debit matches an Exchange record. Token keeps

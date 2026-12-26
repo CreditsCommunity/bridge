@@ -276,6 +276,9 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 	if err := e.loadReport(watchdogReport, &r.s); err != nil {
 		r.s, r.broken = wdState{}, append(r.broken, err)
 	}
+	if _, made, err := e.Store.Report(watchdogLedger); err == nil && !made {
+		r.l.MintNew = true
+	}
 	if err := e.loadReport(watchdogLedger, &r.l); err != nil {
 		r.l, r.broken = wdLedger{}, append(r.broken, err)
 	}

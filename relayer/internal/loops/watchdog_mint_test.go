@@ -6,6 +6,7 @@ package loops_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/big"
 	"slices"
 	"strings"
@@ -184,7 +185,7 @@ func TestRedirectedMintWithItsOrderEvicted(t *testing.T) {
 	c, e := started(t)
 	victim := c.W.Deposit(user(1), 1000*usd, 0)
 	c.finalize()
-	forged, _ := c.redirect(t, victim, 1040)
+	forged, orders := c.redirect(t, victim, 1040)
 	history := &orderHistory{err: archive.ErrReplaying}
 	e.L.Records = history
 	for _, wait := range []error{archive.ErrReplaying, archive.ErrUnverified, errors.New("the node does not answer"),
@@ -197,9 +198,36 @@ func TestRedirectedMintWithItsOrderEvicted(t *testing.T) {
 		e.restart()
 		e.L.Records = history
 	}
-	history.err, history.orders = nil, map[uint64]contracts.OrderRecord{victim: forged}
-	if w := c.honest(t, e, 3); !w.seen["FAILURE mint-hash"] {
+	// the history also has the honest orders
+	orders[victim] = forged
+	history.err, history.orders = nil, orders
+	if w := c.honest(t, e, 5); !w.seen["FAILURE mint-hash"] {
 		t.Fatal("the redirected credit is no failure:", w.seen, w.err)
+	}
+	// a history that gives another block's order, the deposit's own, clears it
+	honest := forged
+	honest.To = user(1)
+	orders[victim] = honest
+	if w := c.honest(t, e, 3); w.seen["FAILURE mint-hash"] && len(w.found) != 0 {
+		t.Fatal("it stays:", w.found, w.err)
+	}
+}
+
+// An evicted mint whose deposit this relayer has not kept is not compared, and not clean.
+func TestEvictedMintWaitsForItsDeposit(t *testing.T) {
+	t.Parallel()
+	c, e := started(t)
+	ids := c.deposited(300)
+	c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
+	var w runOutcome
+	for range 4 {
+		c.jump(t, 20*time.Second)
+		must(t, e.L.Refresh(ctx))
+		must(t, loops.ReportMintStep(ctx, e.L))
+		w.found, w.err = loops.RunWatchdog(ctx, e.L)
+	}
+	if w.err == nil || !slices.Contains(e.L.Alarms, loops.AlarmMintUnverified) || len(w.found) != 0 {
+		t.Fatal(w.err, w.found, e.L.Alarms)
 	}
 }
 
@@ -296,11 +324,15 @@ func testTwoBursts(t *testing.T, first, second int, smooth, waits bool) {
 	m, err := evm.NewMulti([]evm.Source{c.W.Source(0), sourceBehind{c.W.Source(1), c.W.NowMs, 10 * time.Minute}})
 	must(t, err)
 	e.L.Polygon = m
+	// the orders Mint no longer holds, as its history gives them
+	history := &orderHistory{orders: map[uint64]contracts.OrderRecord{}}
+	e.L.Records = history
 	credit := func(n int) {
 		ids := c.deposited(n)
 		for from := 0; from < n; from += 16 {
 			part := ids[from:min(from+16, n)]
 			orders := c.mintAll(t, c.mintSigned(part, 0, 1), part)
+			maps.Copy(history.orders, orders)
 			for _, id := range part {
 				c.relayOrders(t, []contracts.OrderRecord{orders[id]}, 0, 1)
 			}
@@ -343,12 +375,16 @@ func testTwoBursts(t *testing.T, first, second int, smooth, waits bool) {
 		t.Fatal("i1 was judged with more unseen mints than it can take off")
 	}
 	// the source has caught up: clean again
-	for range 6 {
-		run(3 * time.Minute)
+	// the records are read 500 a run
+	run(11 * time.Minute)
+	var w runOutcome
+	for range 12 {
+		w = run(20 * time.Second)
+		if w.err == nil && len(w.found) == 0 {
+			return
+		}
 	}
-	if w := run(20 * time.Second); w.err != nil || len(w.found) != 0 {
-		t.Fatal("not clean at the end: ", w.err, w.found)
-	}
+	t.Fatal("not clean at the end: ", w.err, w.found)
 }
 
 func TestLaggingSourceTwoBurstsSmooth(t *testing.T)      { testTwoBursts(t, 1040, 1040, true, true) }

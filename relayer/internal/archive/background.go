@@ -75,7 +75,9 @@ type job struct {
 	ended    time.Time
 	err      error
 	absent   bool // no record in from..to: a deposit id without an order
-	mark     mark // when it was started
+	// ids are those of the orders found: of a range of orders, an id without one was never made
+	ids  map[uint64]bool
+	mark mark // when it was started
 }
 
 type recordKey struct {
@@ -187,7 +189,7 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 		switch {
 		case j.err != nil:
 			return j.err
-		case j.absent:
+		case j.absent || src == Orders && !j.ids[id]:
 			return ErrNotFound
 		}
 	}
@@ -215,6 +217,10 @@ func (a *Archive) replay(j *job) {
 		err = a.keepReplayed(found, hashes, j.mark)
 	}
 	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(found) == 0
+	j.ids = map[uint64]bool{}
+	for _, p := range found {
+		j.ids[p.r.ID] = true
+	}
 	// a replay that fails says why in an alarm of its own: without one the records it was to give are only "not
 	// there" for the steps that wait for them, and nothing names the cause (stress S3, limit L3: an executor that
 	// did not start stopped every withdrawal behind 512, with "step failed" in the log)

@@ -984,6 +984,27 @@ func (a *Archive) stepSets(ctx context.Context) error {
 // listed says that src is a list of its contract, with a next id.
 func listed(src Source) bool { return src == Burns || src == Credits || src == Debits }
 
+// ordersGone is the last id before the first order Mint still holds above id, within one replay's bound. Mint keeps
+// its 1,024 orders of the highest ids, none of them above mintedBelow + 1,024.
+func (a *Archive) ordersGone(ctx context.Context, id uint64) (uint64, error) {
+	m := a.ten().Mint
+	below, err := m.MintedBelow(ctx)
+	if err != nil {
+		return 0, err
+	}
+	end := min(below+1024, id+maxRebuild)
+	for from := id + 1; from < end; from += txPage {
+		l, err := m.OrdersFrom(ctx, from, txPage)
+		if err != nil {
+			return 0, err
+		}
+		if len(l) > 0 {
+			return min(l[0].DepositID, end) - 1, nil
+		}
+	}
+	return max(end, id+1) - 1, nil
+}
+
 // Get is a final record: from the store, else, once it left its contract, from a replay of the contract's
 // history, which a peer's copy never replaces (a copy that differs is refused). The replay runs on its own:
 // ErrReplaying is a record it is reading, ErrUnverified one that nothing confirms yet. ErrNotFinal is a record that exists and may not be used yet;
@@ -1048,6 +1069,13 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 		// with it, the later ids that are too old for the contract to keep
 		if end > keptLists && id < end-keptLists {
 			to = min(end-keptLists-1, from+maxRebuild-1)
+		}
+	case Orders:
+		// with it, the later ones that left Mint; not read while a replay of Mint runs, which request waits for
+		if j := a.jobs[targets[src]]; j == nil || j.over {
+			if to, err = a.ordersGone(ctx, id); err != nil {
+				return none, err
+			}
 		}
 	}
 	return none, a.request(src, id, from, to)

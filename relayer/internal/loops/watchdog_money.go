@@ -23,6 +23,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 const (
@@ -36,7 +37,9 @@ const (
 	// wdBad bounds the ids a failure names, and the entries of the bad lists that clear by themselves. Those that can
 	// be accepted have no limit: each took a certificate to make.
 	wdBad = 16
-	// wdAged bounds the suspicions aged by id, above the mints Mint's window can hold; when full, the oldest stay.
+	// wdAged bounds the suspicions aged by id; when full, the oldest stay. Mint takes up to 4,096 ids above the vault
+	// view at once, more than this: I1 is not judged while the applied mints of unseen deposits are more than the
+	// lists take off.
 	wdAged = 1024
 	// signedKept is how long what this relayer signed is looked for. One run takes up four pages of signedPerRun records
 	// of its store, one cap over certificates and claims, the newest and the older ones.
@@ -79,7 +82,11 @@ type wdLedger struct {
 	// MintReads is when each id from MintCursor on that is not in GoodMints was last read, and whether it had no record.
 	MintReads  map[uint64]mintRead `json:"mintReads,omitempty"`
 	BadMints   map[uint64]badMint  `json:"badMints,omitempty"`
-	Unverified []uint64            `json:"unverified,omitempty"` // evicted mints no archived record shows
+	Unverified []uint64            `json:"unverified,omitempty"` // evicted mints of before this ledger, not compared
+	// MintSince is the lowest id Mint had not minted when this ledger first read it: only an evicted mint below it may
+	// stay unverified. A ledger made before it was kept has 0. MintNew marks a new ledger that has not read Mint yet.
+	MintSince uint64 `json:"mintSince,omitempty"`
+	MintNew   bool   `json:"mintNew,omitempty"`
 
 	// SignedSeq and SignedClaim are where the walks of what was signed go on.
 	SignedSeq   uint64                `json:"signedSeq,omitempty"`
@@ -141,6 +148,8 @@ type claimBad struct {
 type badMint struct {
 	Minted [32]byte `json:"minted"`
 	Own    [32]byte `json:"own"`
+	// Why is how the order of an evicted mint differs from the deposit; Minted is then unknown.
+	Why string `json:"why,omitempty"`
 }
 
 func (l *wdLedger) init() {
@@ -593,7 +602,7 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 	for _, amount := range requests {
 		lhs += amount
 	}
-	young, err := r.youngMints(ctx, applied, values.NextDepositID)
+	young, unjudged, err := r.youngMints(ctx, applied, values.NextDepositID)
 	if err != nil {
 		return nil, err
 	}
@@ -605,9 +614,17 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 		i1 = map[string]string{"sum": strconv.FormatInt(lhs, 10), "userUsdc": strconv.FormatInt(int64(values.UserUsdc), 10),
 			"totalSupply": strconv.FormatInt(int64(supply), 10), "polygonBlock": dec(final)}
 	}
-	f, err := r.verdictPolygon("i1", true, i1)
-	out, errs = append(out, f...), append(errs, err)
+	var f []Failure
+	if unjudged {
+		// neither a failure nor holding: a source that lags explains it, and ids of no deposit fail by
+		// mint-beyond-deposits
+		errs = append(errs, fmt.Errorf("%w: i1: more mints of unseen deposits than can be taken off", errNotYet))
+	} else {
+		f, err = r.verdictPolygon("i1", true, i1)
+		out, errs = append(out, f...), append(errs, err)
+	}
 	switch {
+	case unjudged:
 	case i1 == nil:
 		r.invariant = InvariantHolds
 	case len(out) > 0:
@@ -645,14 +662,14 @@ func idDetails(key string) func(map[uint64]bool) map[string]string {
 
 // appliedMints are the mint ids Token has applied from the vault's next deposit id of the last reading on, with room
 // for a source that is now further behind.
-func (r *wdRun) appliedMints(ctx context.Context) ([]uint64, error) {
+func (r *wdRun) appliedMints(ctx context.Context) (a appliedIDs, err error) {
 	e := r.e
 	if e.Ten.Mint == nil {
-		return nil, nil
+		return a, nil
 	}
 	w, err := e.Ten.Token.OrdersApplied(ctx)
 	if err != nil {
-		return nil, err
+		return a, err
 	}
 	from := r.l.VaultNext - min(r.l.VaultNext, mintIds)
 	from = max(from, w.MintedAbove-min(w.MintedAbove, wdAged))
@@ -662,7 +679,7 @@ func (r *wdRun) appliedMints(ctx context.Context) ([]uint64, error) {
 		if id >= w.MintedBelow {
 			cd, err := done.done(ctx, id)
 			if err != nil {
-				return nil, err
+				return a, err
 			}
 			if cd.State != "applied" {
 				continue
@@ -670,40 +687,59 @@ func (r *wdRun) appliedMints(ctx context.Context) ([]uint64, error) {
 		}
 		out = append(out, id)
 	}
-	return out, nil
+	return appliedIDs{out, from, w.MintedBelow, w.MintedAbove}, nil
+}
+
+// appliedIDs are the applied mint ids read, from from on, and Token's window of them.
+type appliedIDs struct {
+	ids                []uint64
+	from, below, above uint64
+}
+
+// cut says that applied ids at or above next are below what was read.
+func (a appliedIDs) cut(next uint64) bool {
+	return a.from > next && a.above > next && (a.below > next || a.from > a.below)
 }
 
 // youngMints is what Token added for the applied mints of deposits that the finalized block, whose next deposit id is
 // next, does not have, those overdue (as in mint-beyond-deposits) left out: a source that lags explains them.
-func (r *wdRun) youngMints(ctx context.Context, applied []uint64, next uint64) (sum int64, err error) {
+// more says that there are such mints the lists cannot take off.
+func (r *wdRun) youngMints(ctx context.Context, applied appliedIDs, next uint64) (sum int64, more bool, err error) {
 	r.l.VaultNext = next
+	more = applied.cut(next)
 	records := r.e.mintPages()
-	for _, id := range applied {
+	for _, id := range applied.ids {
 		if id < next {
 			continue
 		}
 		a, ok := r.sight(checkBeyond, id)
-		if !ok || r.overdue(a) || !r.l.Beyond[id] && len(r.l.Beyond) >= wdAged {
+		if ok && r.overdue(a) {
+			continue
+		}
+		if !ok || !r.l.Beyond[id] && len(r.l.Beyond) >= wdAged {
+			more = true
 			continue
 		}
 		// only a mint Mint shows: an absent record would leave the watch
 		rec, err := records.record(ctx, id)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if rec.Status == 0 {
 			continue
 		}
 		o, ok, err := r.e.Ten.Mint.Order(ctx, id)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if ok {
 			r.l.Beyond[id] = true // so that what is taken off is overdue at some point
 			sum += int64(o.Net) + int64(o.Fee) + int64(o.Conversion)
+		} else {
+			more = true
 		}
 	}
-	return sum, nil
+	return sum, more, nil
 }
 
 // queue compares the queued claims with their records: each entry once, when it appears, and then only the bad ones
@@ -815,12 +851,15 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	for _, m := range open {
 		if m.Minted != m.Own {
-			r.l.BadMints[m.DepositID] = badMint{m.Minted, m.Own}
+			r.l.BadMints[m.DepositID] = badMint{Minted: m.Minted, Own: m.Own}
 		}
 	}
 	window, err := e.Ten.Mint.Window(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if r.l.MintNew {
+		r.l.MintSince, r.l.MintNew = window.MintedBelow, false
 	}
 	// no id from above on has a record: Mint raises it at every mint
 	below, above := window.MintedBelow, window.MintedAbove
@@ -914,6 +953,8 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	next := cursor
 	unseen := false
+	var uncompared []uint64 // evicted mints that could not be compared, and why the first
+	var cannot error
 	for _, id := range sortedKeys(records) {
 		rec := records[id]
 		own, known := r.l.Deposits[id]
@@ -933,7 +974,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		case rec.Status == 1:
 			if rec.Hash != own {
 				delete(r.l.GoodMints, id)
-				r.l.BadMints[id] = badMint{rec.Hash, own}
+				r.l.BadMints[id] = badMint{Minted: rec.Hash, Own: own}
 			} else {
 				delete(r.l.BadMints, id)
 				if judged && fresh[id] && haveDeep && rec.TimeMs <= deep {
@@ -943,19 +984,38 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 					r.l.GoodMints[id] = goodMint{rec.Hash, r.h.Head}
 				}
 			}
-		default: // evicted: only the archived record holds what was minted
+		default: // evicted: the archived record holds what was minted, else the order does
 			h, ok, err := r.archivedMint(id)
 			switch {
 			case err != nil:
 				judged = false
 				errs = append(errs, fmt.Errorf("%w: mint %d: %w", errNotYet, id, err))
 			case !ok:
-				if !slices.Contains(r.l.Unverified, id) {
-					r.l.Unverified = append(r.l.Unverified, id)
-					r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
+				why, err := r.compareEvicted(ctx, id)
+				listed := r.l.BadMints[id]
+				switch {
+				case err == nil && why != "":
+					if listed == (badMint{}) || listed.Why != "" {
+						r.l.BadMints[id] = badMint{Own: own, Why: why}
+					}
+				case err == nil:
+					if listed.Why != "" {
+						delete(r.l.BadMints, id)
+					}
+				case id < r.l.MintSince:
+					if !slices.Contains(r.l.Unverified, id) {
+						r.l.Unverified = append(r.l.Unverified, id)
+						r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
+					}
+				case listed != (badMint{}): // it fails as it is
+				default:
+					judged = false
+					if uncompared = append(uncompared, id); cannot == nil {
+						cannot = err
+					}
 				}
 			case h != own:
-				r.l.BadMints[id] = badMint{h, own}
+				r.l.BadMints[id] = badMint{Minted: h, Own: own}
 			}
 		}
 		// a record that is not yet deep stays in the walk: a replaced block can still change it
@@ -998,8 +1058,12 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	if unseen {
 		r.l.DepositBlock = 0 // read the logs again
 	}
-	if len(r.l.Unverified) > 0 {
-		e.alarm(AlarmMintUnverified, "depositIds", r.l.Unverified)
+	if cannot != nil {
+		errs = append(errs, fmt.Errorf("%w: %d evicted mints not compared, mint %d: %w", errNotYet, len(uncompared),
+			uncompared[0], cannot))
+	}
+	if shown := append(slices.Clone(r.l.Unverified), uncompared[:min(len(uncompared), wdBad)]...); len(shown) > 0 {
+		e.alarm(AlarmMintUnverified, "depositIds", shown)
 	}
 	for id, m := range r.l.BadMints {
 		if rec, ok := records[id]; ok && rec.Status == 1 && rec.Hash == m.Own {
@@ -1014,12 +1078,53 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		return summary(failed, func(ids map[uint64]bool) map[string]string {
 			out := map[string]string{"depositIds": idList(ids)}
 			for id := range ids {
-				out[dec(id)] = hexHash(r.l.BadMints[id].Minted) + " own " + hexHash(r.l.BadMints[id].Own)
+				m := r.l.BadMints[id]
+				minted := hexHash(m.Minted)
+				if m.Why != "" {
+					minted = "order: " + m.Why
+				}
+				out[dec(id)] = minted + " own " + hexHash(m.Own)
 			}
 			return out
 		})
 	})
 	return append(a, b...), errors.Join(append(errs, err1, err2)...)
+}
+
+// compareEvicted compares a mint whose record has left Mint, and that no archived record shows, with this relayer's
+// own deposit: by the order Mint holds, else by the one its history gives (not sought for a mint of before this
+// ledger). why is how they differ, "" if they do not.
+func (r *wdRun) compareEvicted(ctx context.Context, id uint64) (why string, err error) {
+	e := r.e
+	o, ok, err := e.Ten.Mint.Order(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		if id < r.l.MintSince || e.Records == nil {
+			return "", errors.New("loops: watchdog: Mint holds no order")
+		}
+		rec, err := e.Records.Get(ctx, archive.Orders, id)
+		if err != nil {
+			return "", err
+		}
+		if rec.Order == nil || rec.Order.DepositID != id || !rec.Final {
+			return "", errors.New("loops: watchdog: no final order in the history of Mint")
+		}
+		o = *rec.Order
+	}
+	raw, ok, err := e.Store.Report(depositReport(id))
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", errors.New("loops: watchdog: the deposit is not kept yet")
+	}
+	var d deposit
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return "", fmt.Errorf("loops: watchdog: deposit %d: %w", id, errors.Join(store.ErrCorrupt, err))
+	}
+	return orderDiffers(o, d), nil
 }
 
 // archivedMint is the hash of the archived record of a mint.

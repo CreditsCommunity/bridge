@@ -242,6 +242,12 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	}
 	s.money(ctx, e, &out, &failed, rec, found)
 	s.queue(e, &out, &failed)
+	if e.Ten.Token != nil {
+		p, err := e.Ten.Token.ParkedInfo(ctx)
+		if failed.note("parked balances", err) {
+			out.Parked = &ParkedStatus{Buckets: p.Buckets, Max: p.Max, CsUSDC: p.Parked.String()}
+		}
+	}
 	out.LeavingBonds, err = loops.ClearWaits(e)
 	failed.note("BondClear waits", err)
 	out.Incidents, err = acceptedIncidents(e)

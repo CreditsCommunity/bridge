@@ -249,6 +249,26 @@ func TestStatusShowsBondClear(t *testing.T) {
 	}
 }
 
+func TestStatusShowsParked(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Relayers: 3, Founders: 3, HolderCap: 300}, 3)
+	g.run(t, 2)
+	st, err := g.S.Status(ctx)
+	must(t, err)
+	if st.Parked == nil || *st.Parked != (control.ParkedStatus{Max: 8192, CsUSDC: "0.000000"}) {
+		t.Fatalf("%+v", st.Parked)
+	}
+	for i := range 256 {
+		g.W.ForceMint([32]byte{0: 0xaa, 31: byte(i)}, 20_000)
+	}
+	must(t, g.W.Token(0).Register(ctx))
+	st, err = g.S.Status(ctx)
+	must(t, err)
+	if st.Parked == nil || *st.Parked != (control.ParkedStatus{Buckets: 1, Max: 8192, CsUSDC: "5.120000"}) {
+		t.Fatalf("%+v %v", st.Parked, st.Unread)
+	}
+}
+
 func TestStatusShowsStoreLostFirst(t *testing.T) {
 	t.Parallel()
 	g := three(t)

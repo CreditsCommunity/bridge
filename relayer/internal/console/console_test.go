@@ -459,6 +459,29 @@ func TestEveryAlarmHasItsText(t *testing.T) {
 	}
 }
 
+// The parked balances are one line of the dashboard: the buckets, the sum and the alarms of them.
+func TestDashboardShowsParked(t *testing.T) {
+	x := newBox(t)
+	x.fake.StatusV = control.Status{
+		Parked: &control.ParkedStatus{Buckets: 3, Max: 8192, CsUSDC: "12.345678"},
+		Alarms: []string{"cs-low", loops.AlarmParkedListDiffers, loops.AlarmParkedTable},
+	}
+	c := x.login(t)
+	body := c.get("/").Body.String()
+	for _, want := range []string{"parked balances: 3 buckets of 8192, 12.345678 csUSDC; alarm " +
+		"parked-list-differs, parked-table", "history", "heap"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("no %q in the page", want)
+		}
+	}
+	x.fake.StatusV = control.Status{Parked: &control.ParkedStatus{Max: 8192, CsUSDC: "0.000000"}}
+	x.clk.T = x.clk.T.Add(time.Minute) // the status is read again
+	if body = c.get("/").Body.String(); !strings.Contains(body, "parked balances: 0 buckets of 8192, 0.000000 csUSDC") ||
+		strings.Contains(body, "; alarm") {
+		t.Error("the line without an alarm", body)
+	}
+}
+
 func TestServeStopsWithItsContext(t *testing.T) {
 	x := newBox(t)
 	ctx, cancel := context.WithCancel(context.Background())

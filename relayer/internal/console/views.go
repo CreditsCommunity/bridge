@@ -268,6 +268,26 @@ func pauseLines(b *block, s control.Status) {
 	}
 }
 
+// parkedLine is Token's parked balances, with the alarms of them.
+func parkedLine(b *block, s control.Status) {
+	x := s.Parked
+	if x == nil {
+		return
+	}
+	var alarms []string
+	for _, a := range s.Alarms {
+		if a == loops.AlarmParkedListDiffers || a == loops.AlarmParkedTable {
+			alarms = append(alarms, a)
+		}
+	}
+	line := fmt.Sprintf("parked balances: %d buckets of %d, %s csUSDC", x.Buckets, x.Max, x.CsUSDC)
+	if len(alarms) > 0 {
+		b.warn("%s; alarm %s", line, strings.Join(alarms, ", "))
+		return
+	}
+	b.say("%s", line)
+}
+
 func moneyLines(b *block, s control.Status) {
 	b.say("node wallet %s CS, submitter %s POL, Polygon wallet %s POL", s.NodeCS, s.SubmitterPOL, s.WalletPOL)
 	b.say("fees: %s CS in 24h, %s CS in 7d; %d timed reads today, %s CS", s.FeesCS24h, s.FeesCS7d, s.TimedReads,
@@ -338,6 +358,7 @@ func (s *Server) dashboard(ctx context.Context, d *pageData) {
 		for _, i := range v.Incidents {
 			o.warn("%s", incidentText(i))
 		}
+		parkedLine(o, v)
 		moneyLines(o, v)
 		if len(v.Sets) > 0 {
 			t := d.block("Signer sets")

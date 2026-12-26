@@ -14,6 +14,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
 
 // The honest situations applied-differs must not fail in, what it keeps between runs, and what it reads.
@@ -24,6 +25,11 @@ type tap struct {
 	reads  map[string]int
 	// lie changes Token's end of mintOrders; unseen hides Rewards' parts; closed answers stale for every Payout.
 	lie, unseen, closed bool
+	// equal makes Exchange's end of payouts Rewards'. ghost 1 shows a part 0:1 that Rewards never issued; ghost 2 no
+	// longer shows it, while the epoch still counts it.
+	equal bool
+	ghost int
+	w     *sim.World
 }
 
 func (t *tap) read(name string) {
@@ -129,7 +135,22 @@ type tapExchange struct {
 
 func (x tapExchange) Channels(ctx context.Context) ([]contracts.ChannelEnd, error) {
 	x.t.read("Exchange.Channels")
-	return x.Exchange.Channels(ctx)
+	out, err := x.Exchange.Channels(ctx)
+	if x.t.equal && err == nil {
+		from, ferr := x.t.w.Rewards(0).Channels(ctx)
+		if ferr != nil {
+			return nil, ferr
+		}
+		out = slices.Clone(out)
+		for _, src := range from {
+			for i := range out {
+				if src.Channel == "payouts" && out[i].Channel == "payouts" {
+					out[i].Counter, out[i].Acc = src.Counter, src.Acc
+				}
+			}
+		}
+	}
+	return out, err
 }
 
 func (x tapExchange) CopySet(ctx context.Context, n int64) (contracts.CopySet, error) {
@@ -160,13 +181,23 @@ func (x tapRewards) Channels(ctx context.Context) ([]contracts.ChannelEnd, error
 
 func (x tapRewards) Accounting(ctx context.Context, ep uint64) (contracts.Accounting, error) {
 	x.t.read("Rewards.Accounting")
-	return x.Rewards.Accounting(ctx, ep)
+	out, err := x.Rewards.Accounting(ctx, ep)
+	if x.t.ghost > 0 && out.Parts > 0 {
+		out.Parts++
+	}
+	return out, err
 }
 
 func (x tapRewards) Payout(ctx context.Context, ep uint64, n uint32) (string, bool, error) {
 	x.t.read("Rewards.Payout")
 	if x.t.unseen {
 		return "", false, nil
+	}
+	if x.t.ghost > 0 && n == 1 {
+		if x.t.ghost == 2 {
+			return "", false, nil
+		}
+		return alterRewards{x.Rewards}.Payout(ctx, ep, 0)
 	}
 	return x.Rewards.Payout(ctx, ep, n)
 }
@@ -483,8 +514,11 @@ func TestUndeliveredPayout(t *testing.T) {
 		deepen(c.W)
 	}
 	tp.unseen = false
-	if c.payoutRun(t, e) {
-		t.Fatal("seen, and still unverified")
+	for range 2 {
+		if c.payoutRun(t, e) {
+			t.Fatal("seen, and still unverified")
+		}
+		deepen(c.W)
 	}
 	tp.unseen = true
 	e.restart()
@@ -720,33 +754,123 @@ func TestAppliedReads(t *testing.T) {
 	t.Log("256 on their way, of the check:", count())
 }
 
-// A replaced block takes the terms read in it or just before it, which Rewards may not have issued after all, and
-// leaves the older ones: they cannot be read again.
+// look is a run of the watchdog without priming the store, which would hide a replacement. Nothing may fail.
+func (c *cluster) look(t *testing.T, e *env) {
+	t.Helper()
+	must(t, e.L.Refresh(ctx))
+	e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, e.W))}
+	found, _ := loops.RunWatchdog(ctx, e.L)
+	if len(found) != 0 {
+		t.Fatal(found)
+	}
+}
+
+// pass is n stretches of blocks that the watch of e sees.
+func (c *cluster) pass(t *testing.T, e *env, n int) {
+	t.Helper()
+	for range n {
+		deepen(c.W)
+		must(t, e.L.Refresh(ctx))
+	}
+}
+
+// keptGhost is a relayer that keeps the terms of the part on its way and of one that was never issued.
+func keptGhost(t *testing.T) (*cluster, *env, *tap) {
+	t.Helper()
+	c, e, tp := paidEpoch(t)
+	tp.w, tp.ghost = c.W, 1
+	for range 3 {
+		c.look(t, e)
+		c.pass(t, e, 1)
+	}
+	tp.ghost = 2
+	return c, e, tp
+}
+
+// A replaced stretch held a part; the counters agree when the mark is seen. Later a real part is on its way.
+func TestPayoutTermOfAReplacedStretchIsNoProof(t *testing.T) {
+	t.Parallel()
+	c, e, tp := keptGhost(t)
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	tp.equal = true
+	c.pass(t, e, 1)
+	c.look(t, e)
+	tp.equal = false
+	c.pass(t, e, 5)
+	for range 4 {
+		c.look(t, e)
+		c.pass(t, e, 1)
+	}
+}
+
+// Two marks, and no run of the check while the first was the newest.
+func TestPayoutTermAndAMissedMark(t *testing.T) {
+	t.Parallel()
+	c, e, _ := keptGhost(t)
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	c.pass(t, e, 6)
+	first := e.L.Health.LastUncertain
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	c.pass(t, e, 6)
+	if first == 0 || e.L.Health.LastUncertain <= first {
+		t.Fatal(first, e.L.Health.LastUncertain)
+	}
+	for range 4 {
+		c.look(t, e)
+		c.pass(t, e, 1)
+	}
+}
+
+// A replaced block takes the terms read within a proof depth before it, and leaves the older ones: they cannot be read
+// again.
 func TestReplacedBlockAndPayoutTerms(t *testing.T) {
 	t.Parallel()
 	for name, old := range map[string]bool{"just read": false, "read long before": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c, e, tp := paidEpoch(t)
-			if c.payoutRun(t, e) {
-				t.Fatal("unverified")
+			for range 3 {
+				c.look(t, e)
+				c.pass(t, e, 1)
 			}
 			if old {
-				deepen(c.W)
-				must(t, e.L.Refresh(ctx))
+				c.pass(t, e, 5)
+				c.look(t, e)
 			}
 			c.W.ReplaceCreditsBlock(e.L.Health.Head)
 			tp.unseen = true
 			// twice: what was dropped or kept once stays so
 			for range 2 {
-				deepen(c.W)
-				must(t, e.L.Refresh(ctx))
-				e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, e.W))}
-				_, _ = loops.RunWatchdog(ctx, e.L)
-				if e.L.Health.LastUncertain == 0 || e.alarm(loops.AlarmPayoutsUnverified) == old {
-					t.Fatal(e.L.Health.LastUncertain, e.L.Alarms)
+				c.pass(t, e, 1)
+				c.look(t, e)
+				if e.alarm(loops.AlarmPayoutsUnverified) == old {
+					t.Fatal(e.L.Health, e.L.Alarms)
 				}
 			}
 		})
 	}
+}
+
+// A part read once only is not kept, and a false part is found while a kept one is on its way.
+func TestPayoutTermsKeptAndAFalsePart(t *testing.T) {
+	t.Parallel()
+	c, e, tp := paidEpoch(t)
+	c.look(t, e)
+	tp.unseen = true
+	c.look(t, e)
+	if !e.alarm(loops.AlarmPayoutsUnverified) {
+		t.Fatal("kept after one reading", e.L.Alarms)
+	}
+	tp.unseen = false
+	for range 2 {
+		c.look(t, e)
+		c.pass(t, e, 1)
+	}
+	tp.unseen = true
+	f, err := cert.NewPayout(0, 1, []cert.Share{{Wallet: user(9), Ppb: 1_000_000_000}})
+	must(t, err)
+	if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	c.wantDiffers(t, e)
 }

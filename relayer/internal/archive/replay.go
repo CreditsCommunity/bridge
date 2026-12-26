@@ -181,6 +181,22 @@ type ReplayOption func(*replayOptions)
 
 type replayOptions struct {
 	usable func(ctx context.Context, s ReplayState) (bool, error)
+	kept   *checkpoint
+}
+
+// keptAt resumes from c, a state a stopped replay left in memory, before any stored checkpoint. No snapshot confirmed
+// it: only for a replay whose results are checked against the chain.
+func keptAt(c *checkpoint) ReplayOption {
+	return func(o *replayOptions) { o.kept = c }
+}
+
+// stoppedAt is the state as a later replay can resume from it, nil when s is not of a Replayer.
+func stoppedAt(s ReplayState) *checkpoint {
+	r, ok := s.(*replayState)
+	if !ok || r.n == 0 {
+		return nil
+	}
+	return &checkpoint{Code: r.sum, LastTx: r.last, State: r.state, n: r.n}
 }
 
 // From resumes only from a checkpoint whose state usable accepts; without it the newest one is taken.
@@ -189,6 +205,10 @@ func From(usable func(ctx context.Context, s ReplayState) (bool, error)) ReplayO
 }
 
 type replayState struct {
+	// sum is that of the byte code, last the last transaction the state has seen
+	sum  string
+	last credits.TxID
+
 	r       *Replayer
 	engine  engine
 	target  cert.Target
@@ -557,6 +577,7 @@ type checkpoint struct {
 	Code   string       // sha256_classes of the byte code
 	LastTx credits.TxID // the last transaction the state has seen
 	State  []byte
+	n      uint64 // transactions seen, of one kept in memory
 }
 
 func (r *Replayer) targetOf(contract [32]byte) (cert.Target, error) {
@@ -625,8 +646,11 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 		<-r.busy
 		return nil, err
 	}
-	s := &replayState{r: r, engine: e, target: target, cancel: cancel}
+	s := &replayState{r: r, engine: e, target: target, cancel: cancel, sum: sum}
 	err = r.run(ctx, s, contract, sum, in, until, o)
+	if s.n > 0 {
+		s.last = in[s.n-1].tx.ID
+	}
 	if s.n > 0 && (err == nil || errors.Is(err, ErrUnresolved)) {
 		if _, serr := r.compareSnapshots(ctx, s); serr != nil {
 			err = serr
@@ -813,6 +837,20 @@ func (r *Replayer) keep(ctx context.Context, s *replayState, contract [32]byte, 
 // resume sets s to the newest checkpoint that fits the history and that the caller can start from.
 func (r *Replayer) resume(ctx context.Context, s *replayState, contract [32]byte, sum string, in []input,
 	o replayOptions) (bool, error) {
+	if c := o.kept; c != nil && c.Code == sum && c.n > 0 && c.n <= uint64(len(in)) && in[c.n-1].tx.ID == c.LastTx {
+		s.state, s.n = c.State, c.n
+		ok := true
+		if o.usable != nil {
+			var err error
+			if ok, err = o.usable(ctx, s); err != nil {
+				return false, err
+			}
+		}
+		if ok {
+			return true, nil
+		}
+		s.state, s.n = nil, 0
+	}
 	if r.store == nil {
 		return false, nil
 	}

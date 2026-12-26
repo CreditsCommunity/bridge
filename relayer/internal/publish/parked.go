@@ -1,13 +1,14 @@
 package publish
 
 // The parked lists (spec 5.5.2 "Parking", 7.10 "Parked lists"): parked/<bucket>.json, the 256 leaves of a bucket, and
-// parked/index.json, for each wallet with something still parked its [bucket, index] pairs. A list is checked here for
+// the index of the wallets. parked/index/<xyz>.json says of each wallet whose key starts with the hex digits xyz, and
+// that has something parked, its [bucket, index] pairs; parked/index.json which buckets are served, so that a wallet
+// with no entry, or no part, has nothing parked in those and is not known of in the others. A list is checked here for
 // its form alone; whether it gives the root Token holds is the reader's to check.
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,9 +24,11 @@ import (
 const (
 	// ParkedRows are the leaves of a bucket.
 	ParkedRows = 256
-	// an index larger than this is split by the first character of the wallets
-	maxParkedIndex = 1 << 20
-	parkedIndex    = "index"
+	// ParkedParts are the parts of the index: the first three hex digits of a wallet's key.
+	ParkedParts = 4096
+	// what is read of one: all the leaves of a full table would be under this
+	maxParkedPart = 1 << 28
+	parkedIndex   = "index"
 )
 
 // ParkedRow is a leaf: the wallet and its amount in csUSDC with 6 decimals. Both are "" only for a taken leaf whose
@@ -43,11 +46,22 @@ type ParkedFile struct {
 	Root   string      `json:"root"`
 }
 
-// ParkedIndex is parked/index.json, or a part of it. When it is split Wallets is empty and Split names the parts,
-// parked/index-<c>.json for the wallets whose base58 text starts with c.
+// ParkedIndex is a part of the index, parked/index/<xyz>.json.
 type ParkedIndex struct {
 	Wallets map[string][][2]uint64 `json:"wallets"`
-	Split   []string               `json:"split"`
+}
+
+// ParkedHead is parked/index.json. Buckets are the ranges, both ends included, of those served.
+type ParkedHead struct {
+	Parts   int         `json:"parts"`
+	Buckets [][2]uint64 `json:"buckets"`
+}
+
+// ParkedPart is the part of the index that holds wallet.
+func ParkedPart(wallet [32]byte) string { return fmt.Sprintf("%02x%x", wallet[0], wallet[1]>>4) }
+
+func isParkedPart(s string) bool {
+	return len(s) == 3 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 // ParkedUnits reads the amount of a row: above nothing and below 1 csUSDC, in 10^-6 units.
@@ -92,14 +106,7 @@ func (f ParkedFile) Check() error {
 }
 
 // parkedName reports that name is a file of the parked tree.
-func parkedName(name string) bool {
-	part, split := strings.CutPrefix(name, parkedIndex+"-")
-	if split {
-		b, err := base58.Decode(part)
-		return len(part) == 1 && err == nil && len(b) > 0
-	}
-	return name == parkedIndex || number(name)
-}
+func parkedName(name string) bool { return name == parkedIndex || number(name) }
 
 // PutParked publishes the list of a bucket.
 func (p *Publisher) PutParked(f ParkedFile) error {
@@ -127,48 +134,38 @@ func (p *Publisher) RemoveParked(bucket uint64) error {
 	return syncDir(filepath.Dir(path))
 }
 
-// PutParkedIndex publishes the index of the wallets: one file, or one for each first character when that passes 1 MB.
-func (p *Publisher) PutParkedIndex(wallets map[string][][2]uint64) error {
-	whole := ParkedIndex{Wallets: wallets, Split: []string{}}
+// PutParkedPart publishes a part of the index. A file that says the same already is left as it is.
+func (p *Publisher) PutParkedPart(part string, wallets map[string][][2]uint64) error {
+	if !isParkedPart(part) {
+		return errName
+	}
 	if wallets == nil {
-		whole.Wallets = map[string][][2]uint64{}
+		wallets = map[string][][2]uint64{}
 	}
-	data, err := json.Marshal(whole)
-	if err != nil {
-		return fmt.Errorf("publish: %w", err)
-	}
-	if len(data) <= maxParkedIndex {
-		return p.put(whole, "parked", parkedIndex+".json")
-	}
-	parts := map[string]map[string][][2]uint64{}
-	for w, at := range wallets {
-		if w == "" {
-			return invalid(errors.New("a wallet"))
-		}
-		if parts[w[:1]] == nil {
-			parts[w[:1]] = map[string][][2]uint64{}
-		}
-		parts[w[:1]][w] = at
-	}
-	head := ParkedIndex{Wallets: map[string][][2]uint64{}, Split: []string{}}
-	for c, part := range parts {
-		if err := p.put(ParkedIndex{Wallets: part, Split: []string{}}, "parked", parkedIndex+"-"+c+".json"); err != nil {
-			return err
-		}
-		head.Split = append(head.Split, c)
-	}
-	slices.Sort(head.Split)
-	// the head last: what it names is there
-	return p.put(head, "parked", parkedIndex+".json")
+	return p.putChanged(ParkedIndex{Wallets: wallets}, maxParkedPart, "parked", parkedIndex, part+".json")
 }
 
-// GetParkedIndex reads the index, or with part a part of it.
-func (p *Publisher) GetParkedIndex(part string) (ParkedIndex, bool, error) {
-	name := parkedIndex
-	if part != "" {
-		name += "-" + part
+// GetParkedPart reads a part of the index.
+func (p *Publisher) GetParkedPart(part string) (ParkedIndex, bool, error) {
+	var v ParkedIndex
+	if !isParkedPart(part) {
+		return v, false, errName
 	}
-	return getFile[ParkedIndex](p, "parked", name+".json")
+	ok, err := p.getUpTo(&v, maxParkedPart, "parked", parkedIndex, part+".json")
+	return v, ok, err
+}
+
+// PutParkedHead publishes parked/index.json, unless it says that already.
+func (p *Publisher) PutParkedHead(buckets [][2]uint64) error {
+	if buckets == nil {
+		buckets = [][2]uint64{}
+	}
+	return p.putChanged(ParkedHead{Parts: ParkedParts, Buckets: buckets}, maxOwnRead, "parked", parkedIndex+".json")
+}
+
+// GetParkedHead reads parked/index.json.
+func (p *Publisher) GetParkedHead() (ParkedHead, bool, error) {
+	return getFile[ParkedHead](p, "parked", parkedIndex+".json")
 }
 
 // Parked reads the list a peer serves of bucket. It is data: the reader checks it against Token's root.

@@ -78,8 +78,10 @@ func CallEntries(target cert.Target, r credits.ContractTx, answer string) []Call
 }
 
 func batchEntries(ty cert.Type, text string, report bool, answer string) []CallEntry {
-	if len(text) > maxBatchText || strings.Count(text, "\n") >= maxEntries {
-		return nil // no contract takes it
+	// the contract counts the length of its text in characters, and skips entries it does not check: only the number
+	// of entries is held here, as what a successful call carried is to be read
+	if strings.Count(text, "\n") >= maxEntries {
+		return nil
 	}
 	lines, answers := strings.Split(text, "\n"), strings.Split(answer, "\n")
 	out := make([]CallEntry, len(lines))
@@ -94,6 +96,15 @@ func batchEntries(ty cert.Type, text string, report bool, answer string) []CallE
 	return out
 }
 
+// TookEffect reports that answer, a batch call's line for an entry, says the entry changed something: a certificate
+// applied, or a report recorded.
+func TookEffect(report bool, answer string) bool {
+	if report {
+		return answer == "mismatch" || strings.HasPrefix(answer, "ok ")
+	}
+	return answer == "applied"
+}
+
 // AppliedEntries are those of CallEntries that took effect: of a successful single call its one, of a successful batch
 // the entries answered applied, and of a report's those recorded (ok, mismatch). A failed call has none.
 func AppliedEntries(target cert.Target, r credits.ContractTx, answer string) (out []CallEntry) {
@@ -102,8 +113,7 @@ func AppliedEntries(target cert.Target, r credits.ContractTx, answer string) (ou
 	}
 	batch := r.Method == mRelayMany || r.Method == mMintMany || r.Method == mReportMany
 	for _, e := range CallEntries(target, r, answer) {
-		recorded := e.Report && (e.Answer == "mismatch" || strings.HasPrefix(e.Answer, "ok "))
-		if !batch || recorded || !e.Report && e.Answer == "applied" {
+		if !batch || TookEffect(e.Report, e.Answer) {
 			out = append(out, e)
 		}
 	}

@@ -130,7 +130,7 @@ type ContractTx struct {
 	StateTx        TxID
 	Success        bool
 	StartTx        TxID
-	// Return, of a state row, is what the call answered, if it is a string of at most 32 bytes; else empty.
+	// Return, of a state row, is what the call answered, if it is a string of at most 256 bytes; else empty.
 	Return string
 	TimeMs int64
 	FeeCS  units.CS

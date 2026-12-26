@@ -824,10 +824,10 @@ func TestParkedBucketMadeAgainIsTakenFromAPeer(t *testing.T) {
 	real := e.L.Ten.Token
 	e.L.Ten.Token = fewerToken{formerList{real, contracts.ParkedList{Rows: rows, Root: merkle.Root(leaves)}}, 1}
 	e.L.Peers = noPeers{}
+	e.L.Chain = hidden(e.L.Chain) // nothing says what the taken leaves held
 	e.parkedStep(t)
 	e.L.Ten.Token, e.L.Peers = real, clusterPeers{c: c}
 	e.members()
-	e.L.Chain = hidden(e.L.Chain)
 	for range 4 {
 		deepen(c.W)
 		e.parkedStep(t)
@@ -855,7 +855,7 @@ func TestParkedPendingCallsAreBounded(t *testing.T) {
 		e.parkedStep(t)
 	}
 	asked := 0
-	e.L.Ten.Token = countedToken{e.Ten.Token, &asked}
+	e.L.Ten.Token = askedToken{e.Ten.Token, &asked}
 	chain := e.L.Chain
 	for b := range 50 {
 		chain = neverApplied(chain, uint64(b), 1, smallWallet(b*256+1), smallAmount(b*256+1))
@@ -868,12 +868,12 @@ func TestParkedPendingCallsAreBounded(t *testing.T) {
 	}
 }
 
-type countedToken struct {
+type askedToken struct {
 	contracts.Token
 	n *int
 }
 
-func (c countedToken) Parked(ctx context.Context, b uint64) (contracts.ParkedList, bool, error) {
+func (c askedToken) Parked(ctx context.Context, b uint64) (contracts.ParkedList, bool, error) {
 	*c.n++
 	return c.Token.Parked(ctx, b)
 }

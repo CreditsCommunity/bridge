@@ -116,10 +116,8 @@ func parseCall(r credits.ContractTx, t cert.Target) (rwCall, bool) {
 			c.Method = rwReportMethod
 		}
 	case (r.Method == "mintMany" || r.Method == "reportMany") && t == cert.TargetMint:
+		// one that cannot be read is kept with no entry: a successful one is never passed over
 		entries := contracts.CallEntries(t, r, "")
-		if len(entries) == 0 {
-			return c, false
-		}
 		c.Method = rwMintBatch
 		if r.Method == "reportMany" {
 			c.Method = rwReportBatch
@@ -159,10 +157,8 @@ func (c rwCall) entries() (out []rwCall, ok bool) {
 		one.Method, one.Answer = rwMintMethod, answerOf(line)
 		if c.Method == rwReportBatch {
 			one.Method = rwReportMethod
-			if _, joined := one.Answer.joined(); !joined {
-				continue
-			}
-		} else if one.Answer != rwApplied {
+		}
+		if !contracts.TookEffect(c.Method == rwReportBatch, line) {
 			continue
 		}
 		out = append(out, one)

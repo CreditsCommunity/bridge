@@ -36,6 +36,8 @@ type parkedRead struct {
 	err     error // of the last pass
 	stop    atomic.Bool
 	done    atomic.Uint64 // transactions of the history processed
+	// kept is where the last pass stopped: the next one goes on from it, so that interruptions cannot hold it back
+	kept *checkpoint
 }
 
 // ParkedRows gives the 256 leaves that the buckets asked for had when they were made, those that are read. buckets are
@@ -132,11 +134,11 @@ func (a *Archive) readParked(ctx context.Context, lowest uint64) (made uint64, w
 	p := &a.parked
 	var failed error
 	var seen uint64
-	s, err := a.replayer.Replay(ctx, a.o.Contracts[targets[Parked]], func(s ReplayState) bool {
-		p.done.Store(s.Transactions())
-		if p.stop.Load() {
-			return true
-		}
+	a.mu.Lock()
+	kept := p.kept
+	a.mu.Unlock()
+	// of keeps the rows of the buckets this transaction made and reports that nothing more is wanted
+	of := func(s ReplayState) bool {
 		if _, _, ok, _ := s.Applied(); !ok {
 			return false
 		}
@@ -179,14 +181,26 @@ func (a *Archive) readParked(ctx context.Context, lowest uint64) (made uint64, w
 			}
 		}
 		return true
+	}
+	s, err := a.replayer.Replay(ctx, a.o.Contracts[targets[Parked]], func(s ReplayState) bool {
+		p.done.Store(s.Transactions())
+		// the rows of this transaction are taken first: a pass that goes on from here does not see it again
+		done := of(s)
+		return done || p.stop.Load()
 	}, From(func(ctx context.Context, s ReplayState) (bool, error) {
 		info, err := s.ParkedInfo(ctx)
 		return info.Buckets <= lowest, err
-	}))
+	}), keptAt(kept))
 	if err != nil && !errors.Is(err, ErrUnresolved) {
 		return 0, false, err
 	}
 	defer s.Close()
+	a.mu.Lock()
+	p.kept = nil
+	if s.Stopped() {
+		p.kept = stoppedAt(s)
+	}
+	a.mu.Unlock()
 	switch {
 	case failed != nil:
 		return 0, false, failed

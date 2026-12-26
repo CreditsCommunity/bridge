@@ -10,6 +10,10 @@
 # anvil (with contracts/evm's libraries installed), node 20, python3 with thriftpy2, pynacl and base58.
 # E2E_RELEASE=1 runs the relayers as released, built with no tags (no fault switches): for the suites that switch no
 # fault on and jump no clock (smoke).
+# E2E_READERS=1 (harness) runs an executor of its own for each relayer's reads (-Xmx of E2E_READER_HEAP MB), and ends
+# the run rather than let the machine swap. E2E_SUBMIT_TURN is the relayers' submit_turn (5s), E2E_RELAYER_METER the
+# seconds between two reports of their loop times. Every run records the machine's load (logs/machine.jsonl) and sums
+# it up in e2e.json and summary.txt.
 # E2E_USERS=a,b,c runs each relayer as its own OS user (sudo -n), so that the key isolation check is the real one.
 set -euo pipefail
 

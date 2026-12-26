@@ -1077,7 +1077,9 @@ func (r *Relayer) guard(ctx context.Context) guarded {
 		r.head.mu.Unlock()
 	}
 	publish := func(ok bool) {
-		r.gate.publish(&verdict{began: began, env: now.Snapshot(), ok: ok}, since)
+		if r.gate.publish(&verdict{began: began, env: now.Snapshot(), ok: ok}, since) && ok {
+			meter.Event("verdict", "", now.Health.Head)
+		}
 	}
 	keep := func() {
 		e := now.Snapshot()

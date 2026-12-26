@@ -51,6 +51,10 @@ type loadReport struct {
 	OtherRefused int `json:"otherRefused"`
 	// Calls is the time line of the run: every call to Mint, Token and Exchange from the first Mint call on.
 	Calls []string `json:"calls"`
+	// Orders is each mint order on each relayer (orders.go).
+	Orders []orderLine `json:"orders"`
+	// Run are the hops, the calls, the CS spent and the machine's load (measure.go).
+	Run runFigures `json:"run"`
 }
 
 func load(e *harness.Env) []Scenario {
@@ -102,6 +106,11 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 	if err := os.Setenv("E2E_METER", "1"); err != nil {
 		return "", err
 	}
+	wave, err := openWindow(ctx, e, fmt.Sprintf("== load: %d deposits", loadDeposits))
+	if err != nil {
+		return "", err
+	}
+	wave.start = startCold
 	if err := e.StartAll(); err != nil {
 		return "", err
 	}
@@ -122,6 +131,21 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var items hopItems
+	for i, id := range ids {
+		items.deposits = append(items.deposits, item{id: id, startMs: wave.from.UnixMilli(), wallet: users[i].Public()})
+	}
+	if report.Run, err = figures(ctx, e, wave, items); err != nil {
+		return "", err
+	}
+	rows, err := contractRows(ctx, e, e.Contracts.Mint)
+	if err != nil {
+		return "", err
+	}
+	if report.Orders, err = loadOrders(ctx, e, loadTimes(rows, cert.Mint).first.ms, ids); err != nil {
+		return "", err
+	}
+	e.Summarise(orderTable(report.Orders))
 	data, err := json.Marshal(report)
 	if err != nil {
 		return "", err

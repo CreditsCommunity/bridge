@@ -183,6 +183,37 @@ def make_contract(c, inner=None):
     return address
 
 
+COUNTER = """import com.credits.scapi.v0.SmartContract;
+
+public class Counter extends SmartContract {
+    private int count;
+
+    public Counter() {
+        super();
+    }
+
+    public void inc() {
+        count++;
+    }
+
+    public int get() {
+        return count;
+    }
+}
+"""
+
+
+def compiled_counter(engine):
+    """The byte code of COUNTER as the executor of engine compiles it: [(name, code)]."""
+    c = engine.ex.client()
+    try:
+        r = c.compileSourceCode(COUNTER, engine.h.EXECUTOR_VERSION)
+    finally:
+        c.close()
+    assert r.status.code == 0, r.status.message
+    return [(o.name, o.byteCode) for o in r.byteCodeObjects]
+
+
 # ---- chain ------------------------------------------------------------------------------------------------------------
 def test_blocks_chain_hashes(chain):
     for _ in range(5):

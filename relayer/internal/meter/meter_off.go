@@ -15,3 +15,9 @@ func Since(string, time.Time) {}
 
 // Read does nothing.
 func Read(context.Context, [32]byte, string, time.Time) {}
+
+// Event does nothing.
+func Event(string, string, int64) {}
+
+// First does nothing.
+func First(string, string, int64) {}

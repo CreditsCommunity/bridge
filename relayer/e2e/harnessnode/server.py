@@ -35,6 +35,7 @@ import deploy_tx  # noqa: E402
 
 import blocks  # noqa: E402
 import meter  # noqa: E402
+import readers  # noqa: E402
 
 FLOW_TIMEOUT_S = 90                   # then "Transaction in progress"
 MAX_PAGE = 100                        # limitPage
@@ -267,9 +268,9 @@ def load_executor_harness():
 class ExecutorEngine:
     """blocks.Chain's engine on one executor process, driven as the node drives it."""
 
-    def __init__(self, jar, jdk, work):
+    def __init__(self, jar, jdk, work, java_opts=()):
         h = self.h = load_executor_harness()
-        self.ex = h.Executor(jar, jdk, work)
+        self.ex = h.Executor(jar, jdk, work, java_opts)
         self._ids = itertools.count(1000)
         times = self._times = {}                       # access id of a transaction -> its block time
 
@@ -402,8 +403,7 @@ def offset_clock(path):
     return now
 
 
-def main(argv):
-    import base58
+def arguments(argv):
     ap = argparse.ArgumentParser(description="The harness node (tests only)")
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--host", default="127.0.0.1")
@@ -418,12 +418,21 @@ def main(argv):
     ap.add_argument("--clock-offset", metavar="FILE",
                     help="seconds the node's clock runs ahead of the machine's, read at each use")
     ap.add_argument("--meter", type=int, metavar="SECONDS", help="print what the calls took, every so often (meter.py)")
+    ap.add_argument("--reader", action="append", default=[], metavar="B58",
+                    help="a wallet whose getters run on an executor of its own (readers.py)")
+    ap.add_argument("--reader-heap", type=int, default=384, metavar="MB", help="the -Xmx of each of those executors")
     a = ap.parse_args(argv)
     if len(a.jar) != 1:
-        ap.error("one --jar: a harness node runs one executor")
-    name, _, path = a.jar[0].partition("=")
-    if not path:
+        ap.error("one --jar: every executor of a harness node runs the same")
+    if "=" not in a.jar[0]:
         ap.error("--jar takes NAME=PATH")
+    return a
+
+
+def main(argv):
+    import base58
+    a = arguments(argv)
+    name, _, path = a.jar[0].partition("=")
     funds = {}
     for item in a.fund:
         wallet, _, cs = item.partition("=")
@@ -434,6 +443,7 @@ def main(argv):
         done = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: done.set())
+        own = {}
         try:
             engine.start()
             chain = blocks.Chain(engine, funds=funds, history=a.history, block_ms=a.block_ms,
@@ -443,6 +453,16 @@ def main(argv):
                 engine = meter.Meter(engine, a.jdk)
                 chain.engine = engine
             node = Node(chain, a.port, a.block_ms, a.host)
+            if a.reader:
+                for i, wallet in enumerate(a.reader):
+                    reader = ExecutorEngine(path, a.jdk, os.path.join(a.work or tmp, f"reader-{i + 1}"),
+                                            [f"-Xmx{a.reader_heap}m", f"-Dharness.reader={i + 1}"])
+                    own[base58.b58decode(wallet)] = reader
+                    reader.start()
+                pool = readers.Readers(own)
+                pool.attach(chain)
+                pool.watch(10)
+                print(f"harness node: {len(own)} executors for reads, -Xmx{a.reader_heap}m each", flush=True)
             if a.meter:
                 engine.watch(chain, node.handler, a.meter)
             node.start()
@@ -450,6 +470,8 @@ def main(argv):
             done.wait()
             node.stop()
         finally:
+            for reader in own.values():
+                reader.stop()
             engine.stop()
     return 0
 

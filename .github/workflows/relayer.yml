@@ -73,13 +73,17 @@ on:
         type: string
         default: ''
       e2e_stress_relayers:
-        description: Its relayers (not for network-stress)
+        description: Its relayers (network-stress too, on the five nodes)
         type: string
         default: '7'
       e2e_stress_turn:
         description: Its relayers' submit_turn (15s is the default of operators)
         type: string
         default: '5s'
+      e2e_readers:
+        description: In the load and stress suites, an executor of its own for each relayer's reads
+        type: boolean
+        default: false
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -88,7 +92,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
   cancel-in-progress: true
 
 permissions:
@@ -557,6 +561,9 @@ jobs:
       E2E_NET_SUITE: ${{ matrix.suite }}
       E2E_STRESS: ${{ inputs.e2e_stress_args }}
       E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
+      # each node runs its own executor: with at most five relayers, each reads on one of its own
+      E2E_RELAYERS: ${{ inputs.e2e_stress == 'network-stress' && inputs.e2e_stress_relayers || '' }}
+      E2E_RELAYER_METER: '10'
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       E2E_REPO: ${{ github.workspace }}
@@ -642,6 +649,7 @@ jobs:
         run: |
           tail -150 /tmp/testnet-run/tokens.log 2>/dev/null || echo "no tokens.log"
           cat /tmp/testnet-run/e2e.json 2>/dev/null || echo "no e2e.json"
+          { echo '```'; cat /tmp/testnet-run/e2e/summary.txt 2>/dev/null || echo "no summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       # the logs hold no key: keys are in the relayers' own directories and the nodes' folders, which are not uploaded
       - name: Logs
@@ -652,6 +660,7 @@ jobs:
           path: |
             /tmp/testnet-run/e2e.json
             /tmp/testnet-run/e2e/logs
+            /tmp/testnet-run/e2e/summary.txt
             /tmp/testnet-run/tokens.log
             /tmp/testnet-run/fund.log
             /tmp/testnet-run/n*/node.log
@@ -759,6 +768,9 @@ jobs:
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       E2E_USERS: relayer1,relayer2,relayer3
+      E2E_READERS: ${{ inputs.e2e_readers && '1' || '' }}
+      E2E_RELAYER_METER: '10'
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
     steps:
       - uses: actions/checkout@v4
 
@@ -816,6 +828,11 @@ jobs:
       - name: Load
         run: HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work load
 
+      - name: Figures
+        if: always()
+        run: |
+          { echo '```'; cat /tmp/e2e-work/summary.txt 2>/dev/null || echo "no summary.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
       # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
       - name: Logs
         if: always()
@@ -826,6 +843,7 @@ jobs:
             /tmp/e2e-work/logs
             /tmp/e2e-work/e2e.json
             /tmp/e2e-work/load.json
+            /tmp/e2e-work/summary.txt
           retention-days: 7
 
   # the stress suites, on demand: one bridge, one job (relayer/e2e/scenarios/stress.go)
@@ -840,6 +858,8 @@ jobs:
       E2E_RELAYERS: ${{ inputs.e2e_stress_relayers }}
       E2E_STRESS: ${{ inputs.e2e_stress_args }}
       E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
+      E2E_READERS: ${{ inputs.e2e_readers && '1' || '' }}
+      E2E_RELAYER_METER: '10'
     steps:
       - uses: actions/checkout@v4
 
@@ -907,6 +927,11 @@ jobs:
           vmstat -t 30 > "$RUNNER_TEMP/machine/vmstat.log" &
           HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
 
+      - name: Figures
+        if: always()
+        run: |
+          { echo '```'; cat /tmp/e2e-work/summary.txt 2>/dev/null || echo "no summary.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
       # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
       - name: Logs
         if: always()
@@ -916,6 +941,7 @@ jobs:
           path: |
             /tmp/e2e-work/logs
             /tmp/e2e-work/e2e.json
+            /tmp/e2e-work/summary.txt
             ${{ runner.temp }}/machine
           retention-days: 7
 

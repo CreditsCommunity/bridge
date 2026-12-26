@@ -8,7 +8,7 @@ so run.sh (CONTRACTS=1 TOKENS=1 FUND=1) runs it as
 
 It runs $RELAYER_E2E_BIN (relayer/e2e/run.sh with E2E_BUILD_ONLY=1 built it, and the relayers next to it) in the network
 mode on that network and exits with its code; <work_dir>/e2e.json is its report. The environment is run.sh's:
-RELAYER_E2E_BIN, E2E_REPO, CREDITS_NODE, HARNESS_JAR, HARNESS_JDK, E2E_USERS.
+RELAYER_E2E_BIN, E2E_REPO, CREDITS_NODE, HARNESS_JAR, HARNESS_JDK, E2E_USERS and, when not 7, E2E_RELAYERS.
 """
 import json
 import os
@@ -23,7 +23,7 @@ def command(work, nodes, environ):
     work = pathlib.Path(work).resolve()
     binary = environ["RELAYER_E2E_BIN"]
     env = dict(environ, E2E_NET_WORK=str(work), E2E_NET_NODES=str(nodes), E2E_BIN=os.path.dirname(binary))
-    argv = [binary, "-mode", "network", "-work", str(work / "e2e"), "-relayers", "7", "-suite", environ.get("E2E_NET_SUITE") or "network",
+    argv = [binary, "-mode", "network", "-work", str(work / "e2e"), "-relayers", environ.get("E2E_RELAYERS") or "7", "-suite", environ.get("E2E_NET_SUITE") or "network",
             "-json", str(work / "e2e.json")]
     return argv, env
 

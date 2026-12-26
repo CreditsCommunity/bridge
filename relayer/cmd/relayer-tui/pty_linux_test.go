@@ -141,6 +141,7 @@ func TestTheProgramInATerminal(t *testing.T) {
 	out.wait(t, "relayer 3: Active")
 	send("\x10") // ctrl+p
 	out.wait(t, "proceed? [y/N]")
+	time.Sleep(1500 * time.Millisecond) // the question is read
 	send("y")
 	out.wait(t, "Token.pause: sent")
 	send("\r")

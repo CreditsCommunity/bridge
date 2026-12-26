@@ -35,6 +35,7 @@ type fake struct {
 	*controltest.Fake
 	mu                                                    sync.Mutex
 	statusErr, execErr, prepareErr                        error
+	pendingErr, incidentsErr, alignErr                    error
 	statusCalls, pendingCalls, alignCalls, incidentsCalls int
 }
 
@@ -50,7 +51,8 @@ func (f *fake) Pending(ctx context.Context) (control.Pending, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pendingCalls++
-	return f.Fake.Pending(ctx)
+	v, _ := f.Fake.Pending(ctx)
+	return v, f.pendingErr
 }
 
 func (f *fake) Alignment(ctx context.Context) ([]loops.Alignment, error) {
@@ -64,7 +66,8 @@ func (f *fake) Incidents(ctx context.Context) ([]loops.Incident, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.incidentsCalls++
-	return f.Fake.Incidents(ctx)
+	v, _ := f.Fake.Incidents(ctx)
+	return v, f.incidentsErr
 }
 
 func (f *fake) Prepare(ctx context.Context, op control.Op) (control.Plan, error) {
@@ -162,6 +165,7 @@ func (x *harness) run(cmd tea.Cmd) {
 func (x *harness) send(msg tea.Msg) {
 	x.t.Helper()
 	_, cmd := x.a.Update(msg)
+	x.a.View() // as bubbletea does: a question is asked once it is drawn
 	x.run(cmd)
 }
 
@@ -191,6 +195,7 @@ func (x *harness) press(keys ...string) {
 // hold presses a key and keeps its command unrun: what it asked of the relayer is still on the way.
 func (x *harness) hold(k string) tea.Cmd {
 	_, cmd := x.a.Update(keyOf(k))
+	x.a.View()
 	return cmd
 }
 
@@ -282,4 +287,14 @@ func (f *fake) executedCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.Executed)
+}
+
+// wait lets time pass without the clock's message.
+func (x *harness) wait(d time.Duration) { x.now = x.now.Add(d) }
+
+// yes answers y once the question has been read a while and the keyboard is quiet.
+func (x *harness) yes() {
+	x.t.Helper()
+	x.wait(2 * time.Second)
+	x.press("y")
 }

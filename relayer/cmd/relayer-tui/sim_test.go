@@ -152,7 +152,10 @@ func TestPauseOnTheSimulatedRelayerThroughTheSocket(t *testing.T) {
 	x.typ("test of the pause")
 	x.press("ctrl+s")
 	x.seen("Token.pause(operator)", "vault.pause()")
-	x.press("end", "y")
+	for range 10 {
+		x.press("pgdown")
+	}
+	x.yes()
 	x.seen("Token.pause: sent")
 	x.press("enter", "esc")
 	for range 3 {

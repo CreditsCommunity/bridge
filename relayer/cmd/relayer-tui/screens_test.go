@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -107,9 +109,9 @@ func TestVotesAndProposals(t *testing.T) {
 		keys []string
 		want control.Op
 	}{
-		{[]string{"y"}, control.Op{Kind: "vote-application", ID: 7, Yes: true}},
+		{[]string{"f"}, control.Op{Kind: "vote-application", ID: 7, Yes: true}},
 		{[]string{"n"}, control.Op{Kind: "vote-application", ID: 7}},
-		{[]string{"down", "y"}, control.Op{Kind: "vote-proposal", ID: 12, Yes: true}},
+		{[]string{"down", "f"}, control.Op{Kind: "vote-proposal", ID: 12, Yes: true}},
 		{[]string{"down", "n"}, control.Op{Kind: "vote-proposal", ID: 12}},
 		{[]string{"down", "e"}, control.Op{Kind: "execute", ID: 12}},
 	} {
@@ -157,7 +159,7 @@ func TestPauseFromEveryScreen(t *testing.T) {
 		"home": {}, "votes": {"v"}, "votes read": {"v", "R"}, "pause": {"p"}, "membership": {"m"}, "channels": {"c"},
 		"incidents": {"i"}, "operations": {"a"}, "operations filtered": {"a", "r", "e"}, "help": {"?"},
 		"a form being typed": {"a", "p", "r", "o", "p", "o", "s", "e", "enter", "x"},
-		"another plan":       {"v", "R", "y"},
+		"another plan":       {"v", "R", "f"},
 		"the pause form":     {"p", "p"},
 	}
 	for name, way := range ways {
@@ -170,7 +172,7 @@ func TestPauseFromEveryScreen(t *testing.T) {
 			t.Fatalf("%s: %+v %v\n%s", name, op, err, x.view())
 		}
 		x.has("plan of pause", "proceed? [y/N]")
-		x.press("y")
+		x.yes()
 		if x.executed() != 1 {
 			t.Fatal(name, "not executed:", x.executed())
 		}
@@ -200,6 +202,7 @@ func TestPauseWhileAnotherOperationRuns(t *testing.T) {
 	x.press("enter") // deliver CS: the first of the list
 	x.press("enter")
 	x.has("proceed? [y/N]")
+	x.wait(2 * time.Second)
 	running := x.hold("y")
 	x.has("executing")
 	f.Result = control.Result{Note: "the first one"}
@@ -296,7 +299,7 @@ func TestEscapeSequencesAreNotDrawn(t *testing.T) {
 			x.press("pgdown")
 		}
 	}
-	for _, way := range [][]string{{"R"}, {"v"}, {"p"}, {"c"}, {"i"}, {"v", "down", "y"}} {
+	for _, way := range [][]string{{"R"}, {"v"}, {"p"}, {"c"}, {"i"}, {"v", "down", "f"}} {
 		x.press(way...)
 		check()
 		x.press("esc", "esc")
@@ -334,11 +337,6 @@ func TestLostConnection(t *testing.T) {
 	f.statusErr = transportError()
 	x.advance(31 * time.Second)
 	x.has("CONNECTION LOST", "old, read 12:00:00 UTC", "relayer 3")
-	x.press("ctrl+p")
-	x.has("cannot be sent: no connection")
-	if len(f.Prepared) != 0 {
-		t.Fatal("prepared while lost")
-	}
 	x.press("v", "R")
 	if f.pendingCalls != 0 {
 		t.Fatal("read while lost")
@@ -352,7 +350,7 @@ func TestLostConnection(t *testing.T) {
 	f.statusErr = nil
 	x.advance(6 * time.Second)
 	x.lacks("CONNECTION LOST", "old, read")
-	x.press("ctrl+p")
+	x.press("m", "enter", "enter")
 	if len(f.Prepared) != 1 {
 		t.Fatal("not prepared after the connection came back")
 	}
@@ -361,10 +359,10 @@ func TestLostConnection(t *testing.T) {
 func TestAConfirmationWhileLostIsBlocked(t *testing.T) {
 	f := newFake()
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p")
+	x.press("m", "enter", "enter")
 	f.statusErr = transportError()
 	x.advance(31 * time.Second)
-	x.press("y")
+	x.yes()
 	x.has("CONNECTION LOST", "blocked")
 	if x.executed() != 0 {
 		t.Fatal("executed while lost")
@@ -420,4 +418,184 @@ func TestPauseAgainAfterARefusedPause(t *testing.T) {
 	f.prepareErr = nil
 	x.press("ctrl+p")
 	x.has("proceed? [y/N]")
+}
+
+// I1: no key that asks for a plan confirms it, and neither does a y that was not meant for the question.
+func TestAHeldOrRepeatedKeyDoesNotVote(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	x.press("v", "R", "y")
+	if len(f.Prepared) != 0 {
+		t.Fatal("y asks for a plan")
+	}
+	loading := x.hold("f")
+	x.press("y", "y")
+	x.run(loading)
+	x.press("y")
+	if x.executed() != 0 {
+		t.Fatal("voted unread")
+	}
+	x.has("proceed? [y/N]", "not yet")
+	// held: one repeat after another
+	for range 100 {
+		x.wait(30 * time.Millisecond)
+		x.press("y")
+	}
+	if x.executed() != 0 {
+		t.Fatal("a held key voted")
+	}
+	// read long enough, but another key just before
+	x.wait(2 * time.Second)
+	x.press("down")
+	x.wait(100 * time.Millisecond)
+	x.press("y")
+	if x.executed() != 0 {
+		t.Fatal("voted while the keys were not quiet")
+	}
+	x.wait(600 * time.Millisecond)
+	x.press("y")
+	if x.executed() != 1 {
+		t.Fatal("not voted", x.view())
+	}
+}
+
+// I2: the pause is tried whatever the interface thinks of the connection, and a read that ran out of time is not a
+// lost one.
+func TestThePauseIsNeverBlocked(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	f.statusErr = transportError()
+	x.advance(31 * time.Second)
+	x.has("CONNECTION LOST")
+	x.press("ctrl+p")
+	x.has("plan of pause")
+	x.yes()
+	if x.executed() != 1 {
+		t.Fatal("the pause was not sent")
+	}
+	x.press("esc", "p", "p")
+	x.has("Evidence")
+	x.press("ctrl+s")
+	x.yes()
+	if x.executed() != 2 {
+		t.Fatal("the pause of the form was not sent")
+	}
+}
+
+func TestASlowReadIsNotALostConnection(t *testing.T) {
+	deadline := errorsWrap("control: the relayer did not answer (it refuses another user)",
+		&url.Error{Op: "Get", URL: "http://relayer/v1/status", Err: context.DeadlineExceeded})
+	f := newFake()
+	x := start(t, f, 80, 24)
+	f.statusErr, f.alignErr = deadline, deadline
+	x.advance(31 * time.Second)
+	x.press("c")
+	x.lacks("CONNECTION LOST")
+	x.press("m", "enter", "enter")
+	x.yes()
+	if x.executed() != 1 {
+		t.Fatal("blocked by a slow read")
+	}
+}
+
+// I3: the emergency of the README, key by key.
+func TestTheEmergencySequenceOfTheReadme(t *testing.T) {
+	f := newFake()
+	f.prepareErr = errors.New("control: no evidence: the watchdog finds no failure now")
+	x := start(t, f, 80, 24)
+	x.press("ctrl+p")
+	f.prepareErr = nil
+	x.typ("seen by hand")
+	x.press("enter")
+	x.has("proceed? [y/N]")
+	x.yes()
+	op, _ := f.LastOp()
+	if op.Kind != "pause" || string(op.Evidence) != `"seen by hand"` || x.executed() != 1 {
+		t.Fatalf("%+v %s %d\n%s", op, op.Evidence, x.executed(), x.view())
+	}
+}
+
+// I4: the pause, the watchdog and the alarms are on every screen.
+func TestEveryScreenSaysThePauseTheWatchdogAndTheAlarms(t *testing.T) {
+	f := newFake()
+	f.StatusV.Watchdog = "failing"
+	f.StatusV.Pause = &control.PauseStatus{Level: "full"}
+	f.StatusV.Vault.Paused = true
+	f.StatusV.Alarms = []string{"cs-low", "watchdog-failure", "pause-polygon-missing:x"}
+	for _, size := range [][2]int{{80, 24}, {40, 12}, {30, 10}} {
+		x := start(t, f, size[0], size[1])
+		for _, way := range [][]string{{}, {"v"}, {"p"}, {"m"}, {"c"}, {"i"}, {"a"}, {"?"}, {"a", "enter"}, {"ctrl+p"}} {
+			x.press(way...)
+			line := strings.Split(x.view(), "\n")[1]
+			want := []string{"Token full", "vault", "watchdog failing", "alarms 3", "critical 2"}
+			if size[0] < 60 {
+				want = []string{"full+vault", "wd fail", "al 3", "crit 2"}
+			}
+			for _, w := range want {
+				if !strings.Contains(line, w) {
+					t.Fatalf("%v after %v lacks %q:\n%s", size, way, w, x.view())
+				}
+			}
+			x.fits(size[0], size[1])
+			x.press("esc", "esc")
+		}
+	}
+	quiet := start(t, newFake(), 80, 24)
+	quiet.has("pause: none", "watchdog ok", "alarms 1, critical 0")
+}
+
+func TestCriticalAlarmsAreFirstOnHome(t *testing.T) {
+	f := newFake()
+	f.StatusV.Alarms = []string{"cs-low", "watchdog-failure"}
+	x := start(t, f, 80, 24)
+	if v := x.view(); strings.Index(v, "! watchdog-failure") > strings.Index(v, "! cs-low") {
+		t.Fatal(v)
+	}
+}
+
+// I5: a failed paid read keeps the older lists under their own time.
+func TestAFailedPaidReadDoesNotDateTheOldLists(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	x.press("v", "R")
+	x.wait(5 * time.Hour)
+	f.pendingErr = errors.New("control: not now")
+	x.press("R")
+	x.has("failed", "17:00:00", "old: below, the read of 12:00:00 UTC", "application 7")
+	x.press("f")
+	x.has("this list is old", "12:00:00 UTC")
+}
+
+func TestWhatWasNotReadIsAtTheTop(t *testing.T) {
+	f := newFake()
+	f.StatusV.Relayer, f.StatusV.NodeCS = nil, ""
+	f.StatusV.Unread = []string{"Registry: timeout"}
+	x := start(t, f, 80, 24)
+	x.has("not read: Registry: timeout", "Registry was not read", "node wallet not read")
+	x.lacks("no record of this node wallet")
+}
+
+func TestThePauseScreenSaysWhenTheIncidentsWereRead(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	x.press("p")
+	x.seen("incidents read 12:00:00 UTC")
+	x.press("esc")
+	x.wait(time.Minute)
+	f.incidentsErr = errors.New("control: not now")
+	x.press("p")
+	x.seen("incidents not read")
+}
+
+func TestOldAndOverdueStatusesSayWhen(t *testing.T) {
+	f := newFake()
+	x := start(t, f, 80, 24)
+	x.wait(31 * time.Second)
+	x.a.Update(tickMsg{}) // the read hangs
+	x.wait(15 * time.Second)
+	x.has("overdue")
+	y := start(t, f, 80, 24)
+	f.statusErr = transportError()
+	y.advance(25 * time.Hour)
+	y.has("old, read 2026-12-26 12:00 UTC")
 }

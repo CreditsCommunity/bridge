@@ -99,3 +99,6 @@ func clock(t time.Time) string { return t.UTC().Format("15:04:05 MST") }
 type notSent struct{ err error }
 
 func (e notSent) Error() string { return e.err.Error() }
+
+// criticalAlarms are the alarms counted as critical.
+var criticalAlarms = map[string]bool{}

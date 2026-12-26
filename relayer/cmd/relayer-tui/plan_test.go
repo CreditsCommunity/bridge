@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +52,8 @@ func TestThePlanIsShownAsCtlShowsItAndTheDefaultIsNo(t *testing.T) {
 	if x.executed() != 0 {
 		t.Fatal("a paste confirmed")
 	}
-	x.press("y", "y", "enter", "y")
+	x.yes()
+	x.press("y", "enter", "y")
 	if x.executed() != 1 {
 		t.Fatal("executed", x.executed())
 	}
@@ -65,14 +68,24 @@ func TestALongPlanIsReadToItsEndBeforeYes(t *testing.T) {
 	p.Warnings = []string{"the last line"}
 	f := withPlan(p)
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p", "y")
+	x.press("ctrl+p")
+	x.yes()
 	if x.executed() != 0 {
 		t.Fatal("confirmed without reading to the end")
 	}
 	x.has("scroll to the end")
+	// a jump to the end has not shown what is between
 	x.press("end")
 	x.has("WARNING: the last line")
-	x.press("y")
+	x.yes()
+	if x.executed() != 0 {
+		t.Fatal("a jump counted as read")
+	}
+	x.press("home")
+	for range 10 {
+		x.press("pgdown")
+	}
+	x.yes()
 	if x.executed() != 1 {
 		t.Fatal("not executed")
 	}
@@ -147,7 +160,8 @@ func TestARefusedPlanSaysSoAndIsNotSentAgain(t *testing.T) {
 	f := newFake()
 	f.execErr = errors.New("control: the state the plan was built on changed: prepare it again")
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p", "y")
+	x.press("ctrl+p")
+	x.yes()
 	x.has("the state the plan was built on changed", "Nothing is sent again by itself")
 	x.lacks("UNKNOWN")
 	x.press("y", "enter")
@@ -164,7 +178,8 @@ func TestARefusalOfAContract(t *testing.T) {
 	f.Result = control.Result{Sent: []control.SentCall{{Contract: "Token", Method: "pause", Outcome: control.Refused,
 		Detail: "too soon"}}, Refusal: &contractRefusal}
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p", "y")
+	x.press("ctrl+p")
+	x.yes()
 	x.has("Token.pause: refused too soon", "refused by the contract: too soon", "reason word: soon")
 }
 
@@ -175,7 +190,8 @@ func TestAnUnknownOutcomeIsShownAsUnknown(t *testing.T) {
 		{Contract: "vault", Method: "pause", Outcome: control.Unknown, Detail: "no answer"}},
 		Note: "the outcome is not known: read the chain before sending it again"}
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p", "y")
+	x.press("ctrl+p")
+	x.yes()
 	x.has("OUTCOME NOT KNOWN", "vault.pause: unknown no answer", "Token.pause: sent")
 	x.lacks("done", "failed")
 }
@@ -184,7 +200,8 @@ func TestALostAnswerOfAnExecuteIsUnknown(t *testing.T) {
 	f := newFake()
 	f.execErr = transportError()
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p", "y")
+	x.press("ctrl+p")
+	x.yes()
 	x.has("OUTCOME NOT KNOWN", "read the chain before sending it again")
 	x.lacks("done", "failed", "not executed")
 }
@@ -224,7 +241,7 @@ func TestTheWalletSignature(t *testing.T) {
 	x.paste(hexutil.Encode(sig) + "\n")
 	x.press("enter")
 	x.has("proceed? [y/N]")
-	x.press("y")
+	x.yes()
 	if x.executed() != 1 || len(f.Executed[0].Sig) != 65 {
 		t.Fatal("not executed with the signature")
 	}
@@ -306,7 +323,8 @@ func TestAnExecuteThatNeverLeftSaysSo(t *testing.T) {
 	f := newFake()
 	f.execErr = notSent{errors.New("no relayer answers")}
 	x := start(t, f, 80, 24)
-	x.press("ctrl+p", "y")
+	x.press("ctrl+p")
+	x.yes()
 	x.has("NOT SENT", "no relayer answers")
 	x.lacks("NOT KNOWN", "ANSWERED")
 }
@@ -327,5 +345,70 @@ func TestALongValueOfAPlanIsShownWhole(t *testing.T) {
 	}
 	if n := strings.Count(shown.String(), long); n != 3 {
 		t.Fatalf("shown whole %d times of 3:\n%s", n, x.view())
+	}
+}
+
+func TestAPlanThatComesAfterEscWritesNothing(t *testing.T) {
+	f := withPlan(control.Plan{Summary: "leave", TypedData: []byte(`{}`), ExpectedSigner: "0xCold"})
+	x := start(t, f, 80, 24)
+	loading := x.hold("ctrl+p")
+	x.press("esc")
+	x.run(loading)
+	files, err := os.ReadDir(x.a.o.typedDir)
+	if err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+}
+
+// The status carries no level: the interface counts the alarms that the relayer always raises as critical, and the
+// watchdog's failure. This reads them from the relayer's sources.
+func TestTheCriticalAlarmsAreThoseOfTheRelayer(t *testing.T) {
+	names, levels := map[string]string{}, map[string]map[bool]bool{}
+	var sources []string
+	for _, dir := range []string{"loops", "archive", "relayer", "contracts"} {
+		list, err := filepath.Glob("../../internal/" + dir + "/*.go")
+		if err != nil || len(list) == 0 {
+			t.Fatal(dir, err)
+		}
+		for _, path := range list {
+			if !strings.HasSuffix(path, "_test.go") {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sources = append(sources, string(data))
+			}
+		}
+	}
+	for _, text := range sources {
+		for _, m := range regexp.MustCompile(`(Alarm\w+)\s*=\s*"([^"]+)"`).FindAllStringSubmatch(text, -1) {
+			names[m[1]] = m[2]
+		}
+	}
+	call := regexp.MustCompile(`(?:(?:\balarm|\braise)\((?:\w+\.)?(Alarm\w+), (?:append\(\[\]any\{)?(?:"critical", )?` +
+		`|"alarm "\+(Alarm\w+), "critical", )(true\b|[^,)]+)`)
+	for _, text := range sources {
+		for _, m := range call.FindAllStringSubmatch(text, -1) {
+			name := names[m[1]+m[2]]
+			if levels[name] == nil {
+				levels[name] = map[bool]bool{}
+			}
+			levels[name][strings.HasPrefix(m[3], "true")] = true
+		}
+	}
+	want := []string{"watchdog-failure"}
+	for name, l := range levels {
+		if name != "" && l[true] && !l[false] {
+			want = append(want, name)
+		}
+	}
+	var got []string
+	for name := range criticalAlarms {
+		got = append(got, name)
+	}
+	slices.Sort(want)
+	slices.Sort(got)
+	if len(want) < 10 || !slices.Equal(want, got) {
+		t.Fatalf("critical alarms:\n%q\nthe list:\n%q", want, got)
 	}
 }

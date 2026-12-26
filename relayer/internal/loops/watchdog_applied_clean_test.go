@@ -619,7 +619,7 @@ func TestHonestPayoutDoesNotFail(t *testing.T) {
 }
 
 // A part this relayer never saw alarms and stops nothing; one it saw is kept when Rewards no longer shows it, and one
-// of an epoch Exchange closed without a part is still on its way.
+// of an epoch Exchange closed, its record there and showing no part, is still on its way.
 func TestUndeliveredPayout(t *testing.T) {
 	t.Parallel()
 	c, e, tp := paidEpoch(t)
@@ -644,9 +644,10 @@ func TestUndeliveredPayout(t *testing.T) {
 	if c.payoutRun(t, e) {
 		t.Fatal("the term was not kept")
 	}
+	// with the record of the epoch gone nobody can say whether it was paid: unknown, never on its way
 	tp.closed = true
-	if c.payoutRun(t, e) {
-		t.Fatal("closed unpaid")
+	if !c.payoutRun(t, e) {
+		t.Fatal("closed with no record, and still known")
 	}
 }
 

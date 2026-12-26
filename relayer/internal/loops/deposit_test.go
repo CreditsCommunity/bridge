@@ -1,7 +1,9 @@
 package loops_test
 
 import (
+	"context"
 	"errors"
+	"math/big"
 	"slices"
 	"strconv"
 	"testing"
@@ -14,6 +16,9 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 const usd = units.CsUSDC(1_000_000)
@@ -340,6 +345,100 @@ func TestDepositWindow(t *testing.T) {
 	c.jump(t, time.Hour)
 	c.view(t, cert.VaultValues{NextDepositID: 260}, c.W.Mint(0))
 	check() // over mintedBelow 0 alone
+}
+
+// Deposits of one hour are all minted and credited under the one view taken before them: the view holds them up only
+// from 4,096 above its nextDepositId on.
+func TestManyDepositsUnderOneView(t *testing.T) {
+	t.Parallel()
+	for _, n := range []uint64{300, 600} {
+		c := newCluster(t, 3)
+		c.jump(t, time.Hour)
+		c.view(t, cert.VaultValues{}, c.W.Mint(0))
+		began := c.W.NowMs()
+		for range n {
+			c.W.Deposit(user(1), 5*usd, 0)
+		}
+		c.finalize()
+		for round := 0; round < 30 && !c.W.Credited(n-1); round++ {
+			c.run(t, 1)
+		}
+		for id := range n {
+			if !c.W.Minted(id) || !c.W.Credited(id) {
+				t.Fatal(n, "not minted and credited", id, c.W.Minted(id))
+			}
+		}
+		view, _, err := c.W.Mint(0).VaultView(ctx)
+		must(t, err)
+		if view.NextDepositID != 0 || c.W.NowMs()-began >= time.Hour.Milliseconds() {
+			t.Fatal(n, "not under one view", view.NextDepositID, c.W.NowMs()-began)
+		}
+		for _, r := range c.W.Relays(cert.Mint) {
+			if r.Outcome != "applied" {
+				t.Fatalf("a paid refusal: %+v", r)
+			}
+		}
+	}
+}
+
+type wrappedMint = contracts.Mint
+
+// mintedFar is Mint whose mintedBelow is far on, so that only the vault view's bound speaks.
+type mintedFar struct {
+	wrappedMint
+	below uint64
+}
+
+func (m mintedFar) MintedBelow(context.Context) (uint64, error) { return m.below, nil }
+
+// farDeposits is a Polygon source whose deposits have ids from by on: the vault of a test has no room for thousands.
+type farDeposits struct {
+	evm.Source
+	by uint64
+}
+
+func (s farDeposits) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+	logs, err := s.Source.FilterLogs(ctx, q)
+	for i := range logs {
+		if logs[i].Topics[0] == evm.DepositTopic {
+			id := new(big.Int).SetBytes(logs[i].Topics[1][:]).Uint64() + s.by
+			logs[i].Topics = []common.Hash{logs[i].Topics[0], common.BigToHash(new(big.Int).SetUint64(id)), logs[i].Topics[2]}
+		}
+	}
+	return logs, err
+}
+
+type farVault struct {
+	evm.VaultReader
+	by uint64
+}
+
+func (v farVault) Values(ctx context.Context, block uint64) (cert.VaultValues, error) {
+	values, err := v.VaultReader.Values(ctx, block)
+	values.NextDepositID += v.by
+	return values, err
+}
+
+// The relayer signs 4,095 above the view's nextDepositId and not 4,096.
+func TestDepositWindowOverTheView(t *testing.T) {
+	t.Parallel()
+	const first = 4090
+	c := newCluster(t, 3)
+	c.deposits(10)
+	c.finalize()
+	e := c.Envs[0]
+	m, err := evm.NewMulti([]evm.Source{farDeposits{c.W.Source(0), first}, farDeposits{c.W.Source(1), first}})
+	must(t, err)
+	e.L.Polygon, e.L.Vault = m, farVault{e.L.Vault, first}
+	e.L.Ten.Mint = mintedFar{e.L.Ten.Mint, first}
+	must(t, e.Store.SetCursor(store.CurNextDeposit, first))
+	e.cycle(t)
+	if _, ok := e.signed(t, cert.Mint, 4095); !ok {
+		t.Fatal("4095 not signed")
+	}
+	if _, ok := e.signed(t, cert.Mint, 4096); ok {
+		t.Fatal("4096 signed")
+	}
 }
 
 // A deposit no certificate takes does not stop those behind it.

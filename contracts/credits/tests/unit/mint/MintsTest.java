@@ -16,7 +16,7 @@ final class MintsTest {
         Check.eq("0|6", mintedText(m));
         m.check(255, 0);                              // the last id of both windows
         Check.eq("limit: window", Check.throwsPrefix("limit", () -> m.check(256, 0)));
-        Check.throwsPrefix("limit", () -> m.check(300, 100));          // inside the vault's window (200), beyond mintedBelow + 256
+        Check.throwsPrefix("limit", () -> m.check(300, 100));          // inside the vault's window, beyond mintedBelow + 256
         m.check(200, 0);                                               // inside both
         for (long i = 0; i < 5; i++) {
             m.add(i, H, 1, 100, 0);
@@ -24,11 +24,23 @@ final class MintsTest {
         Check.eq("6|6", mintedText(m));               // 0..5 minted: the watermark passes them
         m.check(256, 1000);                           // the window moved
         m.check(261, 100);                            // 255 above mintedBelow, 161 above the vault's next id
-        Check.throwsPrefix("limit", () -> m.check(261, 0));            // beyond the vault's window alone
+        m.check(261, 0);                              // the vault's window is 4,096, not 256
         Check.throwsPrefix("limit", () -> m.check(262, 100));          // beyond mintedBelow + 256 alone
         Check.throwsPrefix("done", () -> m.check(3, 1000));            // below the watermark
         Check.isTrue(m.done.has(2));
         Check.isTrue(!m.done.has(6));
+    }
+
+    /** 4,096 over the vault's next deposit id, on its own: mintedBelow is past it. */
+    static void testWindowOverTheVaultsNextId() {
+        CsUsdcMint.Mints m = new CsUsdcMint.Mints();
+        for (long i = 0; i < 3_856; i++) {
+            m.add(i, H, 1, 100, 0);
+        }
+        m.check(4_095, 0);                            // the last id of the view's window
+        Check.eq("limit: window", Check.throwsPrefix("limit", () -> m.check(4_096, 0)));
+        m.check(4_096, 1);
+        Check.throwsPrefix("limit", () -> m.check(3_856 + 256, 100));  // mintedBelow + 256 on its own
     }
 
     static void testBlockedLimit() {

@@ -24,19 +24,44 @@ def unchanged(m, f):
 
 
 def test_mint_window(deploy, clock):
-    """An id must be below the vault's next deposit id + 256 and below mintedBelow + 256 (`limit`)."""
+    """An id must be below the vault's next deposit id + 4,096 and below mintedBelow + 256 (`limit`)."""
     m = menv.setup(deploy, clock)
-    unchanged(m, lambda: m.refused(m.cert(256, ALICE, 1_000_000), "limit"))      # nextDepositId is 0 at the genesis
+    unchanged(m, lambda: m.refused(m.cert(256, ALICE, 1_000_000), "limit"))      # 256 above mintedBelow
     assert m.mint(0, ALICE, 1_000_000) == "applied"
     assert m.c.get("getMintedBelow") == "1|1"
-    unchanged(m, lambda: m.refused(m.cert(256, ALICE, 1_000_000), "limit"))      # still beyond the vault's window
+    unchanged(m, lambda: m.refused(m.cert(256, ALICE, 1_000_000), "limit"))      # still beyond mintedBelow + 256
     assert m.view(next_deposit=100, clock=clock) == "applied"
-    assert m.mint(256, ALICE, 1_000_000) == "applied"                              # 255 above mintedBelow, 156 above
+    assert m.mint(256, ALICE, 1_000_000) == "applied"                              # 255 above mintedBelow
     assert m.c.get("getMintedBelow") == "1|257"
     unchanged(m, lambda: m.refused(m.cert(257, ALICE, 1_000_000), "limit"))      # 256 above mintedBelow
     assert m.mint(255, ALICE, 1_000_000) == "applied"
     assert [m.c.get("getCertDone", cm.S("Mint"), cm.S(str(i))) for i in (0, 1, 255, 256, 257)] == [
         "applied", "none", "applied", "applied", "none"]
+
+
+def test_mint_window_over_the_view(deploy, clock):
+    """The bound over the vault view: 4,095 above its nextDepositId is taken, 4,096 is refused `limit` as before, by
+    `mint` and by `mintMany`, with mintedBelow far enough that only this bound speaks; mintedBelow + 256 still refuses
+    on its own."""
+    m = menv.setup(deploy, clock)
+    certs_ = [m.cert(i, ALICE, 1_000_000) for i in range(3_856)]                  # the view's nextDepositId stays 0
+    for i in range(0, len(certs_), 16):
+        entries = "\n".join(f"{c.fields}#{c.sigs}" for c in certs_[i:i + 16])
+        assert m.c.ok(m.relayer, "mintMany", cm.S(entries)) == "\n".join(["applied"] * 16)
+    assert m.c.get("getMintedBelow") == "3856|3856"
+    far, last = m.cert(4_096, ALICE, 1_000_000), m.cert(4_095, ALICE, 1_000_000)
+    near = m.cert(4_094, ALICE, 1_000_000)
+    unchanged(m, lambda: m.refused(far, "limit: window"))                          # 240 above mintedBelow
+    entries = "\n".join(f"{c.fields}#{c.sigs}" for c in (near, far))
+    assert m.c.ok(m.relayer, "mintMany", cm.S(entries)) == "applied\nlimit"
+    assert m.c.ok(m.relayer, "mint", *menv.mint_args(last)) == "applied"
+    assert m.view(next_deposit=1, clock=clock) == "applied"
+    assert m.c.ok(m.relayer, "mint", *menv.mint_args(far)) == "applied"            # it was the view
+    assert m.view(next_deposit=100, clock=clock) == "applied"                      # the view takes ids below 4,196
+    over = m.cert(3_856 + 256, ALICE, 1_000_000)
+    unchanged(m, lambda: m.refused(over, "limit: window"))                         # mintedBelow + 256 on its own
+    entries = f"{over.fields}#{over.sigs}"
+    assert m.c.ok(m.relayer, "mintMany", cm.S(entries)) == "limit"
 
 
 def test_mint_once_done(deploy, clock):

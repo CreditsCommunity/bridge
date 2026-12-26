@@ -456,3 +456,21 @@ func TestBatchOnUnlinked(t *testing.T) {
 		})
 	}
 }
+
+// TestMintWindows: Mint takes an id below 4,096 above its vault view's nextDepositId and below 256 above mintedBelow.
+func TestMintWindows(t *testing.T) {
+	w := NewWorld(Options{})
+	m := w.mint()
+	m.done.below = 3856 // nothing below it is left, and the view's nextDepositId is 0
+	for id, want := range map[uint64]string{4095: "", 4096: "limit", 3856 + 255: "limit"} {
+		if got := m.refusal(id); got != want {
+			t.Error(id, got)
+		}
+	}
+	m.view.nextDepositID = 100
+	for id, want := range map[uint64]string{4096: "", 3856 + 255: "", 3856 + 256: "limit"} {
+		if got := m.refusal(id); got != want {
+			t.Error("view at 100:", id, got)
+		}
+	}
+}

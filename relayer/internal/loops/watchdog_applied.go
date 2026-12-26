@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -52,11 +53,21 @@ type appliedBad struct {
 	Confirmed bool     `json:"confirmed,omitempty"`
 }
 
-// dueTerm is the term of a Payout part Rewards showed and Exchange had not received, and the head it was read at.
-// Rewards shows only the parts of the epoch it closed last.
+// dueTerm is the term of a Payout part Rewards showed and Exchange had not received, for when Rewards no longer
+// shows it: it shows only the parts of the epoch it closed last. Head and Mark are the head and the uncertain mark of
+// the first reading that gave this term; it is Kept, and may be used, once a reading a confirmation depth later gave
+// the same with the same mark.
 type dueTerm struct {
 	Term [32]byte `json:"term"`
 	Head int64    `json:"head"`
+	Mark int64    `json:"mark,omitempty"`
+	Kept bool     `json:"kept,omitempty"`
+}
+
+// payoutsLook is the head and the uncertain mark of the last look at the kept terms.
+type payoutsLook struct {
+	Head int64 `json:"head"`
+	Mark int64 `json:"mark"`
 }
 
 func appliedFindings(l *wdLedger) map[uint64]finding {
@@ -566,6 +577,7 @@ func (r *wdRun) evictedWaiting(ctx context.Context, id uint64) (*contracts.Order
 // and Exchange had not received it after its end was read. More of them than the counts differ by is therefore a part
 // Exchange applied that Rewards never issued; fewer is a part this relayer never saw, which only alarms.
 func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
+	r.dropPayoutTerms()
 	for try := range appliedTries {
 		dst, src, err := r.bothEnds(ctx, "payouts", cert.TargetExchange, cert.TargetRewards, try > 0)
 		if err != nil {
@@ -592,8 +604,8 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 			continue
 		}
 		expected := src.Acc
-		for _, key := range waiting {
-			expected = less(expected, r.l.PayoutsDue[key].Term)
+		for _, term := range waiting {
+			expected = less(expected, term)
 		}
 		out.diff = less(dst.Acc, expected)
 		// more parts on their way than the counts allow is a proof whatever the sums
@@ -606,50 +618,85 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 	return compared{}, nil
 }
 
-// payoutsWaiting takes up the parts Rewards shows and gives the keys of those Exchange certainly has not received.
-// A part Exchange received leaves; of an epoch Exchange closed it says only how many parts it had.
-func (r *wdRun) payoutsWaiting(ctx context.Context) ([]string, error) {
-	e := r.e
-	due := r.l.PayoutsDue
-	// A term read in a block now replaced, or within a confirmation depth before it, may be of a part that was never
-	// issued: it is read again, or is gone. Older ones stay: they cannot be read again.
-	if u := r.h.LastUncertain; u > r.l.UncertainSeen {
-		for key, x := range due {
-			if x.Head+e.Cfg.Credits.Confirmations >= u {
-				delete(due, key)
-			}
+// dropPayoutTerms drops the terms that a replaced block may have held, on every run. The mark is the highest block
+// that changed and does not move for another below it while the head is within the proof depth of it: a term first
+// read within a proof depth before it goes. A mark that changed since the last look may stand above others that were
+// never looked at, all of them of blocks replaced after that look: then the terms first read within a proof depth
+// before the look go too. What was dropped is unverified from then on, never a proof.
+func (r *wdRun) dropPayoutTerms() {
+	depth := r.e.Cfg.ProofDepth()
+	head, mark, last := r.h.Head, r.h.LastUncertain, r.l.PayoutsLook
+	for key, x := range r.l.PayoutsDue {
+		recent := mark > 0 && head-mark <= depth && x.Head >= mark-depth
+		unseen := mark != last.Mark && x.Head >= last.Head-depth
+		if recent || unseen {
+			delete(r.l.PayoutsDue, key)
 		}
-		r.l.UncertainSeen = u
 	}
-	if _, _, cur, ok := e.rewardsClock(); ok {
-		for back := uint64(1); back <= 2 && back <= cur; back++ {
-			ep := cur - back
-			acc, err := e.Ten.Rewards.Accounting(ctx, ep)
+	r.l.PayoutsLook = payoutsLook{head, mark}
+}
+
+// payoutsShown are the terms of the parts Rewards shows now, taken up into the ledger.
+func (r *wdRun) payoutsShown(ctx context.Context) (map[string][32]byte, error) {
+	e, due := r.e, r.l.PayoutsDue
+	out := map[string][32]byte{}
+	_, _, cur, ok := e.rewardsClock()
+	if !ok {
+		return out, nil
+	}
+	for back := uint64(1); back <= 2 && back <= cur; back++ {
+		ep := cur - back
+		acc, err := e.Ten.Rewards.Accounting(ctx, ep)
+		if err != nil {
+			return nil, fmt.Errorf("accounting of %d: %w", ep, err)
+		}
+		for n := uint32(0); uint64(n) < min(acc.Parts, rwPartWallets); n++ {
+			key := dec(ep) + ":" + strconv.FormatUint(uint64(n), 10)
+			payload, ok, err := e.Ten.Rewards.Payout(ctx, ep, n)
 			if err != nil {
-				return nil, fmt.Errorf("accounting of %d: %w", ep, err)
+				return nil, fmt.Errorf("payout %s: %w", key, err)
 			}
-			for n := uint32(0); uint64(n) < min(acc.Parts, rwPartWallets); n++ {
-				key := dec(ep) + ":" + strconv.FormatUint(uint64(n), 10)
-				if _, ok := due[key]; ok {
-					continue
-				}
-				payload, ok, err := e.Ten.Rewards.Payout(ctx, ep, n)
-				if err != nil {
-					return nil, fmt.Errorf("payout %s: %w", key, err)
-				}
-				if !ok {
-					continue
-				}
-				f, err := payoutFact(ep, n, payload)
-				if err != nil {
-					return nil, fmt.Errorf("payout %s: %w", key, err)
-				}
-				due[key] = dueTerm{term("payouts", f.Key(), f.StructHash(e.bridge())), r.h.Head}
+			if !ok {
+				continue
+			}
+			f, err := payoutFact(ep, n, payload)
+			if err != nil {
+				return nil, fmt.Errorf("payout %s: %w", key, err)
+			}
+			out[key] = term("payouts", f.Key(), f.StructHash(e.bridge()))
+			switch old, had := due[key]; {
+			case !had || old.Term != out[key] || old.Mark != r.h.LastUncertain:
+				due[key] = dueTerm{Term: out[key], Head: r.h.Head, Mark: r.h.LastUncertain}
+			case r.h.Head-old.Head >= e.Cfg.Credits.Confirmations:
+				old.Kept = true
+				due[key] = old
 			}
 		}
 	}
-	var out []string
-	for all := sortedKeys(due); len(all) > 0; {
+	return out, nil
+}
+
+// payoutsWaiting gives the terms of the parts Exchange certainly has not received: as Rewards shows them now, else as
+// kept. A part Exchange received leaves; of an epoch Exchange closed it says only how many parts it had.
+func (r *wdRun) payoutsWaiting(ctx context.Context) (map[string][32]byte, error) {
+	e, due := r.e, r.l.PayoutsDue
+	shown, err := r.payoutsShown(ctx)
+	if err != nil {
+		return nil, err
+	}
+	terms := maps.Clone(shown)
+	for key, x := range due {
+		if _, ok := shown[key]; ok {
+			continue
+		}
+		if !x.Kept {
+			delete(due, key)
+			continue
+		}
+		terms[key] = x.Term
+	}
+	out := map[string][32]byte{}
+	for all := sortedKeys(terms); len(all) > 0; {
 		keys := all[:min(len(all), contracts.MaxKeys)]
 		all = all[len(keys):]
 		states, err := e.Ten.Exchange.CertsDone(ctx, cert.Payout, keys)
@@ -662,7 +709,7 @@ func (r *wdRun) payoutsWaiting(ctx context.Context) ([]string, error) {
 		for i, key := range keys {
 			switch states[i].State {
 			case "none":
-				out = append(out, key)
+				out[key] = terms[key]
 			case "stale":
 				epoch, _, _ := strings.Cut(key, ":")
 				ep, err := strconv.ParseUint(epoch, 10, 64)
@@ -674,7 +721,7 @@ func (r *wdRun) payoutsWaiting(ctx context.Context) ([]string, error) {
 					return nil, fmt.Errorf("pot of %d: %w", ep, err)
 				}
 				if pot.Parts == 0 {
-					out = append(out, key)
+					out[key] = terms[key]
 				}
 			default:
 				delete(due, key)

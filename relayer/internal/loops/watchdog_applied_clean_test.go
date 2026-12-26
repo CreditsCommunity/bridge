@@ -3,12 +3,14 @@ package loops_test
 import (
 	"context"
 	"maps"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -25,8 +27,9 @@ type tap struct {
 	reads  map[string]int
 	// lie changes Token's end of mintOrders; unseen hides Rewards' parts; closed answers stale for every Payout.
 	lie, unseen, closed bool
-	// equal makes Exchange's end of payouts Rewards'. ghost 1 shows a part 0:1 that Rewards never issued; ghost 2 no
-	// longer shows it, while the epoch still counts it.
+	// equal makes Exchange's end of payouts Rewards'. ghost 1 is Rewards with a part 0:1 of a block that will be
+	// replaced, shown and counted at its end; ghost 2 is Rewards after it: the part neither shown nor counted at the
+	// end, while the epoch still counts it.
 	equal bool
 	ghost int
 	w     *sim.World
@@ -176,7 +179,34 @@ type tapRewards struct {
 
 func (x tapRewards) Channels(ctx context.Context) ([]contracts.ChannelEnd, error) {
 	x.t.read("Rewards.Channels")
-	return x.Rewards.Channels(ctx)
+	out, err := x.Rewards.Channels(ctx)
+	if x.t.ghost != 1 || err != nil {
+		return out, err
+	}
+	payload, ok, err := alterRewards{x.Rewards}.Payout(ctx, 0, 0)
+	if !ok || err != nil {
+		return out, err
+	}
+	rows, err := payoutShares(payload)
+	if err != nil {
+		return nil, err
+	}
+	f, err := cert.NewPayout(0, 1, rows)
+	if err != nil {
+		return nil, err
+	}
+	hash := f.StructHash(x.t.w.Bridge())
+	out = slices.Clone(out)
+	for i := range out {
+		if out[i].Channel == "payouts" {
+			sum := new(big.Int).SetBytes(out[i].Acc[:])
+			sum.Add(sum, new(big.Int).SetBytes(crypto.Keccak256(crypto.Keccak256([]byte("payouts")),
+				crypto.Keccak256([]byte(f.Key())), hash[:])))
+			sum.SetBit(sum, 256, 0).FillBytes(out[i].Acc[:])
+			out[i].Counter++
+		}
+	}
+	return out, nil
 }
 
 func (x tapRewards) Accounting(ctx context.Context, ep uint64) (contracts.Accounting, error) {
@@ -779,6 +809,8 @@ func keptGhost(t *testing.T) (*cluster, *env, *tap) {
 	t.Helper()
 	c, e, tp := paidEpoch(t)
 	tp.w, tp.ghost = c.W, 1
+	// past the mark of the first reading of the blocks
+	c.pass(t, e, 5)
 	for range 3 {
 		c.look(t, e)
 		c.pass(t, e, 1)
@@ -821,6 +853,26 @@ func TestPayoutTermAndAMissedMark(t *testing.T) {
 	}
 }
 
+// Blocks below a mark that is still within the proof depth are replaced without moving it: nothing read so close to
+// it is kept.
+func TestPayoutTermReplacedUnderTheMark(t *testing.T) {
+	t.Parallel()
+	c, e, tp := paidEpoch(t)
+	tp.w = c.W
+	c.pass(t, e, 5)
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	must(t, e.L.Refresh(ctx))
+	tp.ghost = 1
+	c.look(t, e)
+	c.pass(t, e, 1)
+	c.look(t, e)
+	tp.ghost = 2
+	for range 5 {
+		c.look(t, e)
+		c.pass(t, e, 2)
+	}
+}
+
 // A replaced block takes the terms read within a proof depth before it, and leaves the older ones: they cannot be read
 // again.
 func TestReplacedBlockAndPayoutTerms(t *testing.T) {
@@ -855,6 +907,8 @@ func TestReplacedBlockAndPayoutTerms(t *testing.T) {
 func TestPayoutTermsKeptAndAFalsePart(t *testing.T) {
 	t.Parallel()
 	c, e, tp := paidEpoch(t)
+	// past the mark of the first reading of the blocks, within which nothing is kept
+	c.pass(t, e, 5)
 	c.look(t, e)
 	tp.unseen = true
 	c.look(t, e)

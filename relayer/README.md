@@ -1075,7 +1075,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   `credits` and `payouts` the source's end of the channel (spec 7.11), less the records on their way, must be the
   target's. The target's end is read first; with equal counts that is all, else the applied ids and the records on
   their way are read too, and counts that do not add up are read again, three times, after which the run is not
-  complete. An order Mint no longer lists comes from this relayer's records or archive. A difference is a failure
+  complete. An order Mint no longer lists comes from this relayer's records or archive. A `Payout` part is read from
+  Rewards every run while it is on its way; its term is kept for when Rewards no longer shows it only after two equal
+  readings a confirmation depth apart, and dropped when a replaced block may have held it. A difference is a failure
   one confirmation depth after the first sight; until then nothing but what lowers risk is signed. The details give
   the channel, its number (1 `mintOrders`, 2 `credits`, 3 `payouts`), the two counts, the difference and the ids
   applied since about the last agreement; which of them is false the sum does not say. The difference stays for

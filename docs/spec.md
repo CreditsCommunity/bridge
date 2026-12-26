@@ -3038,7 +3038,11 @@ first), so a restart never repeats an action with different data.
   read first, then the source's: with equal counts the two sums are compared and no more is read. Else the applied ids
   are read at the target (all below its watermark or window, and those it says above) and the records on their way at
   the source. An order that left Mint is read from the relayer's records or archive. Rewards shows only the parts of the
-  epoch it closed last, so a relayer keeps the terms of the parts not yet delivered. Counts that do not add up are not
+  epoch it closed last: while it shows a part not yet delivered the relayer reads it every run and uses what it read
+  then; it keeps the term for later only once two readings a confirmation depth apart gave the same, with no new
+  uncertain block between, and drops it when a replaced block may have held it (first read within `proofDepth` of an
+  uncertain block not more than `proofDepth` behind the head, or within `proofDepth` of the last run before a new
+  mark). A dropped term is unverified, never a proof. Counts that do not add up are not
   a failure: the reads are made again, three times, after which the run is not complete. More `payouts` parts on their
   way than the two counts allow is a difference (Exchange applied a part that was never issued). Fewer, because this
   relayer never saw a part, is the alarm `payouts-unverified` and no failure. In the copies of the signer set, those

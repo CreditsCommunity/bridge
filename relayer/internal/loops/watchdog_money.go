@@ -108,11 +108,10 @@ type wdLedger struct {
 
 	// Applied are the channels whose target applied what the source did not issue, by number (watchdog_applied.go);
 	// Agreed the target's count when a channel last agreed; PayoutsDue the parts Exchange has not received, by key.
-	Applied    map[uint64]appliedBad `json:"applied,omitempty"`
-	Agreed     map[string]uint64     `json:"agreed,omitempty"`
-	PayoutsDue map[string]dueTerm    `json:"payoutsDue,omitempty"`
-	// UncertainSeen is the uncertain block the parts were last dropped for.
-	UncertainSeen int64 `json:"uncertainSeen,omitempty"`
+	Applied     map[uint64]appliedBad `json:"applied,omitempty"`
+	Agreed      map[string]uint64     `json:"agreed,omitempty"`
+	PayoutsDue  map[string]dueTerm    `json:"payoutsDue,omitempty"`
+	PayoutsLook payoutsLook           `json:"payoutsLook"`
 
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record

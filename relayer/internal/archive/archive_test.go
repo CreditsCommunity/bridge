@@ -802,3 +802,35 @@ func TestSignerSetCursorStopsAtARecentSetThatIsNotShown(t *testing.T) {
 	}
 	r.get(SignerSets, 7)
 }
+
+// One replay gives every order that left Mint from the one asked for on; an id without an order is told apart.
+func TestOneReplayGivesTheEvictedOrders(t *testing.T) {
+	r := newRig(t, cert.TargetMint)
+	for i := range 12 {
+		for j := range 100 {
+			if id := 100*i + j; id != 40 {
+				r.w.call("mint", str(strconv.Itoa(id)+"|x"))
+			}
+		}
+		r.step()
+	}
+	r.w.nextHour()
+	r.settle()
+	r.wipe()
+	_, err := r.try(Orders, 30)
+	if err != nil && !errors.Is(err, ErrNotFinal) {
+		t.Fatal(err)
+	}
+	for id := uint64(31); id < 100; id++ {
+		if _, err := r.a.Get(context.Background(), Orders, id); errors.Is(err, ErrReplaying) && id != 40 {
+			t.Fatal("another replay for order", id)
+		}
+	}
+	if _, err := r.try(Orders, 40); !errors.Is(err, ErrNotFound) {
+		t.Fatal("an order never made:", err)
+	}
+	r.drain()
+	if rec, err := r.try(Orders, 99); err != nil || rec.Order == nil || rec.Order.DepositID != 99 {
+		t.Fatal(rec.Order, err)
+	}
+}

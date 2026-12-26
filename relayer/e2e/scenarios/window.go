@@ -1,6 +1,6 @@
-// Mint takes a deposit's id only below the next deposit id of the vault view it holds, plus 256; the relayers bring a
-// view about once an hour. A wave past that waits for the next one, and its times are the hour's as much as the
-// bridge's: the suite says so.
+// Mint takes a deposit's id only below the next deposit id of the vault view it holds, plus 4,096; the relayers bring
+// a view about once an hour. A wave past that waits for the next one, and its times are the hour's as much as the
+// bridge's: the suite says so. Its other bound, mintedBelow + 256, moves with the mints: it makes nobody wait for a view.
 
 package scenarios
 
@@ -14,7 +14,7 @@ import (
 )
 
 // mintWindow is the ids above the held view's next deposit id that Mint takes.
-const mintWindow = 256
+const mintWindow = 4_096
 
 // windowWait is added to the time a wave past the window is served in: the next view comes within the hour.
 const windowWait = time.Hour

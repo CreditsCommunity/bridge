@@ -53,7 +53,9 @@ var appliedChannels = map[string]uint64{"mintOrders": 1, "credits": 2, "payouts"
 // appliedBad is a difference found on a channel: the target's sum less the expected one. It is confirmed once it has
 // stood a confirmation depth; only then can the operator accept it.
 type appliedBad struct {
-	Diff      [32]byte `json:"diff"`
+	Diff [32]byte `json:"diff"`
+	// Records names the mismatches of ids (idsSeen.digest).
+	Records   [32]byte `json:"records"`
 	Confirmed bool     `json:"confirmed,omitempty"`
 }
 
@@ -78,8 +80,12 @@ func appliedFindings(l *wdLedger) map[uint64]finding {
 	return findingsOf(l.Applied, func(n uint64, x appliedBad) finding {
 		f := finding{values: map[string]string{"difference": hexHash(x.Diff)}}
 		for name, m := range appliedChannels {
-			if m == n {
-				f.values["channel"] = name
+			if m != n {
+				continue
+			}
+			f.values["channel"] = name
+			if s := l.Ids[name]; s != nil && len(s.Bad) > 0 {
+				f.values["ids"], f.values["records"] = idRanges(sortedKeys(s.Bad)), hexHash(x.Records)
 			}
 		}
 		if !x.Confirmed {
@@ -203,28 +209,45 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 		got, err := c.compare(ctx)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
-			continue
 		}
-		if !got.judged {
-			continue
+		// after the sum, and whatever it said: the ids are compared one by one
+		if err := r.compareIDs(ctx, c.name); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 		}
 		n := appliedChannels[c.name]
+		was, ids := r.l.Applied[n], r.l.Ids[c.name]
+		x := appliedBad{Diff: was.Diff, Records: ids.digest()}
+		if got.judged {
+			x.Diff = got.diff
+		}
 		var details map[string]string
-		if got.diff == ([32]byte{}) {
+		if x.Diff == ([32]byte{}) && x.Records == ([32]byte{}) {
+			if !got.judged {
+				continue
+			}
 			delete(r.l.Applied, n)
 			r.l.Agreed[c.name] = got.count
 		} else {
-			was := r.l.Applied[n]
-			r.l.Applied[n] = appliedBad{Diff: got.diff, Confirmed: was.Confirmed && was.Diff == got.diff}
+			x.Confirmed = was.Confirmed && was.Diff == x.Diff && was.Records == x.Records
+			r.l.Applied[n] = x
 			if !r.accepted(appliedCheck)[n] {
-				details = map[string]string{c.name: fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s",
-					n, got.count, got.issued, hexHash(got.diff), got.applied)}
+				said := fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s", n, got.count, got.issued,
+					hexHash(x.Diff), got.applied)
+				if x.Records != ([32]byte{}) {
+					said += "; ids that differ " + idRanges(sortedKeys(ids.Bad))
+				}
+				details = map[string]string{c.name: said}
 			}
 		}
 		if verdict(c.name, details) {
-			x := r.l.Applied[n]
 			x.Confirmed = true
 			r.l.Applied[n] = x
+			if ids != nil {
+				for id, b := range ids.Bad {
+					b.Done = true
+					ids.Bad[id] = b
+				}
+			}
 		}
 	}
 	details, err := r.comparedSets(ctx)
@@ -576,6 +599,20 @@ func (r *wdRun) evictedWaiting(ctx context.Context, id uint64) (*contracts.Order
 	return rec.Order, nil
 }
 
+// payoutsGap is what the two ends of `payouts` differ by beyond the parts known to be on their way: Count parts this
+// relayer never saw and the sum of their terms; Epoch is when it was first so. Once it has stood payoutsOver epochs it
+// is the base: no part of then or before can be received any more, so it is set aside and only what changes after it
+// is judged.
+type payoutsGap struct {
+	Count uint64   `json:"count,omitempty"`
+	Sum   [32]byte `json:"sum"`
+	Epoch uint64   `json:"epoch,omitempty"`
+}
+
+// payoutsOver is after how many epochs Exchange can receive no part of an epoch ended then: it keeps four epochs open,
+// the current one included, and answers done for a part of a closed one (spec 5.7.4).
+const payoutsOver = 4
+
 // comparedPayouts: Exchange's `payouts` against Rewards'. Rewards shows only the parts of the epoch it closed last,
 // so the terms of the parts not yet received are kept. They are read before the source's end: each was issued by then
 // and Exchange had not received it after its end was read. More of them than the counts differ by is therefore a part
@@ -604,22 +641,41 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 			return compared{}, err
 		}
 		out.issued = src.Counter
-		if dst.Counter+uint64(len(waiting)) < src.Counter {
-			continue
-		}
-		expected := src.Acc
+		expected := less(src.Acc, r.l.PayoutsBase.Sum)
+		known := dst.Counter + uint64(len(waiting)) + r.l.PayoutsBase.Count
 		for _, term := range waiting {
 			expected = less(expected, term)
 		}
+		if known < src.Counter {
+			if try < appliedTries-1 {
+				continue
+			}
+			r.payoutsUnknown(src.Counter-known+r.l.PayoutsBase.Count, less(expected, less(dst.Acc, r.l.PayoutsBase.Sum)))
+			return compared{}, nil
+		}
 		out.diff = less(dst.Acc, expected)
 		// more parts on their way than the counts allow is a proof whatever the sums
-		if dst.Counter+uint64(len(waiting)) > src.Counter && out.diff == ([32]byte{}) {
+		if known > src.Counter && out.diff == ([32]byte{}) {
 			return compared{}, straddled("payouts")
 		}
 		return out, nil
 	}
+	return compared{}, straddled("payouts")
+}
+
+// payoutsUnknown takes up count parts never seen, whose terms sum to sum.
+func (r *wdRun) payoutsUnknown(count uint64, sum [32]byte) {
+	_, _, epoch, ok := r.e.rewardsClock()
+	gap := r.l.PayoutsGap
+	switch {
+	case gap.Count != count || gap.Sum != sum:
+		r.l.PayoutsGap = payoutsGap{count, sum, epoch}
+	case ok && epoch >= gap.Epoch+payoutsOver:
+		r.l.PayoutsBase = gap
+		r.e.alarm(AlarmPayoutsUnverified, "parts", count, "setAside", true)
+		return
+	}
 	r.e.alarm(AlarmPayoutsUnverified)
-	return compared{}, nil
 }
 
 // dropPayoutTerms drops the terms that a replaced block may have held, on every run. The mark is the highest block

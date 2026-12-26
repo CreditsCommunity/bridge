@@ -112,6 +112,11 @@ type wdLedger struct {
 	Agreed      map[string]uint64     `json:"agreed,omitempty"`
 	PayoutsDue  map[string]dueTerm    `json:"payoutsDue,omitempty"`
 	PayoutsLook payoutsLook           `json:"payoutsLook"`
+	// PayoutsGap and PayoutsBase are the parts never seen, and those of them set aside.
+	PayoutsGap  payoutsGap `json:"payoutsGap"`
+	PayoutsBase payoutsGap `json:"payoutsBase"`
+	// Ids is the comparison id by id of each channel (watchdog_applied_ids.go).
+	Ids map[string]*idsSeen `json:"ids,omitempty"`
 
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record
@@ -201,6 +206,9 @@ func (l *wdLedger) init() {
 	}
 	if l.Applied == nil {
 		l.Applied = map[uint64]appliedBad{}
+	}
+	if l.Ids == nil {
+		l.Ids = map[string]*idsSeen{}
 	}
 	if l.Agreed == nil {
 		l.Agreed = map[string]uint64{}

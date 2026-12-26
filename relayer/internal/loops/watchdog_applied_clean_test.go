@@ -872,7 +872,8 @@ func TestAppliedReads(t *testing.T) {
 		_, err = c.W.Exchange(0).Relay(ctx, c.W.Sign(r.Fact(), 0, 1))
 		must(t, err)
 	}
-	t.Log("256 of each applied since, of the check:", count())
+	// 256 orders, and the 512 credits of their fees and of the conversions: more than Exchange keeps
+	t.Log("256 orders and 512 credits applied since, of the check:", count())
 	if got := count(); got["Token.Applied"] != 0 || got["Exchange.Applied"] != 0 {
 		t.Fatal("read again", got)
 	}

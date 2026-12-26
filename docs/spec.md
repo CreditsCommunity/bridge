@@ -3055,10 +3055,20 @@ first), so a restart never repeats an action with different data.
   mark). A dropped term is unverified, never a proof. Counts that do not add up are not
   a failure: the reads are made again, three times, after which the run is not complete. More `payouts` parts on their
   way than the two counts allow is a difference (Exchange applied a part that was never issued). Fewer, because this
-  relayer never saw a part, is the alarm `payouts-unverified` and no failure. In the copies of the signer set, those
+  relayer never saw a part, is the alarm `payouts-unverified` and no failure; once the same parts have been missing
+  for four epochs none of them can be received any more (§5.7.4), and what the ends differ by is set aside, said once,
+  so that everything after it is judged. In the copies of the signer set, those
   at the same nonce have the same members. A difference is believed one confirmation depth after the first sight and
   until then the run is not complete. It is an accumulator of sums: colluders who choose many records together can
-  forge it, and it does not say which record is false. `checkOrders` (an applied order Mint never had) stays.
+  forge it, and it does not say which record is false, so on `mintOrders` and `credits` **the ids are compared one by
+  one** beside it: for every id applied and still held by `getApplied` of Token or Exchange
+  ([§7.11](#711-channel-checksums)) the hash must be that of what the source issued under the id, read from the source
+  or, when it no longer keeps the record, from the relayer's archive. The target is read before the source; a mismatch
+  is read again, names the id in the finding and follows the same depth. Verified ids are not read again, except those
+  a replaced block may have changed (as for the payout terms). An id that can no longer be compared (overwritten after
+  more than 256 later applications, or its source record kept nowhere) is the alarm `applied-unverified`, once for the
+  stretch and never a failure: the sums cover it. An acceptance covers the difference and the ids found, not a later
+  one. `checkOrders` (an applied order Mint never had) stays.
 - **Channels** ([§7.11](#711-channel-checksums)): every source end and its target ends aligned. A mismatch or
   lag raises an **alarm only**: it is not a failure that pauses (I29), the applied-against-issued rule above excepted.
 

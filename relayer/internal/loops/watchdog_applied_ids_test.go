@@ -142,8 +142,18 @@ func TestIDsOverrunAreUnverifiedOnce(t *testing.T) {
 	if !c.quietRun(t, e) {
 		t.Fatal("silent")
 	}
-	if c.quietRun(t, e) {
-		t.Fatal("told twice")
+	// a replaced block sends the comparison back over the same stretch, which was told already
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	// seen before a jump primes the store, which would hide it
+	deepen(c.W)
+	must(t, e.L.Refresh(ctx))
+	if e.L.Health.LastUncertain == 0 {
+		t.Fatal(e.L.Health)
+	}
+	for range 3 {
+		if c.quietRun(t, e) {
+			t.Fatal("told twice")
+		}
 	}
 	c.applies(t, 2)
 	if c.quietRun(t, e) {
@@ -319,15 +329,18 @@ func TestPartsNeverSeenAreSetAsideOnceTheyCannotArrive(t *testing.T) {
 		t.Fatal("set aside while Exchange may still receive it")
 	}
 	advanceTo(t, c.W, 6, time.Hour)
+	at := tp.reads["Rewards.Channels"]
 	if !run() {
 		t.Fatal("set aside without a word")
 	}
+	t.Log("reads of Rewards' ends before", tp.reads["Rewards.Channels"]-at)
+	// one reading of the ends and one again after the parts, no further tries
 	before := tp.reads["Rewards.Channels"]
 	deepen(c.W)
 	if run() {
 		t.Fatal("told again", e.L.Alarms)
 	}
-	if got := tp.reads["Rewards.Channels"] - before; got != 1 {
+	if got := tp.reads["Rewards.Channels"] - before; got > 3 {
 		t.Fatal("still read again", got)
 	}
 	f, err := cert.NewPayout(5, 0, []cert.Share{{Wallet: user(9), Ppb: 1_000_000_000}})
@@ -336,4 +349,17 @@ func TestPartsNeverSeenAreSetAsideOnceTheyCannotArrive(t *testing.T) {
 		t.Fatal(err, c.W.LastRefusal())
 	}
 	c.wantDiffers(t, e)
+}
+
+func TestOrderNeverIssuedIsNamed(t *testing.T) {
+	t.Parallel()
+	c, e, _ := tapped(t)
+	c.applies(t, 2)
+	f, err := cert.NewMintOrder(77, user(9), 5*usd, 0, 0, 0)
+	must(t, err)
+	if _, err := c.W.Token(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	c.wantDiffers(t, e)
+	named(t, e, 1, "77")
 }

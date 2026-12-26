@@ -725,8 +725,8 @@ Task 21 adds `mint/Witness`, the `Decisions` and `Flags` modules and the types `
 The mint path (spec §5.5b). Task 20: the genesis (as Token's: `SET0_HASH`, cap ≤ 20,000, dailyCap ≤ cap / 5), the signer-set
 copy (`sets` target end), `relay` of `VaultView` (T; the first one with `withdrawOnly` while blocked sets
 `blockDepositLimit = blockedDepositId`) and `mint(depositId, to, amount, maxCsPrice, evmTxHash, sigs)`, which applies a
-`Mint` certificate at T of the copy once. Modules `mint/Mints` (the window of 256 over the vault's next deposit id and
-over `mintedBelow` with `Done`, the last 256 records `hash|mask|time|other|otherMask|orphans`, `mismatch`, the block and
+`Mint` certificate at T of the copy once. Modules `mint/Mints` (a deposit id below the vault's next deposit id + 4,096
+and below `mintedBelow` + 256 with `Done`, the last 256 records `hash|mask|time|other|otherMask|orphans`, `mismatch`, the block and
 its limit), `mint/Orders` (the last 1,024 orders, 64 B each), `mint/MintParams` (parameters and the conversion
 arithmetic `split`) and `mint/MintGate` (the module is named `MintGate`: `exchange/Gate` already holds the name). Wave 2,
 forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerFlag Participation` emitted.

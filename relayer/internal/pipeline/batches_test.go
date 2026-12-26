@@ -948,24 +948,33 @@ func (w windows) VaultView(context.Context) (cert.VaultValues, uint64, error) {
 	return cert.VaultValues{NextDepositID: w.next}, 0, nil
 }
 
-// A mint goes only below both of Mint's windows: of its mintedBelow and of its vault view.
+// A mint goes only below both of Mint's windows: 256 above its mintedBelow and 4,096 above its vault view.
 func TestNoCallBeyondAWindowOfMint(t *testing.T) {
 	t.Parallel()
-	for name, w := range map[string]windows{"beyond mintedBelow": {below: 0, next: 10}, "beyond the view": {below: 10, next: 0}} {
+	for _, c := range []struct {
+		name  string
+		w     windows
+		id    uint64
+		calls int
+	}{
+		{"256 above mintedBelow", windows{below: 0, next: 10}, 256, 0},
+		{"4,096 above the view", windows{below: 4000, next: 0}, 4096, 0},
+		{"4,095 above the view", windows{below: 4000, next: 0}, 4095, 1},
+	} {
 		r := newRig(t, 3, 0)
 		n := r.nodes[0]
 		n.hook = func(ten contracts.Ten) contracts.Ten {
-			w.mintInner = ten.Mint
-			ten.Mint = w
+			c.w.mintInner = ten.Mint
+			ten.Mint = c.w
 			return ten
 		}
 		n.build()
-		far, err := cert.NewMint(260, user(9), 100*usd, cert.ClampMaxPrice(1), [32]byte{1})
+		far, err := cert.NewMint(c.id, user(9), 100*usd, cert.ClampMaxPrice(1), [32]byte{1})
 		must(t, err)
 		r.signAll(pipeline.Item{Fact: far})
 		n.submit()
-		if got := r.sent(cert.TargetMint, cert.Mint); got != 0 {
-			t.Fatal(name, got, "calls")
+		if got := r.sent(cert.TargetMint, cert.Mint); got != c.calls {
+			t.Fatal(c.name, got, "calls")
 		}
 	}
 }

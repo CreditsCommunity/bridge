@@ -14,7 +14,9 @@ import (
 // orphans, participation, mismatch), the block and Mint's decisions.
 
 const (
-	mintsKept    = 256
+	mintsKept = 256
+	// mintAhead is the ids above the vault view's nextDepositId that Mint takes.
+	mintAhead    = 4096
 	ordersKept   = 1024
 	ppm          = 1_000_000
 	orphanReason = 8

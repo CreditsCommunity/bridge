@@ -26,7 +26,10 @@ func (a *Archive) Rebuild(ctx context.Context, src Source, from, to uint64) ([]R
 	a.mu.Lock()
 	mark := a.mark()
 	a.mu.Unlock()
-	found, err := a.rebuild(ctx, src, from, to, nil)
+	found, _, young, err := a.rebuild(ctx, src, from, to, nil)
+	if err == nil {
+		err = young // an operator gets the whole range or nothing
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -53,9 +56,10 @@ type harvest struct {
 	next     uint64 // of a source with sequential ids
 	got      map[uint64]Record
 	blocks   map[uint64][]byte // the hash of each record's state block
-	// lastHour is the newest snapshot the state had when the last record was found. A contract takes its
-	// snapshots by its own clock, which no block time gives: only one that was not there yet was surely taken
-	// after the record.
+	// hours is, of each record, the newest snapshot the state had when it was found; lastHour is that of the last
+	// one. A contract takes its snapshots by its own clock, which no block time gives: only one that was not there
+	// yet was surely taken after the record.
+	hours    map[uint64]uint64
 	lastHour uint64
 	err      error
 }
@@ -75,17 +79,23 @@ func (h *harvest) confirmed(s ReplayState) bool {
 	return ok && hour > h.lastHour
 }
 
+// confirms reports that a snapshot the contract confirms was taken after the record of id.
+func (h *harvest) confirms(s ReplayState, id uint64) bool {
+	hour, ok := s.Verified()
+	return ok && hour > h.hours[id]
+}
+
 // read takes what the last transaction of s created.
 func (h *harvest) read(ctx context.Context, s ReplayState) error {
 	_, _, ok, seq := s.Applied()
 	if !ok {
 		return nil
 	}
-	found := false
+	var found []uint64
 	add := func(r Record) {
 		r.Source, r.Seq = h.src, seq
 		h.got[r.ID], h.blocks[r.ID] = r, s.StateBlock()
-		found = true
+		found = append(found, r.ID)
 	}
 	// ids are given one by one, so a first id above next is a record that was dropped before it was read
 	take := func(id uint64, r Record) error {
@@ -169,10 +179,13 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 		}
 		more = n == txPage && !h.full()
 	}
-	if found {
+	if len(found) > 0 {
 		hour, err := s.NewestSnapshot(ctx)
 		if err != nil {
 			return err
+		}
+		for _, id := range found {
+			h.hours[id] = hour
 		}
 		h.lastHour = max(h.lastHour, hour)
 	}
@@ -204,22 +217,25 @@ func (a *Archive) unreadable(src Source, from, to uint64, err error) error {
 
 // rebuild reads the records from..to of src from a replay. A peer's differing copy is refused and the replayed record
 // stands: the replay is confirmed by snapshots of this relayer's own node, so a peer proves nothing against it
-// (spec 7.10, review G3 M-2). Records are returned only when the replay went on to a
-// state the contract confirms. It does not need a.mu; progress, if not nil, follows the replay.
+// (spec 7.10, review G3 M-2). A record is returned only when the replay went on to a state the contract confirms
+// after it; those that are not, or may still be made after where the replay stopped, are young, and youngErr says
+// why: none of them holds back an older one. With no record to return it is the error. It does not need a.mu;
+// progress, if not nil, follows the replay.
 func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64,
-	progress *atomic.Uint64) ([]replayedRecord, error) {
+	progress *atomic.Uint64) (out []replayedRecord, young map[uint64]bool, youngErr, err error) {
 	if !replayed(src) {
-		return nil, fmt.Errorf("archive: %s are not rebuilt", src)
+		return nil, nil, nil, fmt.Errorf("archive: %s are not rebuilt", src)
 	}
 	if from > to || to > math.MaxInt64-1 || to-from >= maxRebuild {
-		return nil, fmt.Errorf("archive: records %d to %d", from, to)
+		return nil, nil, nil, fmt.Errorf("archive: records %d to %d", from, to)
 	}
 	if a.replayer == nil || !a.has(src) {
-		return nil, a.unreadable(src, from, to, fmt.Errorf("%w: no replayer for %s", ErrArchiveGap, src))
+		return nil, nil, nil, a.unreadable(src, from, to, fmt.Errorf("%w: no replayer for %s", ErrArchiveGap, src))
 	}
 	contract := a.o.Contracts[targets[src]]
 	// the ids below from are not read, whether the replay starts from the deploy or from a checkpoint
-	h := &harvest{src: src, from: from, to: to, next: from, got: map[uint64]Record{}, blocks: map[uint64][]byte{}}
+	h := &harvest{src: src, from: from, to: to, next: from, got: map[uint64]Record{}, blocks: map[uint64][]byte{},
+		hours: map[uint64]uint64{}}
 	s, err := a.replayer.Replay(ctx, contract, func(s ReplayState) bool {
 		if progress != nil {
 			progress.Store(s.Transactions())
@@ -230,39 +246,38 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64,
 	}, From(usableFor(src, from)))
 	unresolved := errors.Is(err, ErrUnresolved)
 	if err != nil && !unresolved {
-		return nil, a.unreadable(src, from, to, err)
+		return nil, nil, nil, a.unreadable(src, from, to, err)
 	}
+	stopped := err
 	defer s.Close()
 	if h.err != nil {
 		if errors.Is(h.err, ErrRebuildMismatch) {
 			a.raise(AlarmRebuildMismatch, true, h.err.Error())
 		}
-		return nil, h.err
+		return nil, nil, nil, h.err
 	}
 	if err := a.crossCheck(ctx, h); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	if len(h.got) > 0 && !h.confirmed(s) {
-		if unresolved {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s %d to %d", errNoSnapshot, src, from, to)
-	}
-	var out []replayedRecord
+	young = map[uint64]bool{}
 	for id := from; id <= to; id++ {
 		r, ok := h.got[id]
-		if !ok {
-			switch {
-			case unresolved: // it may be created by the transaction the replay stopped before
-				return nil, err
-			case src == Orders: // a deposit id may have no order
-				continue
-			}
-			return nil, fmt.Errorf("%w: %s %d was never made", ErrNotFound, src, id)
+		switch {
+		case ok && h.confirms(s, id):
+			out = append(out, replayedRecord{r: r, block: h.blocks[id]})
+		case unresolved: // it may be created by the transaction the replay stopped before
+			young[id], youngErr = true, stopped
+		case ok:
+			young[id], youngErr = true, fmt.Errorf("%w: %s %d to %d", errNoSnapshot, src, id, to)
+		case src == Orders: // a deposit id may have no order
+		default:
+			return nil, nil, nil, fmt.Errorf("%w: %s %d was never made", ErrNotFound, src, id)
 		}
-		out = append(out, replayedRecord{r: r, block: h.blocks[id]})
 	}
-	return out, nil
+	if len(out) == 0 && youngErr != nil {
+		return nil, nil, nil, youngErr
+	}
+	return out, young, youngErr, nil
 }
 
 const (

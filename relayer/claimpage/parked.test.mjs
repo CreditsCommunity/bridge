@@ -236,6 +236,25 @@ test('the form of the head, a part and a list', () => {
   assert.throws(() => checkList(listFile(), 1));
 });
 
+test('a list of another form is refused, whatever root it states', () => {
+  const at = (i, over) => rows.map((r, j) => (j === i ? { ...r, ...over } : r));
+  assert.equal(checkList(listFile(), 0).root, v.root);
+  const f = listFile();
+  for (const [what, list] of Object.entries({
+    'a blank row not taken': { ...f, rows: at(0, { wallet: '', amount: '' }) },
+    'taken descending': { ...f, taken: [8, 7] },
+    'taken twice': { ...f, taken: [7, 7] },
+    'taken out of the bucket': { ...f, taken: [256] },
+    'a row too few': { ...f, rows: rows.slice(1) },
+    'a row too many': { ...f, rows: [...rows, rows[255]] },
+    'an amount of 1 csUSDC or more': { ...f, rows: at(0, { amount: '1.000001' }) },
+    'no amount': { ...f, rows: at(0, { amount: '0.000000' }) },
+    'a number for an amount': { ...f, rows: at(0, { amount: 0.5 }) },
+  })) {
+    assert.throws(() => checkList(list, 0), /bad /, what);
+  }
+});
+
 test('a wallet with many entries: those two relayers name come first, and it is said when not all are shown', async () => {
   const many = Array.from({ length: 100 }, (_, i) => [i + 1, 0]);
   const honest = tree();
@@ -417,7 +436,14 @@ test('the page shows the calls as text, with copy buttons, and computes them aga
     const before = w.asked.length;
     await again.listeners.click();
     assert.ok(w.asked.length > before);
+    // a late answer of an older lookup is dropped
+    const late = ids.lookup.listeners.submit({ preventDefault() {} });
+    ids.wallet.listeners.input();
+    await late;
+    assert.equal(ids.result.hidden, true);
+    assert.equal(ids.status.textContent, '');
     // typing another wallet takes the old answer away
+    await ids.lookup.listeners.submit({ preventDefault() {} });
     ids.wallet.listeners.input();
     assert.equal(ids.result.hidden, true);
     assert.equal(ids.status.textContent, '');
@@ -426,6 +452,7 @@ test('the page shows the calls as text, with copy buttons, and computes them aga
     delete globalThis.document;
     delete globalThis.location;
     globalThis.fetch = was.fetch;
-    Object.defineProperty(globalThis, 'navigator', was.navigator);
+    if (was.navigator) Object.defineProperty(globalThis, 'navigator', was.navigator); // Node 20 has none
+    else delete globalThis.navigator;
   }
 });

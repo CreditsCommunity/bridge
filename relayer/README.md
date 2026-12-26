@@ -770,6 +770,18 @@ after a simulation from that account that pays exactly this entry. To find the e
 newest 256 entries of the queue; for an older one it asks for the index, which the `ClaimQueued` event of the claim
 transaction shows. It keeps nothing in the browser.
 
+**Parked balances.** `parked.html` (linked from the claim page) is where a person finds a parked csUSDC balance
+(spec §5.5.2 "Parking"). The visitor enters a Credits wallet; the page reads `parked/index.json`, the wallet's part
+of the index and the lists from the relayers that `relayers.json` names, and shows for each parked balance the six
+arguments of Token's `unpark`, which the person calls in the Credits wallet: the page signs and sends nothing. It
+cannot read Credits, so it gives the arguments only when two relayers show a list with the same root, and computes
+that root itself. It says "Nothing parked" only when two relayers that serve the same buckets, without a gap, list
+nothing and none serves more; otherwise it says it is not known yet and names the relayers that did not answer. The
+path is that of the list at that moment: another take-back from the same bucket makes it stale, and the button
+computes it again. One wallet's index part is read up to 4 MiB, and 64 of a wallet's entries are looked at. Set in
+the copy's `parked.html` the meta tags `bridge-chain-id` and `bridge-registry`, and, so that the page names the
+contract to call, `bridge-token` (Token's base58 key).
+
 To serve it: copy the directory (do not link it), set in the copy's `index.html` the three `<meta>` tags
 `bridge-chain-id`, `bridge-vault` and `bridge-registry`, and point `publish.claim_page_dir` at the copy. It is
 then at `/claim/`; it reads `relayers.json` from the same server, one level up. Another static host must give the
@@ -1326,6 +1338,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `signer-key-not-held` | A contract's copy of the signer set (the log names them) holds this relayer with another key than the one it runs with: it was restarted with a new key before the set that carries that key reached the copy. What it signs with the running key does not count there; critical while no copy holds the running key. The signatures it made with the former key for certificates still open are left in place until a target of theirs holds the new key, so the set that carries it can still complete. Wait for that set, or restart with the former key file until it has arrived. `ctl status` says the same. |
 | `rewards-history-behind` | Rewards' history has not been read to its end for more than an hour of this relayer's clock (a first start, a lost store, a slow node): it derives no payout and takes no payees from it meanwhile. A pass that is cut keeps what it read and goes on at the next step; if the alarm stays, look at the node. |
 | `payees-unsigned` | Past the first hour of an epoch a member of Rewards' copy has no list of payees derived here (the log names the members and why: the delegations are not read; critical in the last 6 hours of the day in which they can be read), or a list derived more than an hour ago is not signed, because this relayer may not sign now (the watchdog has not passed, the restart checks). The lists are read in the epoch's first day whatever the watchdog says and are signed as soon as signing is allowed, until the end of the next epoch. A member whose list does not reach `T` signatures is paid its whole share at its `csReturn`: its delegators get nothing for that epoch. |
+| `parked-list-differs` | A stored list of parked balances does not give the root Token holds, for longer than the history takes to show what changed it: the list is not served until it does, so the owners in that bucket cannot make their proof from this relayer. The log names the bucket. Check that your node is in sync, read the log of the step `Parked` and see whether an `archive-gap` or `replay-failed` alarm stands (the leaves come back from another relayer or from a replay). If it stays, tell the other relayers. |
+| `parked-table` | Token has made three quarters of the 8,192 buckets it can make for parked balances. Once all are made nothing more is parked: nobody's money is touched, and the ledger grows again (spec §3.3 items 42 and 43). Give your node's executor more heap, as item 42 says, and tell the other relayers. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |

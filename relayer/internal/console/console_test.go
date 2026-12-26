@@ -464,7 +464,7 @@ func TestDashboardShowsParked(t *testing.T) {
 	x := newBox(t)
 	x.fake.StatusV = control.Status{
 		Parked: &control.ParkedStatus{Buckets: 3, Max: 8192, CsUSDC: "12.345678"},
-		Alarms: []string{loops.AlarmParkedListDiffers, loops.AlarmParkedTable},
+		Alarms: []string{"cs-low", loops.AlarmParkedListDiffers, loops.AlarmParkedTable},
 	}
 	c := x.login(t)
 	body := c.get("/").Body.String()

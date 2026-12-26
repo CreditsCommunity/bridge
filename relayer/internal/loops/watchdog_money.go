@@ -1002,7 +1002,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 					if listed.Why != "" {
 						delete(r.l.BadMints, id)
 					}
-				case errors.Is(err, errNoOrder) && id < r.l.MintSince:
+				case errors.Is(err, errNoOrder):
 					if !slices.Contains(r.l.Unverified, id) {
 						r.l.Unverified = append(r.l.Unverified, id)
 						r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
@@ -1091,7 +1091,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	return append(a, b...), errors.Join(append(errs, err1, err2)...)
 }
 
-// errNoOrder is Mint answering that it holds no order of an id.
+// errNoOrder is Mint answering that it holds no order of an id from before this ledger: it cannot be compared.
 var errNoOrder = errors.New("loops: watchdog: Mint holds no order")
 
 // compareEvicted compares a mint whose record has left Mint, and that no archived record shows, with this relayer's
@@ -1104,8 +1104,11 @@ func (r *wdRun) compareEvicted(ctx context.Context, id uint64) (why string, err 
 		return "", err
 	}
 	if !ok {
-		if id < r.l.MintSince || e.Records == nil {
+		if id < r.l.MintSince {
 			return "", errNoOrder
+		}
+		if e.Records == nil {
+			return "", errors.New("loops: watchdog: Mint holds no order, and there is no archive")
 		}
 		rec, err := e.Records.Get(ctx, archive.Orders, id)
 		if err != nil {

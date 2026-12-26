@@ -487,7 +487,7 @@ func (s behindAt) FinalizedHeader(ctx context.Context) (*types.Header, error) {
 
 // lagCase is relayer 2 with a second source behind, and the credit of n deposits by the signers: mints, and of the
 // first applied of them the order.
-func lagCase(t *testing.T) (c *cluster, e *env, at *int64, credit func(n, applied int), run func()) {
+func lagCase(t *testing.T) (c *cluster, e *env, at *int64, credit func(n, applied int), run func() error) {
 	t.Helper()
 	c, e = started(t)
 	at = new(int64)
@@ -514,19 +514,25 @@ func lagCase(t *testing.T) (c *cluster, e *env, at *int64, credit func(n, applie
 			}
 		}
 	}
-	run = func() {
+	run = func() error {
 		c.jump(t, 20*time.Second)
 		must(t, e.L.Refresh(ctx))
 		must(t, loops.DepositStep(ctx, e.L))
 		must(t, loops.ReportMintStep(ctx, e.L))
-		found, _ := loops.RunWatchdog(ctx, e.L)
+		found, err := loops.RunWatchdog(ctx, e.L)
 		for _, f := range found {
 			if f.Critical {
 				t.Fatal("an honest watchdog fails critically: ", f.Check, f.Details)
 			}
 		}
+		return err
 	}
 	return c, e, at, credit, run
+}
+
+// unjudged says that the run left I1 aside for the mints of unseen deposits.
+func unjudged(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "of unseen deposits than")
 }
 
 // Token applied mints of deposits the source does not show, and Mint has already evicted their orders.
@@ -534,9 +540,12 @@ func TestLaggingSourceWithTheOrdersGone(t *testing.T) {
 	t.Parallel()
 	c, _, at, credit, run := lagCase(t)
 	*at = c.W.NowMs()
+	c.jump(t, time.Minute)
 	credit(1100, 1000)
 	for range 5 {
-		run()
+		if err := run(); !unjudged(err) {
+			t.Fatal("i1 is judged:", err)
+		}
 	}
 }
 
@@ -554,7 +563,10 @@ func TestLaggingSourceWithTheListsFull(t *testing.T) {
 	c.jump(t, time.Minute)
 	credit(100, 100)
 	*at = past
-	for range 3 {
+	if err := run(); !unjudged(err) {
+		t.Fatal("i1 is judged:", err)
+	}
+	for range 2 {
 		run()
 	}
 }

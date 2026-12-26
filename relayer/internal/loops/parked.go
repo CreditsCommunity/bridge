@@ -120,7 +120,7 @@ func ParkedStep(ctx context.Context, e *Env) error {
 		st.Pos = credits.Position{Last: credits.TxID{Seq: deep, Index: math.MaxInt32}, Approximate: true}
 		return e.save(parkedState, st)
 	}
-	if err := e.startParkedIndex(st.Most); err != nil {
+	if err := e.startParkedIndex(); err != nil {
 		return err
 	}
 	recent, changed, readTo, complete, err := e.parkedTakeBacks(ctx, &st)

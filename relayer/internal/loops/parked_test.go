@@ -752,12 +752,23 @@ func TestParkedBucketAboveTheCountIsKept(t *testing.T) {
 	t.Parallel()
 	c := old(t)
 	e := c.Envs[0]
-	c.takeBack(t, 0, 4)
 	deepen(c.W)
 	e.parkedStep(t)
 	real := e.L.Ten.Token
 	e.L.Peers = noPeers{}
 	e.L.Ten.Token = fewerToken{real, 0}
+	// a node that is not in sync says nothing of what is deep: all stays served
+	e.refresh(t)
+	health := e.L.Health
+	e.L.Health = credits.Health{}
+	must(t, loops.ParkedStep(ctx, e.L))
+	e.served(t, 0)
+	e.served(t, 4)
+	e.L.Health = health
+	e.parkedStep(t)
+	// a take-back while the buckets are not shown is not lost
+	c.takeBack(t, 0, 4)
+	deepen(c.W)
 	e.parkedStep(t)
 	for b := range uint64(5) {
 		if _, ok, _ := e.Pub.GetParked(b); ok {

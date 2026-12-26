@@ -15,11 +15,10 @@ import (
 
 const (
 	// parkedPartKey + xyz are the wallets of a part; parkedServed the ranges of the served buckets; parkedDirty what
-	// is to be published; parkedBuilt is set once the parts hold the lists stored before there were parts.
+	// is to be published.
 	parkedPartKey = "parked/part/"
 	parkedServed  = "parked/served"
 	parkedDirty   = "parked/dirty"
-	parkedBuilt   = "parked/built"
 )
 
 type parkedDirt struct {
@@ -168,28 +167,9 @@ func setRange(ranges [][2]uint64, b uint64, in bool) [][2]uint64 {
 }
 
 // startParkedIndex marks, once after a start, every part for publishing: those that are right are left as they are.
-// Lists stored before there were parts are taken into them first; lists are those of the buckets below most.
-func (e *Env) startParkedIndex(most uint64) error {
+func (e *Env) startParkedIndex() error {
 	if e.parkedStarted {
 		return nil
-	}
-	var built bool
-	if err := e.load(parkedBuilt, &built); err != nil {
-		return err
-	}
-	if !built {
-		for b := range most {
-			var stored parkedList
-			if err := e.load(parkedListKey(b), &stored); err != nil {
-				return err
-			}
-			if err := e.keepParked(b, nil, stored); err != nil {
-				return err
-			}
-		}
-		if err := e.save(parkedBuilt, true); err != nil {
-			return err
-		}
 	}
 	var dirt parkedDirt
 	if err := e.load(parkedDirty, &dirt); err != nil {

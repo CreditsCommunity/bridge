@@ -248,7 +248,11 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 		run.places = make(chan struct{}, p.d.MaxInFlight)
 	}
 	p.rechecks = 0
-	p.step++
+	for g, due := range p.groups { // a turn that has passed says nothing any more
+		if due <= p.nowMs() {
+			delete(p.groups, g)
+		}
+	}
 	run.read = read
 	p.reads = map[string]keptRead{}
 	defer func() { p.reads, p.ahead = nil, nil }()
@@ -285,12 +289,6 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	switch {
 	case at == nil:
 		p.behindSince = 0
-		// a turn lasts while there is something of its group to send
-		for g, turn := range p.groups {
-			if turn.step != p.step {
-				delete(p.groups, g)
-			}
-		}
 	default:
 		if p.behindSince == 0 {
 			p.behindSince = p.nowMs()
@@ -728,14 +726,15 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 			return nil, err
 		}
 	}
-	var due int64
-	if p.chain.on && k.t == cert.Burn && idOf(k)/turnRun == (p.chain.next-1)/turnRun {
+	due, chosen := delays[t]
+	switch {
+	case p.chain.on && k.t == cert.Burn && idOf(k)/turnRun == (p.chain.next-1)/turnRun:
 		due = now // it goes in the call of the burn before it, whose turn this is
-	} else if windowed(k.t) {
+	case chosen:
+	case windowed(k.t):
 		due = p.groupDue(set.Members, k, t, rec.Refusals+rec.Moves, now)
-	} else if at, chosen := delays[t]; chosen {
-		due = at
-	} else {
+		delays[t] = due
+	default:
 		due = now + p.wait(set.Members, k, t, rec.Refusals+rec.Moves).Milliseconds()
 		delays[t] = due
 	}

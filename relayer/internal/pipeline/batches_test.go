@@ -658,3 +658,82 @@ func TestALaterCertificateSharesTheTurnOfItsGroup(t *testing.T) {
 		t.Fatal(n, "the group goes in one call")
 	}
 }
+
+// cuttingMint ends the step when Mint is asked what it has.
+type cuttingMint struct {
+	mintInner
+	cut func()
+}
+
+func (m cuttingMint) CertsDone(ctx context.Context, t cert.Type, keys []string) ([]contracts.CertDone, error) {
+	m.cut()
+	return m.mintInner.CertsDone(ctx, t, keys)
+}
+
+// Under a lasting backlog no step reads the whole queue, so a turn of a group is still known long after it passed. What
+// joins the group then takes a turn of its own: else every relayer that saw the group would send it at once.
+func TestALateJoinerUnderABacklogTakesANewTurn(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 5, 0)
+	r.turns(15 * time.Second)
+	members := make([]cert.Member, 5)
+	for i, id := range r.w.Identities {
+		members[i] = cert.Member{Signer: id.Signer.Address()}
+	}
+	at := map[int]*node{}
+	for i, m := range members {
+		at[pipeline.Distance(members, m.Signer, cert.MintOrder, "0", cert.TargetToken, 0)] = r.nodes[i]
+	}
+	first, second := at[0], at[1]
+	f := orders(t, 7, -1)
+	r.signAll(orderItems(f[:6])...)
+	// two mints short of signatures, behind the orders in the queue
+	var short []pipeline.Item
+	for i := range 2 {
+		short = append(short, pipeline.Item{Fact: r.w.MintFact(r.w.Deposit(user(byte(i+2)), 100*usd, 0))})
+		r.sign(short[i], second.i)
+	}
+	var cancel context.CancelFunc
+	cuts := 0
+	second.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Mint = cuttingMint{ten.Mint, func() {
+			if cancel != nil {
+				cuts++
+				cancel()
+			}
+		}}
+		return ten
+	}
+	step := func() {
+		var short context.Context
+		short, cancel = context.WithCancel(ctx)
+		_ = second.p.SubmitStep(short)
+		cancel()
+		cancel = nil
+	}
+	step() // its turn for the group is drawn
+	first.submit()
+	for range 3 {
+		r.w.Advance(20 * time.Second)
+		step()
+	}
+	if cuts < 4 {
+		t.Fatal("the steps were not cut", cuts)
+	}
+	before := r.sent(cert.TargetToken, cert.MintOrder)
+	if before != 1 {
+		t.Fatal(before)
+	}
+	r.signAll(orderItems(f[6:])...)
+	second.submit()
+	if r.sent(cert.TargetToken, cert.MintOrder) != before {
+		t.Fatal("sent without waiting for its turn")
+	}
+	first.submit()
+	second.submit()
+	r.w.Advance(20 * time.Second)
+	second.submit()
+	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 2 || !r.w.Credited(6) {
+		t.Fatal(n, "calls")
+	}
+}

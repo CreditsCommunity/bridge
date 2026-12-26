@@ -77,23 +77,18 @@ type groupKey struct {
 	moved  int
 }
 
-// groupTurn is when this relayer may send the group, and the last step that found something of it to send.
-type groupTurn struct {
-	due  int64
-	step uint64
-}
-
-// groupDue is the turn of k's group, which begins with the first of its certificates that the target can take and lasts
-// as long as a step finds one.
+// groupDue is the turn of a certificate that has none yet: that of its group while the group's turn is still to come,
+// else a new one from now. A group's turn so begins with the first of its certificates that the target can take, and
+// what is ready before it comes goes with them. SubmitStep forgets a turn that has passed: else a certificate that joins
+// the group later would be sent at once, by every relayer that saw the group.
 func (p *Pipeline) groupDue(members []cert.Member, k id, t cert.Target, moved int, now int64) int64 {
 	g := groupKey{k.t, t, idOf(k) / turnRun, moved}
-	turn := p.groups[g]
-	if turn == nil {
-		turn = &groupTurn{due: now + p.wait(members, k, t, moved).Milliseconds()}
-		p.groups[g] = turn
+	due, ok := p.groups[g]
+	if !ok {
+		due = now + p.wait(members, k, t, moved).Milliseconds()
+		p.groups[g] = due
 	}
-	turn.step = p.step
-	return turn.due
+	return due
 }
 
 // cutBatches divides the certificates chosen for one type and target, lowest id first, into calls: each entry has its

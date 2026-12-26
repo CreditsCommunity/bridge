@@ -322,6 +322,11 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	close(s.acted)
 	fact["submitSeconds"] = time.Since(begun).Seconds()
+	// with a cold wave's relayers still stopped
+	held, err := s.window(ctx, fact, name, fresh)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
+	}
 	from := time.Time{}
 	if o.cold {
 		if err := e.WaitFinalized(ctx); err != nil {
@@ -333,7 +338,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 			return "", err
 		}
 	}
-	limit := 15*time.Minute + time.Duration(o.n)*4*time.Second + o.slack
+	limit := 15*time.Minute + time.Duration(o.n)*4*time.Second + o.slack + held
 	if s.p.Break && len(leaving) > 0 {
 		limit = 4 * time.Minute
 	}

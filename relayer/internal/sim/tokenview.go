@@ -146,7 +146,14 @@ func (v *tokenView) Flag(_ context.Context, node [32]byte, reason uint8) (out co
 
 // Pause follows Token's history with the adapter's own rule (contracts.PauseWatch).
 func (v *tokenView) Pause(ctx context.Context) (contracts.PauseState, error) {
-	return v.watch.State(ctx, contracts.PauseSource{
+	return v.watch.State(ctx, v.pauseSource())
+}
+
+// WarmPause reads the pause if this reader has read none (contracts.PauseWatch.Warm).
+func (v *tokenView) WarmPause(ctx context.Context) error { return v.watch.Warm(ctx, v.pauseSource()) }
+
+func (v *tokenView) pauseSource() contracts.PauseSource {
+	return contracts.PauseSource{
 		Address: v.w.Address(cert.TargetToken),
 		History: v.w.Chain(),
 		Members: func(ctx context.Context) ([][32]byte, error) {
@@ -166,7 +173,7 @@ func (v *tokenView) Pause(ctx context.Context) (contracts.PauseState, error) {
 			return v.w.token().pauseState(v.w.headTimeMs()), nil
 		},
 		Now: v.Time,
-	})
+	}
 }
 
 func (v *tokenView) PauseCall(_ context.Context, reason string) error {
@@ -273,6 +280,3 @@ func (w *World) OwnToken(i int) (token contracts.Token, reads func() int) {
 		return v.pauseReads
 	}
 }
-
-// WarmPause reads the pause if this reader has read none.
-func (v *tokenView) WarmPause(context.Context) error { return nil }

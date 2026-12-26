@@ -1,8 +1,10 @@
 package loops_test
 
 import (
+	"bytes"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
@@ -99,10 +101,22 @@ func TestAlarmOnlyChecksFollow(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 3)
 	e := c.Envs[0]
-	saved := false
+	waits := false
 	var ran []string
+	var state, ledger []byte
+	report := func(key string) []byte {
+		b, _, err := e.Store.Report(key)
+		must(t, err)
+		return b
+	}
+	// something for the run to keep: a record the ledger takes up, and a check that waits
+	c.record(t, c.burn(t, 10*usd))
+	before1 := report("watchdog/ledger")
 	e.L.SetCheckHook(func(name string) (bool, []loops.Failure, error) {
 		ran = append(ran, name)
+		if name == "genesis" && waits {
+			return true, nil, loops.ErrNotYet
+		}
 		if name == "bonds-wallets" {
 			panic("boom")
 		}
@@ -112,19 +126,15 @@ func TestAlarmOnlyChecksFollow(t *testing.T) {
 	var before []string
 	e.L.OnJudged = func() {
 		at, before = e.L.Snapshot(), slices.Clone(ran)
-		_, state, err := e.Store.Report("watchdog/state")
-		must(t, err)
-		_, ledger, err := e.Store.Report("watchdog/ledger")
-		must(t, err)
-		saved = state && ledger
+		state, ledger = report("watchdog/state"), report("watchdog/ledger")
 	}
 	e.refresh(t)
 	must(t, loops.WatchdogStep(ctx, e.L))
 	if at == nil {
 		t.Fatal("OnJudged did not run")
 	}
-	if !saved {
-		t.Error("not saved before")
+	if bytes.Equal(ledger, before1) || !bytes.Equal(ledger, report("watchdog/ledger")) {
+		t.Error("the ledger is not saved before, or is written after")
 	}
 	if !slices.Equal(before, judgedChecks) || !slices.Equal(ran[len(before):], alarmOnlyChecks) {
 		t.Error("order", before, ran)
@@ -132,6 +142,16 @@ func TestAlarmOnlyChecksFollow(t *testing.T) {
 	if !at.WatchdogOK || !e.L.WatchdogOK {
 		t.Error("changed the result", at.WatchdogOK, e.L.WatchdogOK)
 	}
+	waits, at = true, nil
+	e.refresh(t)
+	_ = loops.WatchdogStep(ctx, e.L)
+	if at == nil || !strings.Contains(string(state), `"genesis":`) {
+		t.Error("the state is not saved before:", string(state))
+	}
+	waits = false
+	e.refresh(t)
+	ran = nil
+	must(t, loops.WatchdogStep(ctx, e.L))
 	if !e.alarm(loops.AlarmWatchdogUnreadable) {
 		t.Error("alarms", e.L.Alarms)
 	}

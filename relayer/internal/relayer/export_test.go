@@ -70,4 +70,4 @@ func (r *Relayer) VerdictBegan() time.Duration {
 }
 
 // WaitWarm waits for the reading that follows the restart checks.
-func (r *Relayer) WaitWarm() {}
+func (r *Relayer) WaitWarm() { r.warming.Wait() }

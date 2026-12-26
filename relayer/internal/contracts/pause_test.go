@@ -258,8 +258,12 @@ func TestWarmPause(t *testing.T) {
 		t.Fatal("reads", p.timedReads())
 	}
 	wantPause(t, p, token, 1, 0)
+	// with the pause read, what the history then shows is left to the question itself
+	p.add("pause", p.member, api.SmartOperationState_SOS_Success)
+	p.pausedBy(p.member)
 	must(w.WarmPause(ctx))
 	if p.timedReads() != 1 {
 		t.Fatal("read again", p.timedReads())
 	}
+	wantPause(t, p, token, 2, 1)
 }

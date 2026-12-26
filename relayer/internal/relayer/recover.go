@@ -310,6 +310,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 		}
 	}
 	r.recovered.Store(true)
+	r.warmPause()
 	// the checks of a new store found no trace of a lost one: genesis-sign need not ask the own URL
 	if lost, err := r.d.Store.Flag(FlagStoreLost); err != nil {
 		return fmt.Errorf("relayer: %w", err)
@@ -1024,4 +1025,23 @@ func (r *Relayer) priorClaim(ctx context.Context, c eip712.Claim) error {
 		return errors.New("relayer: " + what + " is listed and its file is not found")
 	}
 	return nil
+}
+
+// warmPause has the lane's reader of Token read the pause now, once, beside what goes on: else the first certificate
+// sent to Token waits for that paid read. It changes nothing of what is asked before a send, and a failure nothing at
+// all.
+func (r *Relayer) warmPause() {
+	t, ok := r.d.Ten.Token.(interface{ WarmPause(context.Context) error })
+	if !ok || !r.running.Load() {
+		return
+	}
+	r.warming.Add(1)
+	go func() {
+		defer r.warming.Done()
+		ctx, cancel := context.WithTimeout(r.base, guardWait)
+		defer cancel()
+		if err := t.WarmPause(ctx); err != nil && r.base.Err() == nil {
+			r.log.Info("Token's pause is not read yet: the first send reads it", "error", err)
+		}
+	}()
 }

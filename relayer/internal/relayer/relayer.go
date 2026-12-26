@@ -162,6 +162,12 @@ type Relayer struct {
 	latest atomic.Pointer[values]
 	// chain is what the block watches of this relayer share.
 	chain *credits.Watch
+	// judging is the result of the last run of the watchdog started, the guard loop's own
+	judging *judgement
+	// running is set by Run: only the running process reads Token's pause ahead of a send, never an operator's command
+	running atomic.Bool
+	// warming is the reading of Token's pause that follows the restart checks
+	warming sync.WaitGroup
 	// base is the context of every step; stop ends it.
 	base context.Context
 	// pauseReads are the reads of Token's state a critical pause left running; they end with base
@@ -1036,6 +1042,35 @@ type guarded struct {
 	waits              []loops.Wait
 }
 
+// judgement is what one run of the watchdog came to, taken from within that run. close ends the taking: a result
+// that comes after its run of the guard has stopped waiting for it is none.
+type judgement struct {
+	mu     sync.Mutex
+	result *loops.Env
+	closed bool
+}
+
+// take keeps what w has come to and has publish send it, unless closed. It runs on the watchdog's goroutine.
+func (j *judgement) take(w *loops.Env, publish func(result *loops.Env)) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return
+	}
+	j.result = w.Snapshot()
+	publish(j.result)
+}
+
+func (j *judgement) close() *loops.Env {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.closed = true
+	return j.result
+}
+
+// given says that the run came to a result.
+func (j *judgement) given() bool { return j != nil && j.close() != nil }
+
 // values are what a run of the guard leaves beside the verdict: the values read, with no watchdog's result.
 type values struct {
 	env   *loops.Env
@@ -1076,9 +1111,9 @@ func (r *Relayer) guard(ctx context.Context) guarded {
 		r.head.alarms = nil // of a slow cycle before this one
 		r.head.mu.Unlock()
 	}
-	publish := func(ok bool) {
-		if r.gate.publish(&verdict{began: began, env: now.Snapshot(), ok: ok}, since) && ok {
-			meter.Event("verdict", "", now.Health.Head)
+	publish := func(of *loops.Env, ok bool) {
+		if r.gate.publish(&verdict{began: began, env: of.Snapshot(), ok: ok}, since) && ok {
+			meter.Event("verdict", "", of.Health.Head)
 		}
 	}
 	keep := func() {
@@ -1091,7 +1126,7 @@ func (r *Relayer) guard(ctx context.Context) guarded {
 		// the bootstrap steps sign under it; nothing that needs a watchdog is signed
 		keep()
 		if v.refreshed {
-			publish(false)
+			publish(now, false)
 		}
 		return v // no watchdog and no pause: there is no Token and no vault
 	}
@@ -1106,26 +1141,38 @@ func (r *Relayer) guard(ctx context.Context) guarded {
 				w.Ten.Token = readOnlyToken{r.d.GuardTen.Token}
 			}
 		}
-		if r.run(ctx, r.watchdog, now, 0) {
+		// the verdict goes out from within the run, before the checks that only alarm: j is what it says
+		j := &judgement{}
+		r.judging = j
+		pre := now.Snapshot()
+		w.OnJudged = func() {
+			j.take(w, func(result *loops.Env) {
+				pre.AdoptVerdict(result)
+				if v.refreshed && !watchOnly {
+					publish(pre, result.WatchdogOK)
+				}
+			})
+		}
+		r.run(ctx, r.watchdog, now, 0)
+		if result := j.close(); result != nil {
 			v.watched = true
-			now.AdoptVerdict(w)
-			v.waits = w.Waits
+			now.AdoptVerdict(result)
+			v.waits = result.Waits
 			switch {
-			case w.WatchdogOK:
+			case result.WatchdogOK:
 				v.watchdog = "ok"
-			case slices.Contains(r.lastAlarms(r.watchdog), loops.AlarmWatchdogFailure):
+			case len(loops.Failing(result)) > 0:
 				v.watchdog = "failing"
 			}
 		}
 	}
-	// a watchdog that did not finish leaves no verdict: nothing is signed until one does
+	// a watchdog that did not come to its result leaves no verdict: nothing is signed until one does. One still busy
+	// with the checks that only alarm has published its result, which stands as any other
 	switch {
 	case watchOnly:
 		r.gate.revoke("not a member")
-	case !v.watched:
+	case !v.watched && !r.judging.given():
 		r.gate.revoke("the watchdog did not finish")
-	case v.refreshed:
-		publish(now.WatchdogOK)
 	}
 	keep()
 	if watchOnly {
@@ -1309,6 +1356,7 @@ func (r *Relayer) writeStatus(ctx context.Context, s publish.Status) error {
 // Run checks the isolation of the keys, makes the restart checks and runs a cycle every cycle interval until ctx
 // ends. Only a store that no longer answers stops it.
 func (r *Relayer) Run(ctx context.Context) error {
+	r.running.Store(true)
 	if r.d.Isolated != nil {
 		if err := r.d.Isolated(); err != nil {
 			return err
@@ -1380,7 +1428,7 @@ func (r *Relayer) Close() {
 		}
 	}
 	closed := make(chan struct{})
-	go func() { r.pauseReads.Wait(); r.arch.Close(); close(closed) }()
+	go func() { r.pauseReads.Wait(); r.warming.Wait(); r.arch.Close(); close(closed) }()
 	select {
 	case <-closed:
 	case <-time.After(closeWait):

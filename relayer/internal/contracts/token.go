@@ -436,7 +436,14 @@ func (p PauseState) at(now int64) PauseState {
 }
 
 func (t *token) Pause(ctx context.Context) (PauseState, error) {
-	return t.watch.State(ctx, PauseSource{
+	return t.watch.State(ctx, t.pauseSource())
+}
+
+// WarmPause reads the pause if this reader has read none (PauseWatch.Warm).
+func (t *token) WarmPause(ctx context.Context) error { return t.watch.Warm(ctx, t.pauseSource()) }
+
+func (t *token) pauseSource() PauseSource {
+	return PauseSource{
 		Address: t.addr,
 		History: t.node,
 		Members: func(ctx context.Context) ([][32]byte, error) {
@@ -455,8 +462,5 @@ func (t *token) Pause(ctx context.Context) (PauseState, error) {
 			return pauseState(s)
 		},
 		Now: t.Time,
-	})
+	}
 }
-
-// WarmPause reads the pause if this reader has read none.
-func (t *token) WarmPause(context.Context) error { return nil }

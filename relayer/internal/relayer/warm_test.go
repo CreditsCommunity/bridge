@@ -1,15 +1,18 @@
 package relayer_test
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 )
 
-// Once the restart checks have passed, the lane's reader of Token has read the pause, once: the first order asks and
-// pays nothing. Before they pass it is not read, and checks made again pay nothing.
+// In the running relayer, once the restart checks have passed, the lane's reader of Token reads the pause, once: the
+// first order asks and pays nothing. Restart checks made by anything else, as an operator's command makes them, pay
+// nothing.
 func TestTheLanesPauseIsReadAfterTheRestartChecks(t *testing.T) {
 	t.Parallel()
 	var reads func() int
@@ -21,20 +24,27 @@ func TestTheLanesPauseIsReadAfterTheRestartChecks(t *testing.T) {
 		lane = d.Ten.Token
 	}
 	l.x.restart(t)
+	must(t, l.x.r.Recover(ctx))
+	l.x.r.WaitWarm()
 	if n := reads(); n != 0 {
-		t.Fatal("read before the restart checks", n)
+		t.Fatal("read by restart checks of no running relayer", n)
 	}
-	must(t, l.x.r.Recover(ctx))
-	l.x.r.WaitWarm()
-	if n := reads(); n != 1 {
-		t.Fatal("reads after the restart checks", n)
+	l.x.restart(t)
+	running, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- l.x.r.Run(running) }()
+	defer func() {
+		stop()
+		<-done
+	}()
+	for end := time.Now().Add(time.Minute); reads() == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("not read", l.x.r.Alarms())
+		}
 	}
-	if _, err := lane.Pause(ctx); err != nil || reads() != 1 {
-		t.Fatal("the question before a send:", reads(), err)
-	}
-	must(t, l.x.r.Recover(ctx))
-	l.x.r.WaitWarm()
-	if n := reads(); n != 1 {
-		t.Fatal("read again", n)
+	for range 3 {
+		if _, err := lane.Pause(ctx); err != nil || reads() != 1 {
+			t.Fatal("the question before a send:", reads(), err)
+		}
 	}
 }

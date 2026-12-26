@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 )
 
 // underAFlow is a rig on Mint where more than the 1,024 orders it keeps are minted every hour, and the flow of n
@@ -83,6 +84,17 @@ func TestManyMissingOrdersUnderAFlow(t *testing.T) {
 	if !r.a.AwaitsSnapshot(Orders) {
 		t.Fatal("it waits for a snapshot")
 	}
+	// while that stands, a Get reads no page of Mint's orders
+	pages, ten := 0, r.a.ten
+	r.a.ten = func() contracts.Ten {
+		x := ten()
+		x.Mint = countedMint{x.Mint, &pages}
+		return x
+	}
+	if err := ask(young); !errors.Is(err, ErrUnverified) || pages != 0 {
+		t.Fatal(pages, "pages read for a refusal:", err)
+	}
+	r.a.ten = ten
 	// Mint's calls of the hour take a snapshot; in the next one the order is confirmed
 	flow(10)
 	align()
@@ -93,4 +105,18 @@ func TestManyMissingOrdersUnderAFlow(t *testing.T) {
 	if len(jobs) > 3 {
 		t.Fatal(len(jobs), "replays")
 	}
+}
+
+// mintContract is contracts.Mint, which has a method of its own name.
+type mintContract = contracts.Mint
+
+// countedMint counts the pages of orders read.
+type countedMint struct {
+	mintContract
+	pages *int
+}
+
+func (m countedMint) OrdersFrom(ctx context.Context, id uint64, n int) ([]contracts.OrderRecord, error) {
+	*m.pages++
+	return m.mintContract.OrdersFrom(ctx, id, n)
 }

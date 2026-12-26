@@ -1071,8 +1071,9 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 			to = min(end-keptLists-1, from+maxRebuild-1)
 		}
 	case Orders:
-		// with it, the later ones that left Mint; not read while a replay of Mint runs, which request waits for
-		if j := a.jobs[targets[src]]; j == nil || j.over {
+		// with it, the later ones that left Mint; nothing is read when request refuses anyway: while a replay of
+		// Mint runs, or while what one said of id stands
+		if j := a.jobs[targets[src]]; j == nil || j.over && a.answered(j, src, id) == nil {
 			if to, err = a.ordersGone(ctx, id); err != nil {
 				return none, err
 			}

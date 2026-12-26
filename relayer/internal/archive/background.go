@@ -49,14 +49,14 @@ func (a *Archive) AwaitsSnapshot(src Source) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	j := a.jobs[targets[src]]
-	return j != nil && j.src == src && j.over && errors.Is(j.err, errNoSnapshot)
+	return j != nil && j.src == src && j.over && (errors.Is(j.err, errNoSnapshot) || errors.Is(j.youngErr, errNoSnapshot))
 }
 
 // stands says whether the outcome of j is still the answer. A replay nothing could confirm gives the same until a
 // new snapshot exists, and a contract takes one at its first call of an hour.
-func (a *Archive) stands(j *job) bool {
+func (a *Archive) stands(j *job, outcome error) bool {
 	now := a.o.Now()
-	if errors.Is(j.err, errNoSnapshot) {
+	if errors.Is(outcome, errNoSnapshot) {
 		return now.Truncate(time.Hour).Equal(j.ended.Truncate(time.Hour))
 	}
 	return now.Sub(j.ended) < retryWait
@@ -76,8 +76,12 @@ type job struct {
 	err      error
 	absent   bool // no record in from..to: a deposit id without an order
 	// ids are those of the orders found: of a range of orders, an id without one was never made
-	ids  map[uint64]bool
-	mark mark // when it was started
+	ids map[uint64]bool
+	// id is the one that was asked for; young are those of from..to not given yet, and youngErr why
+	id       uint64
+	young    map[uint64]bool
+	youngErr error
+	mark     mark // when it was started
 }
 
 type recordKey struct {
@@ -185,15 +189,10 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 	if j != nil && !j.over {
 		return ErrReplaying // one replay of a contract at a time
 	}
-	if j != nil && j.src == src && j.from <= id && id <= j.to && a.stands(j) {
-		switch {
-		case j.err != nil:
-			return j.err
-		case j.absent || src == Orders && !j.ids[id]:
-			return ErrNotFound
-		}
+	if err := a.answered(j, src, id); err != nil {
+		return err
 	}
-	j = &job{src: src, from: from, to: to, since: a.o.Now(), mark: a.mark()}
+	j = &job{src: src, id: id, from: from, to: to, since: a.o.Now(), mark: a.mark()}
 	a.jobs[t] = j
 	if _, waiting := a.wanted[src]; !waiting {
 		a.wanted[src] = j.since
@@ -204,9 +203,29 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 	return ErrReplaying
 }
 
+// answered is what a replay that is over says of id while that stands, nil when a new replay is wanted; a.mu is held.
+func (a *Archive) answered(j *job, src Source, id uint64) error {
+	if j == nil || !j.over || j.src != src || id < j.from || id > j.to {
+		return nil
+	}
+	switch {
+	case j.err != nil:
+		if a.stands(j, j.err) {
+			return j.err
+		}
+	case j.young[id]:
+		if a.stands(j, j.youngErr) {
+			return j.youngErr
+		}
+	case a.stands(j, nil) && (j.absent || src == Orders && !j.ids[id]):
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (a *Archive) replay(j *job) {
 	defer a.wg.Done()
-	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, &j.done)
+	found, young, youngErr, err := a.rebuild(a.ctx, j.src, j.from, j.to, &j.done)
 	var hashes map[int64][]byte
 	if err == nil {
 		hashes, err = a.hashes(a.ctx, seqs(found))
@@ -217,7 +236,7 @@ func (a *Archive) replay(j *job) {
 		err = a.keepReplayed(found, hashes, j.mark)
 	}
 	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(found) == 0
-	j.ids = map[uint64]bool{}
+	j.ids, j.young, j.youngErr = map[uint64]bool{}, young, youngErr
 	for _, p := range found {
 		j.ids[p.r.ID] = true
 	}
@@ -232,7 +251,7 @@ func (a *Archive) replay(j *job) {
 		a.raise(AlarmReplayFailed, false, fmt.Sprintf("%s of %s, ids %d to %d: %s: %v; the records wait for it and it is "+
 			"tried again", j.src, contractNames[targets[j.src]], j.from, j.to, what, err))
 	}
-	if err == nil {
+	if err == nil && !young[j.id] {
 		delete(a.wanted, j.src)
 	}
 }

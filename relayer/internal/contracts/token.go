@@ -17,6 +17,7 @@ const (
 	mBalanceOf      = "balanceOf"
 	mTotalSupply    = "totalSupply"
 	mOrdersApplied  = "getOrdersApplied"
+	mApplied        = "getApplied" // Token's and Exchange's
 	mBurn           = "getBurn"
 	mBurnsFrom      = "getBurnsFrom"
 	mNextWithdrawal = "getNextWithdrawalId"
@@ -161,6 +162,9 @@ type Token interface {
 	// RelayMany relays 1 to 16 MintOrder certificates of type t in one call, one answer an entry (spec 5.4).
 	RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error)
 	OrdersApplied(ctx context.Context) (Window, error)
+	// Applied is, for each of the ids id to id+n-1 (n 1 to 256), the record hash (the `mintOrders` leaf) of the applied
+	// mint order, while Token holds it.
+	Applied(ctx context.Context, id uint64, n int) ([]AppliedHash, error)
 	Burn(ctx context.Context, id uint64) (BurnRecord, bool, error)
 	BurnsFrom(ctx context.Context, id uint64, n int) ([]BurnRecord, error)
 	NextWithdrawalID(ctx context.Context) (uint64, error)
@@ -204,6 +208,10 @@ func (t *token) OrdersApplied(ctx context.Context) (Window, error) {
 		return Window{}, err
 	}
 	return parseOne(s, 2, func(r *record, w *Window) { w.MintedBelow, w.MintedAbove = r.u64(), r.u64() })
+}
+
+func (t *token) Applied(ctx context.Context, id uint64, n int) ([]AppliedHash, error) {
+	return t.applied(ctx, id, n)
 }
 
 func fillBurn(r *record, b *BurnRecord) {

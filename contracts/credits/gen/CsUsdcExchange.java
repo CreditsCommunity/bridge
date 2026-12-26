@@ -50,6 +50,8 @@ public class CsUsdcExchange extends SmartContract {
     final Band band = new Band();
     final CsClaims claims = new CsClaims();
     final Done credits = new Done();
+    /** The record hash of the applied credit at 32 × (creditId mod 256); grown to the highest slot written. */
+    byte[] hashes = Recs.EMPTY;
     /** Applied kind-0 and kind-1 volume per hour of the last 24 (H2); win[0] is hour winHour. */
     final long[] win = new long[24];
     long winHour;
@@ -212,7 +214,9 @@ public class CsUsdcExchange extends SmartContract {
         long id = c.u64(0);
         credits.add(id);
         int fills = credit(id, c.u8(1), c.b32(2), c.units(3), c.u64(4), now);
-        ends[CREDITS].add(Cert.key(c), Cert.hashStruct(c));
+        byte[] h = Cert.hashStruct(c);
+        ends[CREDITS].add(Cert.key(c), h);
+        keep(id, h);
         return fills;
     }
 
@@ -255,6 +259,15 @@ public class CsUsdcExchange extends SmartContract {
             }
         }
         return String.join("\n", out);
+    }
+
+    /** Keeps the record hash of credit id, just applied: only a later id takes the slot (the window of 256). */
+    void keep(long id, byte[] hash) {
+        int o = (int) (id % Done.WINDOW) * 32;
+        if (o >= hashes.length) {
+            hashes = Arrays.copyOf(hashes, o + 32);
+        }
+        System.arraycopy(hash, 0, hashes, o, 32);
     }
 
     /** Room in the rolling 24 hours of applied kind-0 and kind-1 volume (H2) at now; rolls the window. */
@@ -623,6 +636,21 @@ public class CsUsdcExchange extends SmartContract {
     public String getCreditApplied(long creditId) {
         long[] a = applied.get(creditId);
         return a == null ? "" : Amt.dec(a[0]) + "|" + Amt.dec(a[1]) + "|" + a[2] + "|" + a[3];
+    }
+
+    /**
+     * For each of the ids id to id + min(n, 256) - 1, joined by \n: the record hash (0x hex) of the applied credit, the
+     * one its `credits` target end took, or "-" when its slot does not hold that id (never applied, or taken by
+     * id + 256: the last 256 are kept).
+     */
+    @Getter
+    public String getApplied(long id, int n) {
+        StringBuilder b = new StringBuilder();
+        for (long k = id; k < id + Math.min(n, 256); k++) {
+            b.append(k == id ? "" : "\n").append(k >= 0 && credits.has(k) && !credits.has(k + 256)
+                    ? Enc.of(Recs.slice(hashes, (int) (k % 256) * 32, 32)) : "-");
+        }
+        return b.toString();
     }
 
     /** applied24h|room of the kind-0 and kind-1 window (H2) at the current hour. */

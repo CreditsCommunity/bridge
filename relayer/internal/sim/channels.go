@@ -157,6 +157,25 @@ func (w *seqWin) receipt(seq uint64, appliedNow, appliable bool) string {
 }
 
 // doneSet is lib/Cert.java Done: a watermark below which every id is done and a window of 256 above it.
+// appliedRing is the record hashes of the last winSize applied records (getApplied of Token and Exchange): one slot an
+// id mod winSize; which id a slot holds is read from the applied window.
+type appliedRing [winSize][32]byte
+
+func (a *appliedRing) keep(id uint64, h [32]byte) { a[id%winSize] = h }
+
+func (a *appliedRing) read(d *doneSet, id uint64, n int) ([]contracts.AppliedHash, error) {
+	if n < 1 || n > winSize {
+		return nil, errListSize
+	}
+	out := make([]contracts.AppliedHash, n)
+	for i := range out {
+		if k := id + uint64(i); d.has(k) && !d.has(k+winSize) {
+			out[i] = contracts.AppliedHash{Hash: a[k%winSize], Held: true}
+		}
+	}
+	return out, nil
+}
+
 type doneSet struct {
 	below uint64
 	w     [4]uint64

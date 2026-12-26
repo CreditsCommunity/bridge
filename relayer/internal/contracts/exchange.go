@@ -103,6 +103,9 @@ type Exchange interface {
 	NextDebitID(ctx context.Context) (uint64, error)
 	// CreditApplied is ErrNoRecord when the credit is not kept.
 	CreditApplied(ctx context.Context, creditID uint64) (CreditApplied, error)
+	// Applied is, for each of the ids id to id+n-1 (n 1 to 256), the record hash (the `credits` leaf) of the applied
+	// credit, while Exchange holds it.
+	Applied(ctx context.Context, id uint64, n int) ([]AppliedHash, error)
 	// CreditWindow, Market and BandDay are timed reads.
 	CreditWindow(ctx context.Context) (CreditWindow, error)
 	Claims(ctx context.Context, from, count int) ([]Claim, error)
@@ -183,6 +186,10 @@ func (e *exchange) CreditApplied(ctx context.Context, creditID uint64) (CreditAp
 		err = ErrNoRecord
 	}
 	return v, err
+}
+
+func (e *exchange) Applied(ctx context.Context, id uint64, n int) ([]AppliedHash, error) {
+	return e.applied(ctx, id, n)
 }
 
 func (e *exchange) CreditWindow(ctx context.Context) (CreditWindow, error) {

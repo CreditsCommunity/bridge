@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.23 (2026-12-26, approved by the owner: the watchdog fails when a target applied what its source never issued, §7.5, §7.11, I29; revision 9.21, 2026-12-26: from 512 claims up relayers deliver Exchange's claims early, §5.7.3, §7.6; revision 9.20, 2026-12-26, owner: Mint takes a deposit id up to 4,096 above the vault view, §5.5b; revision 9.19, 2026-12-25, owner: several certificates in one call, the parking of small balances in Token, and the relayer's money lane, §5.4, §5.5.2, §7.5, §7.10; revision 9.18, 2026-12-25: the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.23 (2026-12-26, approved by the owner: the watchdog fails when a target applied what its source never issued, §7.5, §7.11, I29; revision 9.22 (2026-12-26, owner: Token and Exchange keep the record hash of their last 256 applied records, `getApplied`, §5.5.3, §5.7.2, §7.11; revision 9.21, 2026-12-26: from 512 claims up relayers deliver Exchange's claims early, §5.7.3, §7.6; revision 9.20, 2026-12-26, owner: Mint takes a deposit id up to 4,096 above the vault view, §5.5b; revision 9.19, 2026-12-25, owner: several certificates in one call, the parking of small balances in Token, and the relayer's money lane, §5.4, §5.5.2, §7.5, §7.10; revision 9.18, 2026-12-25: the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -71,6 +71,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 | Rev | Date | Change |
 |---|---|---|
 | 9.23 | 2026-12-26 | Approved by the owner, 2026-12-26. The watchdog judges what `mintOrders`, `credits` and `payouts` applied against what their sources issued, and the members of the signer-set copies at the same nonce: a difference is the critical failure `applied-differs` (§7.5). The channel checksums stay an alarm in every contract and for every other channel; on these three the relayers' watchdog now pauses on them (§7.11, I29). No contract changes |
+| 9.22 | 2026-12-26 | Owner: Token and Exchange keep the `recordHash` of their last 256 applied records (`mintOrders`, `credits`) and answer `getApplied` (§5.5.3, §5.7.2, §7.11). Nothing is refused because of it; certificates, windows and channels are unchanged |
 | 9.21 | 2026-12-26 | **Room in Exchange's claims table** (§5.7.3, §7.6, §9, §11; relayers only, no contract change). A buy or a conversion opens a claim only below 768 claims, and relayers delivered a buyer's claim after 30 days, so about 768 purchases of 1 CS or more kept every new conversion from buying for 30 days (seen in a load run with 840 buyers and depositors). From 512 claims up relayers deliver younger claims too, oldest first, until the table is below 512. |
 | 9.20 | 2026-12-26 | Mint takes a deposit id below `vaultView.nextDepositId + 4,096`, was + 256 (owner): the view comes once an hour, so about 256 deposits an hour were credited and 256 small ones delayed everybody (§5.5b, §9, §11). `mintedBelow + 256`, `T`, the view, the certificates, Token's windows and every record count are unchanged. The watchdog compares an evicted, unarchived mint by its order or from Mint's history, and does not judge I1 while unseen applied mints exceed what it can take off (§5.5b, §7.5) |
 | 9.19 | 2026-12-25 | Speed and holders (owner, 2026-12-25). **Batches** (§5.4): `relayMany` in Token (`MintOrder`), Custody (`Burn`) and Exchange (`ExchangeCredit`), `mintMany` and `reportMany` in Mint: up to 16 certificates in one call, each signed as before, one answer for each. No certificate, threshold, window or channel changes. New getters `getCertsDone` (Token, Mint, Custody, Exchange) and `getMintsFrom` (Mint). **Parking** (§5.5.2): near `HOLDER_CAP` Token moves the 256 smallest balances below 1 csUSDC into a Merkle root; `unpark` gives them back; `getParked`, `getParkedInfo`; `getAccounts` gains `parked`, and I5 with it. **Relayer** (§7.5, §7.10): the money lane and its gate, turns by groups of 16 ids, every collected signature sent with a mint, fixed turns for `deliverCs`. Limits in §3.3 items 42 to 44 **Vault queue** (owner, §6.3, §7.10): the relayers pay it by themselves, beside the claim page's button; the vault does not refund that gas. `maxRefundPerTx` is 1 POL at launch, was 0.5 (§11). |
@@ -1357,6 +1358,7 @@ with no time. Every `getCertDone` answer set is in the README's "Relayer interfa
 | `parkRoots`, `parkRows`, `parked` (revision 9.19) | the Merkle roots of the parked balances, one per bucket of 256; the rows of the last 4 buckets; the sum still parked, in 10⁻⁶ units | 8,192 roots of 32 B; 4 × 256 rows of 40 B |
 | `totalSupply`, `usdcDust`, `buybackFund` | all csUSDC; balances left below 0.01; bridge and swap fees not yet sent as buyback slices | — |
 | `orders` | applied mint orders: `mintedBelow`, `mintedAbove` over `depositId` (revision 9.6; the mint records are in Mint) | window 256 |
+| `hashes` (revision 9.22) | the `recordHash` of each of the last applied mint orders, at slot `depositId mod 256` ([§7.11](#711-channel-checksums)) | 256 × 32 B |
 | `burns` | burn requests: id (= withdrawal id), kind, from, to, amount, `creditsTo`, `fallback`, time; `nextWithdrawalId` | the last 512 in full, no roots (revision 9.6); never lost (C1: archives and replay) |
 | `credits` | credit records to Exchange: id, kind, wallet, amount, price, time, **residual** (amount not yet debited); `nextCreditId` | kept in full while open (residual > 0) or among the last 512; at most 1,024 open, at most 8 open per wallet for `toExchange`, the last 256 open slots only for a wallet with no open credit (P3, R1); an open credit stays in the open table until it settles; no roots (revision 9.6; leaf `hashStruct(ExchangeCredit)` of the record as created, residual excluded, R3, for the channel and the archive) |
 | `debits`, `shortfalls` | next debit id to apply; void debits counted; the shortfall counter (ranges refused because `EXCHANGE` was short, only after a bug, P3) and the debit ids a `voidShortfall` voided until their range applies | ≤ 64 voided ids |
@@ -1512,7 +1514,8 @@ maxCsPrice)` (A; `Normal`, not paused at either level, so mints close on a singl
    is blocked**, the whole `net + fee + conversion` goes to `to`: no fee to `buybackFund`, no credit to `EXCHANGE`
    (the no-fee rule of [§5.5.5](#555-block); N1, I13). So an order Mint recorded before it learned of the block is credited in
    full whenever it reaches Token.
-5. Mark `depositId` applied; add the order to the `mintOrders` channel (target end).
+5. Mark `depositId` applied; add the order to the `mintOrders` channel (target end), and keep its `recordHash` at slot
+   `depositId mod 256` (revision 9.22, [§7.11](#711-channel-checksums)).
 
 **A mint order is never refused by a table, a cap of the holder policy or a window** other than the deposit-id
 window of step 1 (N1): credit records are never refused, the credit is exempt from the holder rule, and the
@@ -1988,6 +1991,7 @@ takes its daily band by certificate (`BandDay`), keeps no debit roots and answer
 | `asks` | as built (Tasks 12–13): packed records, open asks, 20 per wallet | 1,000 open asks; 1,100 records |
 | `band`, `days` | the held band (`day`, `ref`, `floor`, `ceil` of the last applied `BandDay`; at the genesis the conservative price as `ref`); the accumulator of fills with taker ≠ maker (Σ CS, Σ csUSDC, count at the four size thresholds of [§5.7.3](#573-asks-and-band)) of today, yesterday and the day before (revision 9.8, review L-a: a `BandDay` for yesterday reads the day before it); `lastPrice`, `vwap7` for display | 3 days |
 | `credits` | applied `ExchangeCredit` ids; kind-0 and kind-1 volume of the last 24 hourly buckets (H2) | watermark, window 256 |
+| `hashes` (revision 9.22) | the `recordHash` of each of the last applied credits, at slot `creditId mod 256` ([§7.11](#711-channel-checksums)) | 256 × 32 B |
 | `debits` | debit records to Token: id, `creditId`, kind, wallet, amount, time; `nextDebitId` | the last 512 in full; **no roots** (revision 9.6); never lost (C1: archives and replay, [§3.3](#33-what-is-not-protected) item 37) |
 | `rewards` | CS bought by the buyback per epoch (`pot`), what each `Payout` part paid, closed epochs | 4 open epochs |
 | `csClaimable`, `csDust` | CS owed to wallets (bought CS, conversions, rewards, cancelled asks), delivered to the wallet itself (no return addresses in Exchange: they cost ≈ 2 KB) | 1,024 claims |
@@ -2041,6 +2045,10 @@ kind 2** against the slice's own credit (it was a contradiction between §5.7.2 
 `SLICE_MAX`, and the buyback epoch is the **clock hour** (H2). A **forced closure** of an epoch (no claim slot for about 4
 weeks) drops its pending payout entries into the current pot, accepted.
 `getCreditWindow` answers the current hour. The lowest-priced ask is first and the order book holds 1,000 asks (asks only).
+
+**Applied record hashes (revision 9.22).** Every applied credit (one that buys nothing included), by `relay` or
+`relayMany`, keeps its `recordHash` of the `credits` channel, `hashStruct(ExchangeCredit)`, at slot `creditId mod 256`
+([§7.11](#711-channel-checksums)).
 
 #### 5.7.3 Asks and band
 
@@ -3543,6 +3551,15 @@ return a compact JSON list `[{"channel","role","counter","acc"}]` (`counter` a J
 Bonds, Exchange and Attest return the same fields as `|`-separated text, one `channel|role|counter|acc` line per end, lines
 joined by `\n` ([§5.2](#52-rules-common-to-the-ten-contracts), N9). The hourly snapshot carries the same values as
 words ([§7.6](#76-state-digests)).
+
+**Record by record** (revision 9.22, owner 2026-12-26). The accumulator is a sum that colluding signers can forge
+when many false records are applied together. Token and Exchange therefore also keep the `recordHash` itself of
+their last 256 applied records (`mintOrders` at Token, `credits` at Exchange), written by the call that marks the id
+applied, `relay` or `relayMany`, and never a reason to refuse anything. An id is applied inside the window
+`[below, below + 256)` of its target, so only a later id takes a slot. `@Getter getApplied(long id, int n)` of both
+answers, for each of the ids `id` to `id + min(n, 256) − 1`, one line joined by `\n`: the `recordHash` (`0x` + 64 hex),
+or `-` when the slot holds no such id (never applied, or `id + 256` has been applied; which id a slot holds is read
+from the window, so no id is stored). A relayer compares each hash with the source's record.
 
 **Alarm rule.** Relayers compare each source end with each of its target ends (for `mints`, the target with
 their own accumulator over the finalized deposits). An alarm is raised when the counters are equal and the

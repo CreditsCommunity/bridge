@@ -80,6 +80,11 @@ func (v *exchangeView) NextDebitID(context.Context) (out uint64, err error) {
 	return out, nil
 }
 
+func (v *exchangeView) Applied(_ context.Context, id uint64, n int) (out []contracts.AppliedHash, err error) {
+	v.read(func(m *exchangeModel) { out, err = m.hashes.read(&m.done, id, n) })
+	return out, err
+}
+
 func (v *exchangeView) CreditApplied(_ context.Context, id uint64) (out contracts.CreditApplied, err error) {
 	v.read(func(m *exchangeModel) {
 		a, ok := m.applied[id]

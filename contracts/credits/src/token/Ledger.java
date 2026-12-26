@@ -95,6 +95,17 @@
         long above;
         boolean blocked;
         long blockedAt;
+        /** The record hash of the applied mint order at 32 × (depositId mod 256); grown to the highest slot written. */
+        byte[] hashes = Recs.EMPTY;
+
+        /** Keeps the record hash of order id, just applied: only a later id takes the slot (the window of 256). */
+        void keep(long id, byte[] hash) {
+            int o = (int) (id % Done.WINDOW) * 32;
+            if (o >= hashes.length) {
+                hashes = Arrays.copyOf(hashes, o + 32);
+            }
+            System.arraycopy(hash, 0, hashes, o, 32);
+        }
 
         /** A positive csUSDC argument (at most 6 decimals) in units, below the ledger bound (`amount`). */
         static long units(BigDecimal v) {

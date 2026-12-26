@@ -445,14 +445,14 @@ func TestOnlyADifferenceSeenAgainIsConfirmed(t *testing.T) {
 	}
 }
 
-// A difference that changes starts its wait again: two false parts, a channel with no ids to name.
-func TestAnotherDifferenceWaitsItsOwnDepth(t *testing.T) {
+// The channel fails once it has differed a depth, whatever the value does; the operator accepts a value only once
+// that value itself is at depth.
+func TestADifferenceThatKeepsChangingFails(t *testing.T) {
 	t.Parallel()
 	c, e := started(t)
 	advanceTo(t, c.W, 1, 20*time.Minute)
-	c.jump(t, 20*time.Second)
 	part := func(n uint32) {
-		f, err := cert.NewPayout(0, n, []cert.Share{{Wallet: user(9), Ppb: 500_000_000}})
+		f, err := cert.NewPayout(0, n, []cert.Share{{Wallet: user(9), Ppb: 100_000_000}})
 		must(t, err)
 		if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
 			t.Fatal(err, c.W.LastRefusal())
@@ -464,10 +464,122 @@ func TestAnotherDifferenceWaitsItsOwnDepth(t *testing.T) {
 	}
 	deepen(c.W)
 	part(1)
-	if w := c.clocked(t, e, 1); w.seen[appliedFailure] {
-		t.Fatal("confirmed on the wait of another difference", w.seen)
+	if w := c.clocked(t, e, 1); !w.seen[appliedFailure] {
+		t.Fatal("another value started the wait again", w.seen, w.err)
 	}
-	if w := c.clocked(t, e, 4); !w.seen[appliedFailure] {
+	if blocked(t, e, 3) == "" {
+		t.Fatal("a value seen once can be accepted")
+	}
+	for n := uint32(2); n < 6; n++ {
+		part(n)
+		if w := c.clocked(t, e, 1); !w.seen[appliedFailure] {
+			t.Fatal("lapsed", w.seen, w.err)
+		}
+	}
+	c.clocked(t, e, 3)
+	if got := blocked(t, e, 3); got != "" {
+		t.Fatal(got)
+	}
+}
+
+// Without the clock of the epochs a comparison of parts on their way is not made, and the run is not complete.
+func TestPayoutsWithoutAClockAreNotComplete(t *testing.T) {
+	t.Parallel()
+	c, e, _ := paidEpoch(t)
+	c.jump(t, 20*time.Second)
+	must(t, e.L.Refresh(ctx))
+	e.L.View.Genesis = nil
+	found, err := loops.RunWatchdog(ctx, e.L)
+	if len(found) != 0 || err == nil || !strings.Contains(err.Error(), "payouts") {
+		t.Fatal(found, err)
+	}
+}
+
+// A difference of the copies fails once it has stood, however its words change, and stays failed until every copy is
+// read and none differs.
+func TestCopiesThatDifferStayFailed(t *testing.T) {
+	t.Parallel()
+	c, e, tp := tapped(t)
+	tp.copySalt = 1
+	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+		t.Fatal(w.seen)
+	}
+	deepen(c.W)
+	tp.copySalt = 2
+	if w := c.honest(t, e, 1); !w.seen[appliedFailure] {
+		t.Fatal("other words started the wait again", w.seen, w.err)
+	}
+	tp.copySalt = 3
+	if w := c.honest(t, e, 1); !w.seen[appliedFailure] {
+		t.Fatal("lapsed with other words", w.seen, w.err)
+	}
+	// the copy that differed is read, the reading is not complete
+	tp.copySalt, tp.copyBroken = 0, true
+	if w := c.honest(t, e, 2); !w.seen[appliedFailure] {
+		t.Fatal("lapsed with a copy unread", w.seen, w.err)
+	}
+	tp.copyBroken = false
+	if w := c.honest(t, e, 2); w.seen[appliedFailure] {
+		t.Fatal("still failed with every copy the same", w.seen, w.err)
+	}
+}
+
+// pendingID is a relayer that has read a false order once, the sums forged so that only the id says it.
+func pendingID(t *testing.T) (*cluster, *env, *tap, uint64) {
+	t.Helper()
+	c, e, tp := tapped(t)
+	c.applies(t, 2)
+	tp.forged = "mintOrders"
+	victim := c.W.Deposit(user(1), 1000*usd, 0)
+	c.finalize()
+	o := c.mintAll(t, c.mintSigned([]uint64{victim}, 0, 1), []uint64{victim})[victim]
+	o.To = user(9)
+	c.relayOrders(t, []contracts.OrderRecord{o}, 0, 1)
+	// past the first mark of this relayer
+	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+		t.Fatal(w.seen)
+	}
+	return c, e, tp, victim
+}
+
+// A differing id that can no longer be read, the target's hash overwritten or the source's record gone, is confirmed
+// once its first sight has stood a depth, and can be accepted.
+func TestPendingIDThatCannotBeSeenAgain(t *testing.T) {
+	t.Parallel()
+	for name, lose := range map[string]func(tp *tap, id uint64){
+		"overwritten": func(tp *tap, id uint64) { tp.dropped = map[uint64]bool{id: true} },
+		"source gone": func(tp *tap, id uint64) { tp.gone = map[uint64]bool{id: true} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, tp, id := pendingID(t)
+			lose(tp, id)
+			if w := c.honest(t, e, 3); !w.seen[appliedFailure] {
+				t.Fatal(w.seen, w.err, blocked(t, e, 1))
+			}
+			named(t, e, 1, dec(id))
+			accept(t, e, "applied-differs", 1)
+			if w := c.honest(t, e, 3); w.seen[appliedFailure] || w.err != nil {
+				t.Fatal(w.seen, w.err)
+			}
+		})
+	}
+}
+
+// One that a replaced block reached goes to the ids that could not be compared.
+func TestPendingIDReachedByAReplacedBlock(t *testing.T) {
+	t.Parallel()
+	c, e, tp, id := pendingID(t)
+	tp.dropped = map[uint64]bool{id: true}
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	deepen(c.W)
+	must(t, e.L.Refresh(ctx))
+	e.L.Alarms = nil
+	found, _ := loops.RunWatchdog(ctx, e.L)
+	if len(found) != 0 || !e.alarm(loops.AlarmAppliedUnverified) {
+		t.Fatal(found, e.L.Alarms)
+	}
+	if w := c.honest(t, e, 4); w.seen[appliedFailure] || w.err != nil {
 		t.Fatal(w.seen, w.err)
 	}
 }

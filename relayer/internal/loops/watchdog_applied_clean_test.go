@@ -42,12 +42,20 @@ type tap struct {
 	goneCredit map[uint64]bool
 	// broken fails every reading of Token's ends.
 	broken bool
+	// dropped makes getApplied no longer hold an id. copySalt, when not 0, gives Token's copy a member of its own, and
+	// copyBroken fails Exchange's copy.
+	dropped    map[uint64]bool
+	copySalt   byte
+	copyBroken bool
 }
 
 // hashes is a getApplied answer as the tap gives it.
 func (t *tap) hashes(id uint64, out []contracts.AppliedHash) []contracts.AppliedHash {
 	out = slices.Clone(out)
 	for i := range out {
+		if t.dropped[id+uint64(i)] {
+			out[i] = contracts.AppliedHash{}
+		}
 		if out[i].Held && t.altered[id+uint64(i)] {
 			out[i].Hash[0]++
 		}
@@ -124,7 +132,12 @@ func (x tapToken) Channels(ctx context.Context) ([]contracts.ChannelEnd, error) 
 
 func (x tapToken) CopySet(ctx context.Context, n int64) (contracts.CopySet, error) {
 	x.t.read("Token.CopySet")
-	return x.Token.CopySet(ctx, n)
+	out, err := x.Token.CopySet(ctx, n)
+	if x.t.copySalt != 0 && len(out.Members) > 0 {
+		out.Members = slices.Clone(out.Members)
+		out.Members[0].EvmWallet[0] ^= x.t.copySalt
+	}
+	return out, err
 }
 
 func (x tapToken) OrdersApplied(ctx context.Context) (contracts.Window, error) {
@@ -230,6 +243,9 @@ func (x tapExchange) Channels(ctx context.Context) ([]contracts.ChannelEnd, erro
 
 func (x tapExchange) CopySet(ctx context.Context, n int64) (contracts.CopySet, error) {
 	x.t.read("Exchange.CopySet")
+	if x.t.copyBroken {
+		return contracts.CopySet{}, errors.New("the node does not answer")
+	}
 	return x.Exchange.CopySet(ctx, n)
 }
 

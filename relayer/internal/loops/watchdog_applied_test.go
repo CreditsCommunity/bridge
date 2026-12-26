@@ -167,13 +167,8 @@ func TestFalsePayoutPart(t *testing.T) {
 	if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
 		t.Fatalf("relay: %v (%s)", err, c.W.LastRefusal())
 	}
-	if w := c.clocked(t, e, 8); !w.seen[appliedFailure] || e.L.WatchdogOK {
-		t.Fatal("no failure:", w.seen, w.err)
-	}
-	e.restart()
-	if w := c.clocked(t, e, 8); !w.seen[appliedFailure] || e.L.WatchdogOK {
-		t.Fatal("after a restart:", w.seen, w.err)
-	}
+	// more received than issued needs no clock of the epochs
+	c.wantDiffers(t, e)
 }
 
 // clocked is honest with the clock of the epochs, which the genesis command gives and without which payouts are not

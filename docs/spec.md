@@ -3274,14 +3274,15 @@ by the submitter, not refunded (Q8).
   relayers, so that one pays and not all; none relies on another having sent. Vault updates keep their random delay
   ([§7.6](#76-state-digests)).
 - **Groups** (revision 9.19). `Mint`, `MintOrder`, `Burn`, `ExchangeCredit` and `ExchangeDebits` take their place by the group `floor(id / 16)`.
-  For the windowed types (`Mint`, `MintOrder`, `ExchangeCredit`) a group's turn begins with the first of its certificates that the target
-  can take. The relayer whose turn it is sends all that are ready in one call
+  The group gives the order of the relayers; for the windowed types (`Mint`, `MintOrder`, `ExchangeCredit`) the time runs for each
+  certificate from when it is ready and the target can take it, so that a steady flow of new ids does not bring everybody's turn at once.
+  A relayer sends all those that are due to it in one call
   ([§5.4](#54-certificates)), lowest id first, and **never waits to fill a batch**: one ready certificate goes alone. A call may join
   several groups when it is this relayer's turn for each. It keeps to 16 entries, 64 signatures and 19,000 characters. On a strict channel it holds consecutive
   ids from the target's next one, and one call is in flight at a time.
 - **After a batch.** `getCertsDone` at depth says which keys are applied, whatever the answer was. `later`, `order`, `limit` and `blocked` are sent again
-  when they can be taken. A batch that fails as a whole is sent again one certificate at a time, so that a single bad one never holds
-  back the others.
+  when they can be taken, as the target's state shows, with no back-off. A batch that fails as a whole is sent again one certificate at a
+  time, and one that is refused by itself stays single from then on, so that a bad one never holds back the others.
 - **Signatures sent.** A certificate goes with exactly its threshold, but **a mint goes with every signature collected**, as far as the
   call has room after each entry has its `T`: each counts for participation at once and needs no report. The relayer does not wait for more than `T`. A member whose signature was
   not in the mint reports it with `reportMany`, up to 16 ids a call, within the 10 minutes of [§5.5b](#55b-mint).

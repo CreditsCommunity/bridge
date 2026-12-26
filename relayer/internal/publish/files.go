@@ -321,6 +321,8 @@ func publishedShape(s []string) bool {
 		return number(name)
 	case len(s) == 2 && s[0] == "parked":
 		return parkedName(name)
+	case len(s) == 3 && s[0] == "parked" && s[1] == parkedIndex:
+		return isParkedPart(name)
 	case len(s) == 2 && s[0] == "updates":
 		kind, nonce, ok := strings.Cut(name, "-")
 		return ok && slices.Contains(updateKinds, kind) && number(nonce)
@@ -514,31 +516,43 @@ func openDir(path string) (int, error) {
 }
 
 // get reads the file at rel into v; false if there is none.
-func (p *Publisher) get(v any, rel ...string) (bool, error) {
-	if !publishedShape(rel) {
-		return false, errName
-	}
-	dir, err := openDir(p.root)
-	if err != nil {
-		return false, fmt.Errorf("publish: %w", err)
-	}
-	defer syscall.Close(dir)
-	f, _, err := openUnder(dir, append([]string{p.chain, p.registry}, rel...))
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("publish: %w", err)
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxOwnRead))
-	if err == nil {
+func (p *Publisher) get(v any, rel ...string) (bool, error) { return p.getUpTo(v, maxOwnRead, rel...) }
+
+// getUpTo is get of a file of at most limit bytes.
+func (p *Publisher) getUpTo(v any, limit int64, rel ...string) (bool, error) {
+	data, ok, err := p.read(limit, rel...)
+	if ok {
 		err = json.Unmarshal(data, v)
 	}
 	if err != nil {
 		return false, fmt.Errorf("publish: %s: %w", filepath.Join(rel...), err)
 	}
-	return true, nil
+	return ok, nil
+}
+
+// read is the file at rel, at most limit bytes of it.
+func (p *Publisher) read(limit int64, rel ...string) ([]byte, bool, error) {
+	if !publishedShape(rel) {
+		return nil, false, errName
+	}
+	dir, err := openDir(p.root)
+	if err != nil {
+		return nil, false, err
+	}
+	defer syscall.Close(dir)
+	f, _, err := openUnder(dir, append([]string{p.chain, p.registry}, rel...))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
 }
 
 func syncDir(path string) error {
@@ -572,6 +586,27 @@ func (p *Publisher) put(v any, rel ...string) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("publish: %w", err)
+	}
+	return p.write(data, rel...)
+}
+
+// putChanged is put unless the file, at most limit bytes, has this content.
+func (p *Publisher) putChanged(v any, limit int64, rel ...string) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("publish: %w", err)
+	}
+	// one that cannot be read is written again
+	if old, ok, err := p.read(limit, rel...); err == nil && ok && bytes.Equal(old, data) {
+		return nil
+	}
+	return p.write(data, rel...)
+}
+
+// write is put of data.
+func (p *Publisher) write(data []byte, rel ...string) error {
+	if !publishedShape(rel) {
+		return errName
 	}
 	dir := p.root
 	for _, name := range append([]string{p.chain, p.registry}, rel[:len(rel)-1]...) {

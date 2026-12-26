@@ -1,8 +1,8 @@
 package loops
 
 // The lists of Token's parked balances (spec 5.5.2 "Parking", 7.10 "Parked lists"). Each bucket's 256 leaves are stored
-// for good and published as parked/<bucket>.json, with the indices taken back, and parked/index.json says of each
-// wallet where it has something parked. A list is published only while it gives the root Token holds: that root is the
+// for good and published as parked/<bucket>.json, with the indices taken back, and the index says of each wallet where
+// it has something parked (parked_index.go). A list is published only while it gives the root Token holds: that root is the
 // whole proof, so the leaves may come from Token (the last 4 buckets), another relayer or a replay. The step signs
 // nothing and sends nothing.
 
@@ -64,8 +64,10 @@ type ParkedReplay interface {
 
 // parkedProgress is what a step goes on from.
 type parkedProgress struct {
-	// Seen is how many buckets Token had at the last step; Open are those not stored, not yet deep or not agreeing.
+	// Seen is how many buckets Token had at the last step that knew what is deep, Most the most it ever had; Open are
+	// those not stored, not yet deep or not agreeing.
 	Seen uint64   `json:"seen"`
+	Most uint64   `json:"most,omitempty"`
 	Open []uint64 `json:"open,omitempty"`
 	// Turn and Check are where the rotations of Open and of the others go on.
 	Turn  uint64 `json:"turn"`
@@ -109,7 +111,8 @@ func ParkedStep(ctx context.Context, e *Env) error {
 		return err
 	}
 	deep, deepKnown := e.deepSeq()
-	if info.Buckets == 0 && st.Seen == 0 {
+	st.Most = max(st.Most, st.Seen, info.Buckets)
+	if st.Most == 0 {
 		// nothing was ever parked: there is no unpark to read up to here
 		if !deepKnown {
 			return nil
@@ -117,32 +120,46 @@ func ParkedStep(ctx context.Context, e *Env) error {
 		st.Pos = credits.Position{Last: credits.TxID{Seq: deep, Index: math.MaxInt32}, Approximate: true}
 		return e.save(parkedState, st)
 	}
-	recent, changed, complete, err := e.parkedTakeBacks(ctx, &st)
+	if err := e.startParkedIndex(); err != nil {
+		return err
+	}
+	recent, changed, readTo, complete, err := e.parkedTakeBacks(ctx, &st)
 	if err != nil {
 		return err
 	}
-	// a replaced block: the buckets above are gone
-	for b := info.Buckets; b < st.Seen; b++ {
-		if err := e.dropParked(b); err != nil {
-			return err
-		}
-	}
 	open := map[uint64]bool{}
 	for _, b := range st.Open {
-		if b < info.Buckets {
-			open[b] = true
-		}
+		open[b] = true
 	}
 	for b := st.Seen; b < info.Buckets; b++ {
 		open[b] = true
 	}
-	st.Seen = info.Buckets
+	// Token shows fewer buckets: a replaced block, or a node that is behind. Those above are not served once that is
+	// deep; what is stored of them stays, for when they are back
+	if deepKnown {
+		for b := info.Buckets; b < st.Seen; b++ {
+			if err := e.unserveParked(b); err != nil {
+				return err
+			}
+		}
+		for b := range open {
+			if b >= info.Buckets {
+				delete(open, b)
+			}
+		}
+		st.Seen = info.Buckets
+	} else {
+		st.Seen = max(st.Seen, info.Buckets)
+	}
 
 	var errs []error
 	// missed is set by a bucket whose leaves neither Token nor another relayer gives
 	missed := false
+	// a member that does not answer is waited for once a step
+	down := map[string]bool{}
 	look := func(b uint64, replayed []contracts.ParkedRow) {
-		done, lacks, err := e.parkedBucket(ctx, b, recent[b], replayed, complete, st.Unread)
+		done, lacks, err := e.parkedBucket(ctx, b, parkedLook{pending: recent[b], replayed: replayed, down: down,
+			readTo: readTo, complete: complete, unread: st.Unread})
 		missed = missed || lacks
 		if err != nil {
 			errs = append(errs, fmt.Errorf("loops: parked bucket %d: %w", b, err))
@@ -153,7 +170,7 @@ func ParkedStep(ctx context.Context, e *Env) error {
 			open[b] = true
 		}
 	}
-	for _, b := range parkedWork(&st, open, changed, info.Buckets) {
+	for _, b := range parkedWork(&st, open, changed, parkedKeys(recent), info.Buckets) {
 		if ctx.Err() != nil {
 			break
 		}
@@ -170,7 +187,7 @@ func ParkedStep(ctx context.Context, e *Env) error {
 		}
 	}
 	st.Open = parkedKeys(open)
-	if err := e.publishParkedIndex(info.Buckets); err != nil {
+	if err := e.publishParkedIndex(); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(append(errs, e.save(parkedState, st))...)
@@ -186,15 +203,20 @@ func parkedKeys[K cmp.Ordered, V any](m map[K]V) []K {
 	return out
 }
 
-// parkedWork are the buckets a step looks at, newest first.
-func parkedWork(st *parkedProgress, open, changed map[uint64]bool, buckets uint64) []uint64 {
+// parkedWork are the buckets a step looks at, newest first. changed are those deep calls name; pending those of calls
+// not deep yet, of which only so many are taken: their senders may name any.
+func parkedWork(st *parkedProgress, open, changed map[uint64]bool, pending []uint64, buckets uint64) []uint64 {
 	work := map[uint64]bool{}
 	for b := range changed {
 		if b < buckets {
 			work[b] = true
 		}
 	}
-	list := parkedKeys(open)
+	pending = slices.DeleteFunc(pending, func(b uint64) bool { return b >= buckets })
+	for i := range min(parkedOthers, len(pending)) {
+		work[pending[(st.Turn+uint64(i))%uint64(len(pending))]] = true
+	}
+	list := slices.DeleteFunc(parkedKeys(open), func(b uint64) bool { return b >= buckets })
 	n := len(list)
 	for _, b := range list[max(n-parkedNewest, 0):] {
 		work[b] = true
@@ -203,8 +225,8 @@ func parkedWork(st *parkedProgress, open, changed map[uint64]bool, buckets uint6
 		for i := range min(parkedOthers, len(older)) {
 			work[older[(st.Turn+uint64(i))%uint64(len(older))]] = true
 		}
-		st.Turn = (st.Turn + parkedOthers) % uint64(len(older))
 	}
+	st.Turn += parkedOthers
 	for i := range min(uint64(parkedChecks), buckets) {
 		work[(st.Check+i)%buckets] = true
 	}
@@ -217,21 +239,21 @@ func parkedWork(st *parkedProgress, open, changed map[uint64]bool, buckets uint6
 }
 
 // parkedTakeBacks reads on in Token's history. The leaves named by deep unpark calls are stored; recent are those of
-// calls not deep yet, a hint for the root Token shows now; changed the buckets either names. complete: the history is
-// read down to its newest row.
+// calls not deep yet, a hint for the root Token shows now; changed the buckets the deep ones name. complete: the
+// history is read down to its newest row, the calls up to the block readTo taken as settled.
 func (e *Env) parkedTakeBacks(ctx context.Context, st *parkedProgress) (recent map[uint64]takenRows,
-	changed map[uint64]bool, complete bool, err error) {
+	changed map[uint64]bool, readTo int64, complete bool, err error) {
 	recent, changed = map[uint64]takenRows{}, map[uint64]bool{}
 	deep, ok := e.deepSeq()
 	if !ok {
-		return recent, changed, false, nil
+		return recent, changed, 0, false, nil
 	}
 	s := &e.parked
 	s.History, s.Contract, s.MaxPages = e.Chain, key32(e.Cfg.Contracts.Token), parkedPages
 	s.Want = func(r credits.ContractTx) bool { return r.Kind == credits.KindCall && r.Method == "unpark" }
 	got, err := s.Scan(ctx, st.Pos, deep)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("loops: Token's history: %w", err)
+		return nil, nil, 0, false, fmt.Errorf("loops: Token's history: %w", err)
 	}
 	add := func(m map[uint64]takenRows, r credits.ContractTx) {
 		bucket, index, row, ok := unparkOf(r)
@@ -247,7 +269,6 @@ func (e *Env) parkedTakeBacks(ctx context.Context, st *parkedProgress) (recent m
 		if _, known := m[bucket][index]; !known || row != (publish.ParkedRow{}) {
 			m[bucket][index] = row
 		}
-		changed[bucket] = true
 	}
 	for _, p := range got.Pending {
 		if p.State != credits.StateFailed {
@@ -255,7 +276,7 @@ func (e *Env) parkedTakeBacks(ctx context.Context, st *parkedProgress) (recent m
 		}
 	}
 	if !got.Complete {
-		return recent, changed, false, nil
+		return recent, changed, 0, false, nil
 	}
 	taken := map[uint64]takenRows{}
 	for _, c := range got.Calls {
@@ -264,9 +285,10 @@ func (e *Env) parkedTakeBacks(ctx context.Context, st *parkedProgress) (recent m
 		}
 	}
 	for b, rows := range taken {
+		changed[b] = true
 		var all takenRows
 		if err := e.load(parkedTakenKey(b), &all); err != nil {
-			return nil, nil, false, err
+			return nil, nil, 0, false, err
 		}
 		if all == nil {
 			all = takenRows{}
@@ -278,11 +300,11 @@ func (e *Env) parkedTakeBacks(ctx context.Context, st *parkedProgress) (recent m
 		}
 		// stored before the position passes the calls
 		if err := e.save(parkedTakenKey(b), all); err != nil {
-			return nil, nil, false, err
+			return nil, nil, 0, false, err
 		}
 	}
 	st.Pos = got.Position
-	return recent, changed, true, nil
+	return recent, changed, got.Deep, true, nil
 }
 
 // unparkOf reads unpark(owner, bucket, index, amount, path, to): the leaf it takes. A call that succeeded has proved
@@ -375,13 +397,14 @@ func parkedProof(bucket uint64, src parkedSource, confirmed, pending takenRows,
 			continue
 		}
 		f := publish.ParkedFile{Bucket: bucket, Rows: slices.Clone(src.rows), Taken: set, Root: hexutil.Encode(root[:])}
+		keep := sameRows(src.held, f.Rows, set)
 		for _, i := range set {
 			if i < 0 || i >= len(f.Rows) {
 				continue // Check refuses it
 			}
 			if src.untrusted {
 				f.Rows[i] = blank
-				if src.held != nil {
+				if keep {
 					f.Rows[i] = src.held[i]
 				}
 			}
@@ -396,9 +419,33 @@ func parkedProof(bucket uint64, src parkedSource, confirmed, pending takenRows,
 	return publish.ParkedFile{}, false
 }
 
+// sameRows reports that the rows held of a bucket are of the rows given: they differ in no leaf that neither has taken.
+// The rows held of a bucket that was made again with others say nothing of its taken leaves.
+func sameRows(held, rows []publish.ParkedRow, taken []int) bool {
+	if len(held) != len(rows) {
+		return false
+	}
+	for i, h := range held {
+		if _, gone := slices.BinarySearch(taken, i); !gone && h != (publish.ParkedRow{}) && h != rows[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// parkedLook is what a step knows when it looks at a bucket: what pending calls name of it, the rows a replay read,
+// the members that did not answer, and how far the history is read.
+type parkedLook struct {
+	pending          takenRows
+	replayed         []contracts.ParkedRow
+	down             map[string]bool
+	readTo           int64
+	complete, unread bool
+}
+
 // parkedBucket brings the list of bucket b up to what Token holds. done: it is stored, served and deep.
-func (e *Env) parkedBucket(ctx context.Context, b uint64, pending takenRows, replayed []contracts.ParkedRow, complete,
-	unread bool) (done, lacks bool, err error) {
+func (e *Env) parkedBucket(ctx context.Context, b uint64, k parkedLook) (done, lacks bool, err error) {
+	pending := k.pending
 	list, found, err := e.Ten.Token.Parked(ctx, b)
 	if err != nil || !found {
 		return false, false, err
@@ -430,21 +477,26 @@ func (e *Env) parkedBucket(ctx context.Context, b uint64, pending takenRows, rep
 				src.rows[i] = parkedRow(r.Wallet, r.Amount)
 			default:
 				src.taken = append(src.taken, i)
-				if has {
-					src.rows[i] = held[i]
-				}
+			}
+		}
+		if has && sameRows(held, src.rows, src.taken) {
+			for _, i := range src.taken {
+				src.rows[i] = held[i]
 			}
 		}
 		file, ok = parkedProof(b, src, confirmed, pending, list.Root)
 	}
-	// Token shows the rows no more: another relayer's list, or the replay's. A list that differs asks them only once
-	// that is more than the history being behind
+	// Token shows the rows no more: the replay's, or another relayer's list. A list that differs asks them only once
+	// that is more than the history being behind: past the block the history was read to when it was found
 	deep, deepKnown := e.deepSeq()
-	overdue := has && stored.BadSince != 0 && deepKnown && deep >= stored.BadSince
-	if !ok && list.Rows == nil && (!has || overdue || unread) {
+	overdue := has && stored.BadSince != 0 && k.complete && k.readTo >= stored.BadSince
+	if !ok && list.Rows == nil && (!has || overdue || k.unread) {
 		// the replay gives the leaves as they were made: of no use to a list we hold
-		if file, ok = e.peerParked(ctx, b, held, confirmed, pending, list.Root); !ok && !has && replayed != nil {
-			file, ok = e.replayedProof(b, replayed, confirmed, pending, list.Root)
+		if !has && k.replayed != nil {
+			file, ok = e.replayedProof(b, k.replayed, confirmed, pending, list.Root)
+		}
+		if !ok {
+			file, ok = e.peerParked(ctx, b, held, confirmed, pending, list.Root, k.down)
 		}
 	}
 
@@ -455,39 +507,58 @@ func (e *Env) parkedBucket(ctx context.Context, b uint64, pending takenRows, rep
 		}
 		if stored.BadSince == 0 {
 			stored.BadSince = e.Health.Head
-		} else if overdue && complete {
+		} else if overdue {
 			e.alarm(AlarmParkedListDiffers, "bucket", b, "root", hexutil.Encode(list.Root[:]))
-			if stored.Served {
-				if err := e.Pub.RemoveParked(b); err != nil {
-					return false, false, err
-				}
-				stored.Served = false
-				e.indexParked(b, nil)
+			if err := e.unserve(b, &stored); err != nil {
+				return false, false, err
 			}
+			return false, false, nil
 		}
 		return false, false, e.save(parkedListKey(b), stored)
 	}
-	if !has {
+	// a list of other rows than ours is as new as a first one
+	if !has || !sameRows(held, file.Rows, file.Taken) {
 		stored.Since = e.Health.Head
 	}
 	stored.BadSince = 0
+	before := stillParked(stored)
 	if !stored.Served || !slices.Equal(stored.File.Taken, file.Taken) || stored.File.Root != file.Root ||
 		!slices.Equal(stored.File.Rows, file.Rows) {
 		if err := e.Pub.PutParked(file); err != nil {
 			return false, false, err
 		}
 		stored.File, stored.Served = file, true
-		e.indexParked(b, &stored.File)
 	}
 	if deepKnown && deep >= stored.Since {
 		stored.Since = 0
 	}
-	return stored.Since == 0, false, e.save(parkedListKey(b), stored)
+	return stored.Since == 0, false, e.keepParked(b, before, stored)
+}
+
+// unserve stops serving the stored list of bucket b, and stores it.
+func (e *Env) unserve(b uint64, stored *parkedList) error {
+	before := stillParked(*stored)
+	if stored.Served {
+		if err := e.Pub.RemoveParked(b); err != nil {
+			return err
+		}
+		stored.Served = false
+	}
+	return e.keepParked(b, before, *stored)
+}
+
+// unserveParked stops serving the list of bucket b, if it is served.
+func (e *Env) unserveParked(b uint64) error {
+	var stored parkedList
+	if err := e.load(parkedListKey(b), &stored); err != nil || !stored.Served {
+		return err
+	}
+	return e.unserve(b, &stored)
 }
 
 // peerParked asks the other members for their list of bucket b.
 func (e *Env) peerParked(ctx context.Context, b uint64, held []publish.ParkedRow, confirmed, pending takenRows,
-	root [32]byte) (out publish.ParkedFile, ok bool) {
+	root [32]byte, down map[string]bool) (out publish.ParkedFile, ok bool) {
 	peers, can := e.Peers.(ParkedPeers)
 	if !can || e.MemberURLs == nil {
 		return out, false
@@ -504,7 +575,7 @@ func (e *Env) peerParked(ctx context.Context, b uint64, held []publish.ParkedRow
 			urls = append(urls, members[signer])
 		}
 	}
-	publish.Ask(ctx, urls, map[string]bool{}, parkedPeerWait, func(ctx context.Context, url string) (publish.ParkedFile,
+	publish.Ask(ctx, urls, down, parkedPeerWait, func(ctx context.Context, url string) (publish.ParkedFile,
 		error) {
 		return peers.Parked(ctx, url, b)
 	}, func(url string, f publish.ParkedFile) bool {
@@ -532,7 +603,7 @@ func (e *Env) replayedParked(ctx context.Context, open map[uint64]bool,
 			continue
 		}
 		// a replay is long: leaves of it that did not give the root are not asked for again at once
-		if at, tried := e.index.unproven[b]; tried && e.Clock.Now().Sub(at) < parkedReplayAgain {
+		if at, tried := e.parkedUnproven[b]; tried && e.Clock.Now().Sub(at) < parkedReplayAgain {
 			continue
 		}
 		var stored parkedList
@@ -567,82 +638,10 @@ func (e *Env) replayedProof(b uint64, got []contracts.ParkedRow, confirmed, pend
 	file, ok := parkedProof(b, src, confirmed, pending, root)
 	if !ok {
 		e.log().Warn("the replay's parked list does not give Token's root", "bucket", b)
-		if e.index.unproven == nil {
-			e.index.unproven = map[uint64]time.Time{}
+		if e.parkedUnproven == nil {
+			e.parkedUnproven = map[uint64]time.Time{}
 		}
-		e.index.unproven[b] = e.Clock.Now()
+		e.parkedUnproven[b] = e.Clock.Now()
 	}
 	return file, ok
-}
-
-func (e *Env) dropParked(b uint64) error {
-	if err := e.Pub.RemoveParked(b); err != nil {
-		return err
-	}
-	e.indexParked(b, nil)
-	return errors.Join(e.Store.DeleteReport(parkedListKey(b)), e.Store.DeleteReport(parkedTakenKey(b)))
-}
-
-// parkedIndexed is the served lists as the index shows them: of each bucket the wallet of every index still parked.
-type parkedIndexed struct {
-	wallets map[uint64][]string
-	stale   bool
-	// unproven are the buckets whose replayed leaves did not give the root, and when
-	unproven map[uint64]time.Time
-}
-
-// indexParked takes the list of bucket b, nil when it is not served, into the index.
-func (e *Env) indexParked(b uint64, f *publish.ParkedFile) {
-	if e.index.wallets == nil {
-		return // it is read from the store when first published
-	}
-	e.index.stale = true
-	if f == nil {
-		delete(e.index.wallets, b)
-		return
-	}
-	e.index.wallets[b] = stillParked(*f)
-}
-
-func stillParked(f publish.ParkedFile) []string {
-	out := make([]string, len(f.Rows))
-	for i, r := range f.Rows {
-		if _, gone := slices.BinarySearch(f.Taken, i); !gone {
-			out[i] = r.Wallet
-		}
-	}
-	return out
-}
-
-// publishParkedIndex publishes parked/index.json when a list changed, and once after a start.
-func (e *Env) publishParkedIndex(buckets uint64) error {
-	if e.index.wallets == nil {
-		all := map[uint64][]string{}
-		for b := range buckets {
-			var stored parkedList
-			if err := e.load(parkedListKey(b), &stored); err != nil {
-				return err
-			}
-			if stored.Served {
-				all[b] = stillParked(stored.File)
-			}
-		}
-		e.index.wallets, e.index.stale = all, true
-	}
-	if !e.index.stale {
-		return nil
-	}
-	wallets := map[string][][2]uint64{}
-	for _, b := range parkedKeys(e.index.wallets) {
-		for i, w := range e.index.wallets[b] {
-			if w != "" {
-				wallets[w] = append(wallets[w], [2]uint64{b, uint64(i)})
-			}
-		}
-	}
-	if err := e.Pub.PutParkedIndex(wallets); err != nil {
-		return fmt.Errorf("loops: %w", err)
-	}
-	e.index.stale = false
-	return nil
 }

@@ -674,6 +674,9 @@ func (r *rwReader) drain(s *rwState, seq int64) {
 			// a successful call closes the epochs that are due, whatever it applied
 			s.mintClose(c.TimeMs, r.t0)
 			if !told {
+				if c.State == credits.StateSuccess {
+					r.e.log().Warn("a batch call cannot be read: its epoch cannot be rebuilt", "tx", c.ID)
+				}
 				s.unknownBatch(c, r.t0)
 			}
 			for i, one := range calls {

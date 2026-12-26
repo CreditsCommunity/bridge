@@ -514,9 +514,14 @@ func TestCopiesThatDifferStayFailed(t *testing.T) {
 		t.Fatal("lapsed with other words", w.seen, w.err)
 	}
 	// the copy that differed is read, the reading is not complete
-	tp.copySalt, tp.copyBroken = 0, true
-	if w := c.honest(t, e, 2); !w.seen[appliedFailure] {
-		t.Fatal("lapsed with a copy unread", w.seen, w.err)
+	tp.copySalt = 0
+	// the watchdog alone: the other steps need that copy too
+	c.jump(t, 20*time.Second)
+	must(t, e.L.Refresh(ctx))
+	tp.copyBroken = true
+	found, err := loops.RunWatchdog(ctx, e.L)
+	if len(found) == 0 || found[0].Check != "applied-differs" || err == nil {
+		t.Fatal("lapsed with a copy unread", found, err)
 	}
 	tp.copyBroken = false
 	if w := c.honest(t, e, 2); w.seen[appliedFailure] {
@@ -554,6 +559,10 @@ func TestPendingIDThatCannotBeSeenAgain(t *testing.T) {
 			t.Parallel()
 			c, e, tp, id := pendingID(t)
 			lose(tp, id)
+			// not before its first sight has stood the depth
+			if found, err := loops.RunWatchdog(ctx, e.L); len(found) != 0 || err == nil || blocked(t, e, 1) == "" {
+				t.Fatal(found, err)
+			}
 			if w := c.honest(t, e, 3); !w.seen[appliedFailure] {
 				t.Fatal(w.seen, w.err, blocked(t, e, 1))
 			}

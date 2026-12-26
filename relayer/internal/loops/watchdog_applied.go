@@ -51,16 +51,18 @@ const (
 var appliedChannels = map[string]uint64{"mintOrders": 1, "credits": 2, "payouts": 3}
 
 // appliedBad is what was found on a channel: the target's sum less the expected one, and the mismatched ids. A
-// difference is believed only in a run that sees the same one again a confirmation depth after its first sight; an id
-// likewise (badID).
+// channel fails once it has differed, by whatever amounts, for a confirmation depth from its first sight and is seen
+// differing then; one value of the difference may be accepted only once that value has stood the same depth. An id is
+// believed likewise (badID).
 type appliedBad struct {
 	Diff [32]byte `json:"diff"`
 	// Head is the first sight of this Diff, and Deep that it was seen again at depth.
 	Head int64 `json:"head,omitempty"`
 	Deep bool  `json:"deep,omitempty"`
-	// Stood says that a difference has been believed and the channel has differed ever since, unaccepted: it stays
-	// failed while another value of it waits.
-	Stood bool `json:"stood,omitempty"`
+	// Since is the first sight of the channel differing, and Stood that it was seen to differ still at depth. Only a
+	// difference of zero, an acceptance or, before it has stood, a replaced block ends them.
+	Since int64 `json:"since,omitempty"`
+	Stood bool  `json:"stood,omitempty"`
 	// Cleared is the difference the operator accepted.
 	Cleared [32]byte `json:"cleared"`
 	// Records names the mismatches of ids (idsSeen.digest).
@@ -71,12 +73,12 @@ type appliedBad struct {
 	Said string `json:"said,omitempty"`
 }
 
-// setsBad is a difference between the copies of the signer set: its words, hashed, and as appliedBad.
+// setsBad is a difference between the copies of the signer set: Since and Stood as in appliedBad, whatever its words
+// say, and the words of the last reading that saw one. Only a reading of every copy that shows none ends it.
 type setsBad struct {
-	Diff [32]byte          `json:"diff"`
-	Head int64             `json:"head,omitempty"`
-	Deep bool              `json:"deep,omitempty"`
-	Said map[string]string `json:"said,omitempty"`
+	Since int64             `json:"since,omitempty"`
+	Stood bool              `json:"stood,omitempty"`
+	Said  map[string]string `json:"said,omitempty"`
 }
 
 // dueTerm is the term of a Payout part Rewards showed and Exchange had not received, for when Rewards no longer
@@ -233,11 +235,16 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 			if got.diff != x.Diff {
 				x.Diff, x.Head, x.Deep = got.diff, r.h.Head, false
 			}
-			switch {
-			case x.Diff == ([32]byte{}):
-				x.Head, x.Deep, x.Stood, x.Cleared = 0, false, false, [32]byte{}
-			case !x.Deep:
+			if x.Diff == ([32]byte{}) {
+				x.Head, x.Deep, x.Cleared = 0, false, [32]byte{}
+			} else if !x.Deep {
 				x.Head, x.Deep = r.seenAgain(x.Head)
+			}
+			switch {
+			case x.Diff == ([32]byte{}) || x.Diff == x.Cleared:
+				x.Since, x.Stood = 0, false
+			case !x.Stood:
+				x.Since, x.Stood = r.seenAgain(x.Since)
 			}
 		}
 		x.Records = ids.digest()
@@ -265,14 +272,13 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 		_, stands := kept.Accepted[incidentKey(appliedCheck, n)]
 		switch {
 		case accepted:
-			x.Cleared, x.Stood = x.Diff, false
+			x.Cleared, x.Since, x.Stood = x.Diff, 0, false
 		case !stands:
 			x.Cleared = [32]byte{}
 		}
 		differs := x.Diff != ([32]byte{}) && x.Diff != x.Cleared
-		fails := differs && (x.Deep || x.Stood)
+		fails := differs && x.Stood
 		waits := differs && !fails
-		x.Stood = x.Stood || differs && x.Deep
 		if ids != nil {
 			for id, b := range ids.Bad {
 				switch {
@@ -307,28 +313,21 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 		errs = append(errs, err)
 	}
 	// seen only in a run that read copies which differ, or all of them
+	x := r.l.AppliedSets
 	switch {
 	case sets != nil:
-		var words []byte
-		for _, k := range sortedKeys(sets) {
-			words = fmt.Appendf(words, "%s=%s;", k, sets[k])
-		}
-		x := r.l.AppliedSets
-		if h := [32]byte(crypto.Keccak256(words)); h != x.Diff {
-			x = setsBad{Diff: h, Head: r.h.Head}
-		}
-		if !x.Deep {
-			x.Head, x.Deep = r.seenAgain(x.Head)
-		}
 		x.Said = sets
-		r.l.AppliedSets = x
+		if !x.Stood {
+			x.Since, x.Stood = r.seenAgain(x.Since)
+		}
 	case err == nil:
-		r.l.AppliedSets = setsBad{}
+		x = setsBad{}
 	}
-	switch x := r.l.AppliedSets; {
-	case x.Deep:
+	r.l.AppliedSets = x
+	switch {
+	case x.Stood:
 		maps.Copy(found, x.Said)
-	case x.Diff != ([32]byte{}):
+	case x.Said != nil:
 		errs = append(errs, fmt.Errorf("%w: %s/sets is not yet at depth", errNotYet, appliedCheck))
 	}
 	var out []Failure
@@ -718,8 +717,16 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 		}
 		// without the clock of the epochs the parts on their way are not known: nothing is judged or kept
 		if _, _, _, ok := r.e.rewardsClock(); !ok {
+			// more was received than issued: that needs no clock
+			if base := r.l.PayoutsBase; dst.Counter+base.Count > src.Counter {
+				if out.diff = less(dst.Acc, less(src.Acc, base.Sum)); out.diff == ([32]byte{}) {
+					return compared{}, straddled("payouts")
+				}
+				return out, nil
+			}
 			r.e.alarm(AlarmPayoutsUnverified)
-			return compared{}, nil
+			return compared{}, fmt.Errorf("%w: the parts of payouts on their way need the clock of the epochs",
+				errNotYet)
 		}
 		waiting, err := r.payoutsWaiting(ctx)
 		if err != nil {

@@ -47,8 +47,9 @@ type idsStep struct {
 }
 
 // badID is a mismatch: what was applied and what was issued, hashed together, and the head it was first seen at. Done
-// says that it was read as differing again a confirmation depth later: it is not read again and stays in the finding.
-// Cleared says that the operator accepted it.
+// says that a confirmation depth later it was read as differing again, or could no longer be read at all (the target
+// holds its hash no more, or the source its record) with no replaced block since its first sight: it is not read again
+// and stays in the finding. Cleared says that the operator accepted it.
 type badID struct {
 	Records [32]byte `json:"records"`
 	Head    int64    `json:"head"`
@@ -68,9 +69,9 @@ func (s *idsSeen) digest() (out [32]byte) {
 	return [32]byte(crypto.Keccak256(b))
 }
 
-// rewind goes back over what a replaced block may have changed, as dropPayoutTerms does: what was settled or
-// suspected within a proof depth before the mark while the mark is within it, and, when the mark changed since the last
-// look, from a proof depth before that look.
+// rewind goes back over what a replaced block may have changed, as dropPayoutTerms does: what was settled within a
+// proof depth before the mark while the mark is within it, and, when the mark changed since the last look, from a proof
+// depth before that look. A mismatch not yet believed is read again while it can be (unread).
 func (s *idsSeen) rewind(head, mark, depth int64) {
 	cut := int64(-1)
 	if mark > 0 && head-mark <= depth {
@@ -84,7 +85,6 @@ func (s *idsSeen) rewind(head, mark, depth int64) {
 		return
 	}
 	maps.DeleteFunc(s.Above, func(_ uint64, at int64) bool { return at >= cut })
-	maps.DeleteFunc(s.Bad, func(_ uint64, b badID) bool { return !b.Done && b.Head >= cut })
 	n := len(s.Steps)
 	for n > 0 && s.Steps[n-1].Head >= cut {
 		n--
@@ -246,7 +246,7 @@ func (r *wdRun) compareIDs(ctx context.Context, channel string) error {
 	s.rewind(head, r.h.LastUncertain, depth)
 	count := end.Counter
 	if count == s.Below+uint64(len(s.Above)) {
-		return nil
+		return errors.Join(r.unread(ctx, channel, src, s)...)
 	}
 
 	// every id below start is applied: the settled ones, and those too old for the target to hold
@@ -343,7 +343,47 @@ func (r *wdRun) compareIDs(ctx context.Context, channel string) error {
 		e.alarm(AlarmAppliedUnverified, "channel", channel, "below", floor, "sourceGone", gone)
 		s.Told = max(s.Told, floor)
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, r.unread(ctx, channel, src, s)...)...)
+}
+
+// unread ends the mismatches not yet believed that this run could not read again because the target holds their hash no
+// more or the source their record. A first sight a replaced block reaches is given up, as an id that could not be
+// compared; one that has stood a confirmation depth is believed as it was read.
+func (r *wdRun) unread(ctx context.Context, channel string, src idSource, s *idsSeen) (errs []error) {
+	reached := 0
+	for _, id := range sortedKeys(s.Bad) {
+		b := s.Bad[id]
+		if b.Done || s.seen[id] {
+			continue
+		}
+		got, err := src.applied(ctx, id, 1)
+		if err == nil && got[0].Held {
+			if _, _, err = src.issued(ctx, id); !errors.Is(err, errGone) {
+				// still readable, or the source does not answer: compared in a later run
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%w: source of %s %d: %v", errNotYet, channel, id, err))
+				}
+				continue
+			}
+			err = nil
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%w: applied hash of %s %d: %v", errNotYet, channel, id, err))
+			continue
+		}
+		head, deep := r.seenAgain(b.Head)
+		if head != b.Head {
+			delete(s.Bad, id)
+			reached++
+			continue
+		}
+		b.Done = deep
+		s.Bad[id] = b
+	}
+	if reached > 0 {
+		r.e.alarm(AlarmAppliedUnverified, "channel", channel, "replaced", reached)
+	}
+	return errs
 }
 
 func orMap[K comparable, V any](m map[K]V) map[K]V {

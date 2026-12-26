@@ -3060,16 +3060,22 @@ first), so a restart never repeats an action with different data.
   everything after it is judged; `payouts-unverified` then stays, with the number of parts and their sum, until the
   operator accepts exactly those. **What a set-aside gap can hide:** false parts applied before it was set aside, among
   parts the relayer never saw (their number is the gap's, their sum is not the parts'); only the operator's own check of
-  that number and sum against Rewards can tell. A run without the clock of the epochs judges and keeps nothing of the
-  parts on their way. In the copies of the signer set, those at the same nonce have the same members. A difference is
-  believed only in a run that sees the same difference again one confirmation depth after its first sight (an id
-  likewise, each by its own first sight); until then, and in runs that cannot read it, the run is not complete, and a
-  difference already believed stays failed. It is an accumulator of sums: colluders who choose many records together can
+  that number and sum against Rewards can tell. A run without the clock of the epochs keeps nothing of the parts on
+  their way and cannot compare while there are some: it is not complete, unless more was received than issued, which
+  needs no clock. In the copies of the signer set, those at the same nonce have the same members. **A channel, or the
+  copies, fail once they have differed, by whatever amounts or words, for one confirmation depth** from the first sight
+  and are seen differing then; until then, the run is not complete. The wait ends only with a difference of zero (for
+  the copies: a reading of all of them that shows none), an acceptance, or, before the failure, a replaced block; a
+  failure stands while its comparison cannot be made. The operator can accept a difference only once that very value
+  has stood a depth. An id is believed by its own first sight: read as differing again a depth later, or, when it can
+  no longer be read (the target's hash overwritten, the source's record kept nowhere), with a depth passed and no
+  replaced block since the first sight; a replaced block reaching an id that cannot be read makes it
+  `applied-unverified` instead. It is an accumulator of sums: colluders who choose many records together can
   forge it, and it does not say which record is false, so on `mintOrders` and `credits` **the ids are compared one by
   one** beside it: for every id applied and still held by `getApplied` of Token or Exchange
   ([§7.11](#711-channel-checksums)) the hash must be that of what the source issued under the id, read from the source
   or, when it no longer keeps the record, from the relayer's archive. The target is read before the source; a mismatch
-  is read again, names the id in the finding and follows the same depth. Verified ids are not read again, except those
+  is read again and names the id in the finding. Verified ids are not read again, except those
   a replaced block may have changed (as for the payout terms). An id that can no longer be compared (overwritten after
   more than 256 later applications, or its source record kept nowhere) is the alarm `applied-unverified`, once for the
   stretch and never a failure: the sums cover it. An acceptance covers the difference and the ids found, not a later

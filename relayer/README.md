@@ -1098,9 +1098,11 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   their way are read too, and counts that do not add up are read again, three times, after which the run is not
   complete. An order Mint no longer lists comes from this relayer's records or archive. A `Payout` part is read from
   Rewards every run while it is on its way; its term is kept for when Rewards no longer shows it only after two equal
-  readings a confirmation depth apart, and dropped when a replaced block may have held it. A difference is a failure
-  only in a run that sees the same difference again one confirmation depth after the first sight (each id by its own);
-  until then nothing but what lowers risk is signed, and one already failed stays failed while it cannot be read. The details give
+  readings a confirmation depth apart, and dropped when a replaced block may have held it. A channel, or the copies,
+  fail once they have differed, by whatever amounts, for a confirmation depth; a difference can be accepted only once
+  that very value has stood it (an id by its own first sight, also when it can no longer be read again and no replaced
+  block came since). Until then nothing but what lowers risk is signed, and one already failed stays failed while it
+  cannot be read. The details give
   the channel, its number (1 `mintOrders`, 2 `credits`, 3 `payouts`), the two counts, the difference and the ids
   applied since about the last agreement. A sum of hashes can be forged by colluders who choose many records
   together, and does not say which record is false, so on `mintOrders` and `credits` every applied id is also compared

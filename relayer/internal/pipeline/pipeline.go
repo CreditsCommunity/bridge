@@ -240,8 +240,10 @@ type Pipeline struct {
 	latest  map[string]uint64
 	// decided are the Decisions recorded, by key: read from the store once (decidedRead), then kept up to date, so
 	// that no step reads every certificate again.
-	decided      map[string]cert.Fact
-	decidedRead  bool
+	decided     map[string]cert.Fact
+	decidedRead bool
+	// crashes are the facts at which the fault crash-after-store struck (faults build only)
+	crashes      map[id]bool
 	unconfigured map[id]bool
 	// published is the file of this relayer written or seen last; ownCheck and ownSince are when it was last read
 	// through the public URL and since when that fails (0: it does not).
@@ -410,9 +412,17 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 			p.decided[k.key] = f
 		}
 	}
-	// only a fact stored just now: a start that takes up an older one is not between the store and the send
-	if fresh && p.d.Faults.Has(faults.CrashAfterStore) && p.d.Faults.Arg(faults.CrashAfterStore) == "sign-"+f.Type.Name() {
-		panic("fault: crash-after-store " + f.Type.Name())
+	if p.d.Faults.Has(faults.CrashAfterStore) && p.d.Faults.Arg(faults.CrashAfterStore) == "sign-"+f.Type.Name() {
+		// every time for a fact this process stored, as one that is dead; never for an older one a start takes up
+		if fresh {
+			if p.crashes == nil {
+				p.crashes = map[id]bool{}
+			}
+			p.crashes[k] = true
+		}
+		if p.crashes[k] {
+			panic("fault: crash-after-store " + f.Type.Name())
+		}
 	}
 	digest := cert.Digest(p.d.ChainID, f, p.d.Bridge, p.d.Vault)
 	sig, own := rec.Sig, p.self

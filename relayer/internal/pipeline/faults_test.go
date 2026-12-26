@@ -72,16 +72,22 @@ func TestCrashAfterStoreSignsTheSameAgain(t *testing.T) {
 	f := r.burns(1)[0]
 	n := r.nodes[0]
 	n.with(t, "crash-after-store=sign-Burn")
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Fatal("no crash")
-			}
+	for range 2 { // the step tries again: still dead
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("no crash")
+				}
+			}()
+			n.p.Sign(ctx, burnItem(f))
 		}()
-		n.p.Sign(ctx, burnItem(f))
-	}()
+	}
 	if _, ok, _ := n.pub.GetCert(cert.Burn, "0"); ok || n.signer.n != 0 {
 		t.Fatal("went past the store")
+	}
+	n.open() // a new process with the same fault takes up the older fact
+	if err := n.p.Restore(ctx); err != nil {
+		t.Fatal(err)
 	}
 	n.faults = faults.Set{}
 	n.open()

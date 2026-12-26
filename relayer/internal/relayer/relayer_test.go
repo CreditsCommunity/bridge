@@ -35,7 +35,7 @@ func user(n byte) [32]byte { return [32]byte{0: 0xee, 31: n} }
 // order is the order of the steps of a cycle. Task 31's four steps (FalseClaim after Flags, BondClear after Slashed,
 // Prover and SlashUnbound after Submitter) join it when that task is merged.
 var order = []string{"Refresh", "Watchdog", "EscalateFull", "PausePrepare", "Archive", "BindRelay", "Sets", "Deposit",
-	"MintOrder", "ReportMint", "Burns", "Debits", "Credits", "Band", "Withdrawal", "MigrationClaims", "VaultView",
+	"MintOrder", "ReportMint", "Burns", "Debits", "Credits", "Band", "Withdrawal", "MigrationClaims", "VaultHour", "VaultView",
 	"Status", "Flags", "FalseClaim", "Slashed", "BondClear", "Admission", "Decisions", "Bootstrap", "Genesis", "Reports",
 	"Conditions", "Voters",
 	"Participation", "MintHistory", "Payees", "PayeesRead", "Close", "Payout", "Digest", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Updates", "RelayersFile",

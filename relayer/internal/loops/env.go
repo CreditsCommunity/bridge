@@ -296,6 +296,8 @@ type Env struct {
 	// not give the root, and when
 	parkedStarted  bool
 	parkedUnproven map[uint64]time.Time
+	// noVaultHour is the last hour VaultHourStep found to have begun before the vault was deployed.
+	noVaultHour uint64
 	// signedPerRun is signedPerRun unless a test lowers it.
 	signedPerRun int
 }

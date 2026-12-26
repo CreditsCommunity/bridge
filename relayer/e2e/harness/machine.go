@@ -222,6 +222,8 @@ type Cycles struct {
 	Loops map[string]Loop `json:"loops"`
 	// NotSigned counts the steps that logged a signature refused: the verdict was old, or revoked.
 	NotSigned int `json:"notSignedLines"`
+	// LateSamples counts the machine's samples in which a relayer published the alarm verdict-late.
+	LateSamples int `json:"verdictLateSamples"`
 }
 
 var loopNames = []string{"(guard)", "(lane)", "(slow)"}
@@ -275,7 +277,10 @@ func (c Cycles) String() string {
 		fmt.Fprintf(&b, "loop %-8s %d runs, mean %d ms, longest %d ms\n", name, l.Runs, l.MeanMs, l.MaxMs)
 	}
 	ran := "not known from these figures"
-	if c.NoVerdictRanOut() {
+	if longest := c.Loops["(guard)"].MaxMs; c.LateSamples > 0 || longest >= verdictLifeMs {
+		ran = fmt.Sprintf("YES (verdict-late published in %d samples, longest run of the guard %d ms, a verdict lives "+
+			"60 s)", c.LateSamples, longest)
+	} else if c.NoVerdictRanOut() {
 		ran = "none (two of the longest runs of the guard end within a verdict's 60 s)"
 	}
 	fmt.Fprintf(&b, "verdicts that ran out: %s; \"not signed\" lines: %d\n", ran, c.NotSigned)
@@ -468,7 +473,9 @@ func (e *Env) Figures(from, to time.Time) (MachineSummary, Cycles) {
 	if e.sampler != nil {
 		m = e.sampler.between(from, to)
 	}
-	return m, cyclesOf(logs, from, to)
+	c := cyclesOf(logs, from, to)
+	c.LateSamples = m.VerdictLateSamples
+	return m, c
 }
 
 // Summarise adds text to summary.txt of the work directory, which the workflow shows with the run.

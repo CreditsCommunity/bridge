@@ -16,7 +16,9 @@ that decides the transaction is sealed. What it answers follows the node's api/s
   exactly the getters of plan Decision 31; sent as a signed call they answer and are charged.
 """
 import argparse
+import contextlib
 import itertools
+import json
 import os
 import pathlib
 import signal
@@ -284,9 +286,49 @@ class ExecutorEngine:
                                                    timestamp=0)
 
         self.ex.stub = BlockTimeStub()
+        self._gate = threading.Condition()
+        self._running, self._closed = 0, False
+        self._runs, self._gets, self._get_seconds, self._base, self._restarts = 0, 0, 0.0, 0, 0
 
     def start(self):
         self.ex.start()
+
+    @contextlib.contextmanager
+    def _open(self):
+        """A run of the executor: waits while it is being restarted."""
+        with self._gate:
+            self._gate.wait_for(lambda: not self._closed)
+            self._running += 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._running -= 1
+                self._gate.notify_all()
+
+    def restart(self):
+        """A new process of the same executor, between two runs: the runs asked meanwhile wait, none is lost. It holds no
+        state, so nothing else changes. Returns the seconds it took."""
+        began = time.monotonic()
+        with self._gate:
+            self._closed = True
+            self._gate.wait_for(lambda: self._running == 0)
+        try:
+            self.ex.stop()
+            self.ex.node_port, self.ex.port = self.h.free_port(), self.h.free_port()
+            self.ex.start()
+        finally:
+            with self._gate:
+                self._base, self._restarts = self._runs, self._restarts + 1
+                self._closed = False
+                self._gate.notify_all()
+        return time.monotonic() - began
+
+    def figures(self):
+        """The runs and the getters so far, the seconds the getters took, the runs of the present process."""
+        with self._gate:
+            return {"runs": self._runs, "gets": self._gets, "getSeconds": round(self._get_seconds, 3),
+                    "runsSinceStart": self._runs - self._base, "restarts": self._restarts}
 
     def stop(self):
         self.ex.stop()
@@ -295,11 +337,12 @@ class ExecutorEngine:
         self.ex.stub.balances[address] = divmod(units, blocks.UNIT)
 
     def methods(self, bco):
-        c = self.ex.client()
-        try:
-            r = c.getContractMethods(bco, self.h.EXECUTOR_VERSION)
-        finally:
-            c.close()
+        with self._open():
+            c = self.ex.client()
+            try:
+                r = c.getContractMethods(bco, self.h.EXECUTOR_VERSION)
+            finally:
+                c.close()
         if r.status.code != 0:
             raise RuntimeError(f"getContractMethods: {self.h.first_line(r.status.message)}")
         out = {}
@@ -308,6 +351,18 @@ class ExecutorEngine:
         return {name: sorted(counts) for name, counts in out.items()}
 
     def _run(self, caller, address, bco, state, headers, time_ms):
+        with self._open():
+            began = time.monotonic()
+            try:
+                return self._execute(caller, address, bco, state, headers, time_ms)
+            finally:
+                with self._gate:
+                    self._runs += 1
+                    if time_ms is None:                                  # a getter has no block
+                        self._gets += 1
+                        self._get_seconds += time.monotonic() - began
+
+    def _execute(self, caller, address, bco, state, headers, time_ms):
         h = self.h
         access = next(self._ids)
         if time_ms is not None:
@@ -395,6 +450,24 @@ class Node:
         self.server.close()
 
 
+def controls(engine):
+    """The harness asks the chain's executor by signal, and reads the answer in the node's log: SIGUSR1 starts a fresh
+    one, SIGUSR2 says what it has run."""
+    def fresh():
+        try:
+            print(f"EXECUTOR restarted in {engine.restart():.1f} s\n", end="", flush=True)
+        except Exception:                        # a node without an executor is no node
+            traceback.print_exc()
+            os._exit(1)
+
+    def count():
+        print("EXECUTOR " + json.dumps(engine.figures()) + "\n", end="", flush=True)
+
+    for sig, f in ((signal.SIGUSR1, fresh), (signal.SIGUSR2, count)):
+        # in a thread: the handler runs in the main one, and must not wait on a lock it may hold
+        signal.signal(sig, lambda *_, f=f: threading.Thread(target=f, daemon=True).start())
+
+
 def offset_clock(path):
     """The time in ms, ahead by the seconds in the file at path. The harness writes it atomically."""
     def now():
@@ -446,6 +519,7 @@ def main(argv):
         own = {}
         try:
             engine.start()
+            controls(engine)
             chain = blocks.Chain(engine, funds=funds, history=a.history, block_ms=a.block_ms,
                                  trusted=[base58.b58decode(w) for w in a.trusted],
                                  clock=offset_clock(a.clock_offset) if a.clock_offset else None)

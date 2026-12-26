@@ -95,6 +95,9 @@ func TestManyMissingOrdersUnderAFlow(t *testing.T) {
 		t.Fatal(pages, "pages read for a refusal:", err)
 	}
 	r.a.ten = ten
+	if len(jobs) != 1 {
+		t.Fatal(len(jobs), "replays: the refusal of one not confirmed stands for the hour")
+	}
 	// Mint's calls of the hour take a snapshot; in the next one the order is confirmed
 	flow(10)
 	align()
@@ -102,7 +105,7 @@ func TestManyMissingOrdersUnderAFlow(t *testing.T) {
 		t.Fatal("still not confirmed:", err)
 	}
 	t.Logf("%d replays for %d missing orders", len(jobs), young+1)
-	if len(jobs) > 3 {
+	if len(jobs) > 2 {
 		t.Fatal(len(jobs), "replays")
 	}
 }

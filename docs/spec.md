@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.21 (2026-12-26, approved by the owner: the watchdog fails when a target applied what its source never issued, §7.5, §7.11, I29; revision 9.20, 2026-12-26, owner: Mint takes a deposit id up to 4,096 above the vault view, §5.5b; revision 9.19, 2026-12-25, owner: several certificates in one call, the parking of small balances in Token, and the relayer's money lane, §5.4, §5.5.2, §7.5, §7.10; revision 9.18, 2026-12-25: the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.23 (2026-12-26, approved by the owner: the watchdog fails when a target applied what its source never issued, §7.5, §7.11, I29; revision 9.21, 2026-12-26: from 512 claims up relayers deliver Exchange's claims early, §5.7.3, §7.6; revision 9.20, 2026-12-26, owner: Mint takes a deposit id up to 4,096 above the vault view, §5.5b; revision 9.19, 2026-12-25, owner: several certificates in one call, the parking of small balances in Token, and the relayer's money lane, §5.4, §5.5.2, §7.5, §7.10; revision 9.18, 2026-12-25: the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -70,7 +70,8 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.21 | 2026-12-26 | Approved by the owner, 2026-12-26. The watchdog judges what `mintOrders`, `credits` and `payouts` applied against what their sources issued, and the members of the signer-set copies at the same nonce: a difference is the critical failure `applied-differs` (§7.5). The channel checksums stay an alarm in every contract and for every other channel; on these three the relayers' watchdog now pauses on them (§7.11, I29). No contract changes |
+| 9.23 | 2026-12-26 | Approved by the owner, 2026-12-26. The watchdog judges what `mintOrders`, `credits` and `payouts` applied against what their sources issued, and the members of the signer-set copies at the same nonce: a difference is the critical failure `applied-differs` (§7.5). The channel checksums stay an alarm in every contract and for every other channel; on these three the relayers' watchdog now pauses on them (§7.11, I29). No contract changes |
+| 9.21 | 2026-12-26 | **Room in Exchange's claims table** (§5.7.3, §7.6, §9, §11; relayers only, no contract change). A buy or a conversion opens a claim only below 768 claims, and relayers delivered a buyer's claim after 30 days, so about 768 purchases of 1 CS or more kept every new conversion from buying for 30 days (seen in a load run with 840 buyers and depositors). From 512 claims up relayers deliver younger claims too, oldest first, until the table is below 512. |
 | 9.20 | 2026-12-26 | Mint takes a deposit id below `vaultView.nextDepositId + 4,096`, was + 256 (owner): the view comes once an hour, so about 256 deposits an hour were credited and 256 small ones delayed everybody (§5.5b, §9, §11). `mintedBelow + 256`, `T`, the view, the certificates, Token's windows and every record count are unchanged. The watchdog compares an evicted, unarchived mint by its order or from Mint's history, and does not judge I1 while unseen applied mints exceed what it can take off (§5.5b, §7.5) |
 | 9.19 | 2026-12-25 | Speed and holders (owner, 2026-12-25). **Batches** (§5.4): `relayMany` in Token (`MintOrder`), Custody (`Burn`) and Exchange (`ExchangeCredit`), `mintMany` and `reportMany` in Mint: up to 16 certificates in one call, each signed as before, one answer for each. No certificate, threshold, window or channel changes. New getters `getCertsDone` (Token, Mint, Custody, Exchange) and `getMintsFrom` (Mint). **Parking** (§5.5.2): near `HOLDER_CAP` Token moves the 256 smallest balances below 1 csUSDC into a Merkle root; `unpark` gives them back; `getParked`, `getParkedInfo`; `getAccounts` gains `parked`, and I5 with it. **Relayer** (§7.5, §7.10): the money lane and its gate, turns by groups of 16 ids, every collected signature sent with a mint, fixed turns for `deliverCs`. Limits in §3.3 items 42 to 44 **Vault queue** (owner, §6.3, §7.10): the relayers pay it by themselves, beside the claim page's button; the vault does not refund that gas. `maxRefundPerTx` is 1 POL at launch, was 0.5 (§11). |
 | 9.18 | 2026-12-25 | Second full review, contracts and vault. **Vault** (§6): nothing in the queue is set aside while USDC refuses every transfer of the vault (`TokenRefusesAll`); small claims go on during a pause whatever waits in the queue; a `kind 1` target gets 1,000,000 gas. **Exchange** (§5.7): undeliverable claims give way from 768 on; purchases use at most 150,000 of the daily window of 200,000, the rest is for conversions; `register()`. **Token**: `register()` runs the lazy work; a second migration is skipped. **Rewards** (§5.9.4): an epoch is split with the `ownerShare` in force when it ended; what the payees do not get (below the floor, or no `Payees` list) returns to the pot, not to the operator (to be confirmed by the owner). **Bonds**: every lowering of `bondAmount` starts its 30 days anew; a whole bond paid at once finds a place. **Registry**: a `Slashed` applies in every status. Limits stated in §3.3 items 40 to 42 |
@@ -2108,7 +2109,8 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
 - CS leave through `deliverCs(wallet)` and `claimCs()` as revision 8 §5.6, always to the claim's own wallet,
   with the built full-claim-table rules, plus (N8, P4, R4): a claim is **untouched** while nothing was credited to
   it and no delivery succeeded since its last change; relayers deliver **every** claim untouched for 30 days, up
-  to 16 per cycle, oldest first ([§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
+  to 16 per cycle, oldest first, and from 512 claims up younger ones too, until the table is below 512
+  (revision 9.21, [§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
   **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room for a new one; **Exchange's CS dust joins the next
   epoch's reward pot** at each roll (I4 holds throughout: dust and pots are CS liabilities of Exchange); (Task 8b: at most 1,024 claims; a claim of at least 0.001 CS is never
   dropped or displaced; the smallest claim below 0.001 CS may go to the dust to make room; else `limit`
@@ -3031,7 +3033,7 @@ first), so a restart never repeats an action with different data.
   still in Bonds, where a majority can still slash it ([§3.3](#33-what-is-not-protected) item 38).
 - **Unlocked members**: a member of Bonds' copy whose bond is inert is listed `unbonded` (revision 9.7) and pauses.
 - **Genesis**: the ten contracts answer the same `getGenesis()` hash.
-- **Applied against issued** (revision 9.21; `applied-differs`, critical): no target applied what its source never
+- **Applied against issued** (revision 9.23; `applied-differs`, critical): no target applied what its source never
   issued. On `mintOrders` (Mint → Token), `credits` (Token → Exchange) and `payouts` (Rewards → Exchange) the source's
   end of the channel ([§7.11](#711-channel-checksums)), less the terms of the records issued and not yet applied, is
   the target's: `expected = source.acc − Σ term(issued, not applied) = target.acc` (mod 2^256). The target's end is
@@ -3136,7 +3138,16 @@ its snapshot has); then the vault values at the finalized block with the greates
 submitter account (D13). Tally counts the digests ([§5.9.2](#592-tally)).
 
 In the same loop each relayer calls `deliverCs` on Exchange for **every** claim untouched for 30 days, up to 16
-per cycle, oldest first (P4, R4), and submits every signed vault update that has reached its signatures and is not
+per cycle, oldest first (P4, R4). **Early delivery** (revision 9.21): a buy or a conversion opens a claim only while the
+table holds fewer than 768, so from 512 claims up relayers also deliver claims younger than 30 days, oldest first and
+within the same 16, until the table is below 512 again. A claim credited or partly delivered less than 10 minutes ago is
+left to its owner, who may be collecting it, except from 700 claims up. A depositor's claim goes first, by its own turn.
+The turns are those of `deliverCs` (§7.10), by the wallet and the time the claim is untouched since, and the claim is
+read again before it is sent. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day) and, while the
+table holds 512 or more, goes after those never tried, so that claims nobody can deliver hold nobody's place. Each
+delivery costs the relayer that sends it about 0.02 CS.
+
+In the same loop each relayer submits every signed vault update that has reached its signatures and is not
 applied yet, after a random delay of 0–120 s; the gas pool refunds the first submitter (D13). It also
 triggers Token's hourly buyback slice early in each hour (any call to Token does it) and `closeAccounting`
 after each epoch end.
@@ -3407,7 +3418,7 @@ submitter accounts, beside the button of the claim page. The gas is the relayer'
 carries records from one contract (or from Polygon) to another keeps an **accumulator at each end**, so that a
 withheld, extra or altered record shows as a difference between the source and a target. The checksums are an
 **alarm, never a gate**: no contract refuses, delays or changes a call because of a channel accumulator. Relayers
-neither withhold a signature or a submission because of one, with one exception (revision 9.21): on `mintOrders`,
+neither withhold a signature or a submission because of one, with one exception (revision 9.23): on `mintOrders`,
 `credits` and `payouts` the watchdog judges the two ends against each other once the records on their way are taken
 off, and a difference is a failure that pauses ([§7.5](#75-watchdog-every-cycle), `applied-differs`). A lag or a
 missing record is never one.
@@ -3831,7 +3842,7 @@ false alarm never locks users out.
 | Peers' HTTPS endpoints unreachable | Signatures posted on chain with Registry's `post` |
 | A majority certifies a `Burn` that differs from Token's request | Watchdog pause (I1, I3); an invented withdrawal, or one user's withdrawal destroyed, reimbursable from the reserve by its Token request ([§3.3](#33-what-is-not-protected) item 18) |
 | 512 burns, credits or debits in a minute (C1, N2) | Accepted; older records leave the source and stay in the relayers' archives and the call history, certified after a replay; nothing is lost and nobody is refused |
-| Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim untouched for 30 days (up to 16 per cycle); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
+| Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim untouched for 30 days, and from 512 claims up younger ones, so buys and conversions keep finding room below 768 (up to 16 per cycle and relayer; claims that arrive faster than they go wait); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
 | A bug leaves a shortfall (N3, P3) | The debit range is refused and the channel stops; Token paused by the watchdog; the channel resumes when the bug is repaired or after a `voidShortfall` decision (at least 21 days; Token must be unpaused for it to apply, item 28), once the bug and the owed amounts are published |
 | A stranger links a first-wave Bonds and relays `FalseClaim`s or a `SignerSet` adding honest node wallets (review C-1) | Refused or without effect: every bond but the bonds of the keys that signed the stranger's genesis is inert until its owner locks it, a founder that its set 0 names included (review N-1); owners withdraw; Bonds is redeployed |
 | `block` reaches Token before Mint with mint orders pending (review C-2) | Each order is credited in full to its `to` when it reaches Token |
@@ -3948,7 +3959,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     certificate signed and not yet applied), every target end of a channel has the same `count` and `acc` as
     its source end (for `mints`, as the accumulator over the finalized deposits), that is, it received the same
     set of records. No contract refuses anything because of it. A breach is published and investigated; the watchdog
-    does not pause because of it, except (revision 9.21) a target of `mintOrders`, `credits` or `payouts` that applied
+    does not pause because of it, except (revision 9.23) a target of `mintOrders`, `credits` or `payouts` that applied
     a record its source never issued, which fails `applied-differs` ([§7.5](#75-watchdog-every-cycle)), in a settled
     bridge or not.
 30. **Bonds, end of life** (Q2-B, revision 9.5; in Bonds since 9.6): while blocked, the bond of a node wallet that was a
@@ -4062,7 +4073,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | only after a bug: the debit range is refused and counted, the channel stops until `EXCHANGE` covers it or `voidShortfall` (two thirds, 7 days; ≤ 64 debit ids) voids the named debits (C1, N3, P3; revision 9.6) | code | — |
-| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
+| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first, and from 512 claims up younger ones (not within 10 minutes of their last change below 700) until the table is below 512 (revision 9.21); a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
 | Channel checksums | one counter and order-independent accumulator per channel end; alarm when the accumulators differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate in a contract; a failure of the watchdog only for a record applied and never issued on `mintOrders`, `credits`, `payouts` ([§7.11](#711-channel-checksums)) | code / relayer software | — |
 | `slashUnbound` grace | 7 days after Bonds applied the set (N5) | code | — |
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |
@@ -4179,7 +4190,7 @@ fork), with faults. Revision 8's scenarios stay, with these added:
 | `VoteOutcome` passed signed by `T` < majority (H4, N ≥ 14) | Refused; the applicant is not activated |
 | `Slashed` without a slash in Bonds (H5) | The bond is released as on `Exiting`, after its `BondClear` |
 | `T` relayers certify a false `ExchangeDebits` | Bounded by the `EXCHANGE` balance; the watchdog sees I23 break and pauses |
-| A majority certifies a false `ExchangeCredit` (H2, P3) | Refused above the caps; within them asks are bought; its debits are void in Token, no shortfall; I23 holds. The relayers fail `applied-differs` and pause; the debits are applied after the operators accept that difference and unpause (9.21) |
+| A majority certifies a false `ExchangeCredit` (H2, P3) | Refused above the caps; within them asks are bought; its debits are void in Token, no shortfall; I23 holds. The relayers fail `applied-differs` and pause; the debits are applied after the operators accept that difference and unpause (9.23) |
 | A relayer exits, applies again with a new record and rotates 16 times in each life (P1) | Bonds counts keys per bond record like Registry; every `Bind` binds; `slashUnbound` never applies |
 | 1,000 `toExchange(1)` in a minute (P2, R1) | Each pays at least 0.05 csUSDC to the fund; a wallet stops at 8 open credits; from 768 open credits only wallets with none open are served; at 1,024 `toExchange` answers `limit`, mints skip the conversion |
 | A stranger sends its own `Genesis` to a second-wave contract (H6) | Refused (`SET0_HASH`) |
@@ -4733,7 +4744,7 @@ taken by this plan" and "Cross-plan interfaces" sections of `docs/superpowers/pl
 | A counter and an order-independent accumulator `acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256` at the source and at each target of every channel; the target adds on first receipt, also a record it counts without applying (controller ruling, fix round 1, replacing the ordered chain of plan Decision 18) | §5.2, §7.11 (accumulator, first receipt per kind of channel, the channel table with key texts, the ends per contract) |
 | `getChannels()` in every contract, `{"channel","role","counter","acc"}` (Custody as `\|` text) | §5.2, §7.11 |
 | The channel words in each hourly snapshot; the digest over all seven contracts | §7.6 |
-| An alarm, never a gate; a reorder never alarms; relayers relay every change of a superseding channel and re-send what a target lacks. Narrowed by the owner, 2026-12-26 (revision 9.21): on `mintOrders`, `credits` and `payouts` a record applied and never issued is a failure of the relayers' watchdog | §5.2, §7.5, §7.11, I29 |
+| An alarm, never a gate; a reorder never alarms; relayers relay every change of a superseding channel and re-send what a target lacks. Narrowed by the owner, 2026-12-26 (revision 9.23): on `mintOrders`, `credits` and `payouts` a record applied and never issued is a failure of the relayers' watchdog | §5.2, §7.5, §7.11, I29 |
 | Cost: about 32 B of state per channel end, under 1 KB of code per contract | §5.11, §5.15 |
 
 **Owner decisions of 2026-12-11 after the Task 6b size spike** (`.superpowers/sdd/2026-12-11-credits-split/task-6b-report.md`,

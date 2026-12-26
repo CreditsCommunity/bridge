@@ -106,7 +106,8 @@ func (b *limitBody) Read(p []byte) (int, error) {
 func stateGone(text string) bool {
 	text = strings.ToLower(text)
 	return strings.Contains(text, "missing trie node") || strings.Contains(text, "pruned") ||
-		strings.Contains(text, "historical state") || strings.Contains(text, "due to pruning")
+		strings.Contains(text, "historical state") || strings.Contains(text, "due to pruning") ||
+		strings.Contains(text, "blockoutofrange")
 }
 
 // clean replaces err by one that carries nothing the client library or the

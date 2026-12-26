@@ -84,6 +84,10 @@ on:
         description: In the load and stress suites, an executor of its own for each relayer's reads
         type: boolean
         default: false
+      e2e_fresh_executor:
+        description: In the stress suites on the simulated chains, a fresh executor per wave
+        type: boolean
+        default: false
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -92,7 +96,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.e2e_fresh_executor }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
   cancel-in-progress: true
 
 permissions:
@@ -859,6 +863,7 @@ jobs:
       E2E_STRESS: ${{ inputs.e2e_stress_args }}
       E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
       E2E_READERS: ${{ inputs.e2e_readers && '1' || '' }}
+      E2E_FRESH_EXECUTOR: ${{ inputs.e2e_fresh_executor && '1' || '' }}
       E2E_RELAYER_METER: '10'
     steps:
       - uses: actions/checkout@v4

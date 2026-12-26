@@ -264,7 +264,17 @@ type Pipeline struct {
 	// reads are the values the running SubmitStep read for ready; nil outside a step.
 	reads map[string]keptRead
 	// ahead is what a pass of the running SubmitStep has still to look at, the one in hand first.
-	ahead       []pair
+	ahead []pair
+	// perCall is the most entries of a batch call (tests of the single calls set 1).
+	perCall int
+	// groups are the turns taken by groups of ids (groupDue), step the number of the SubmitStep.
+	groups map[groupKey]*groupTurn
+	step   uint64
+	// chain: a batch of burns ends at next - 1, so that next may join it though Custody has not taken those before.
+	chain struct {
+		on   bool
+		next uint64
+	}
 	resume      pair
 	resumeFront pair // the same among the superseding ones, read before the rest
 	behindSince int64
@@ -278,7 +288,7 @@ func New(d Deps) *Pipeline {
 	}
 	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, missed: map[cert.Type]int64{}, latest: map[string]uint64{},
 		decided:      map[string]cert.Fact{},
-		unconfigured: map[id]bool{}, down: map[common.Address]int64{},
+		unconfigured: map[id]bool{}, down: map[common.Address]int64{}, groups: map[groupKey]*groupTurn{}, perCall: batchEntries,
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
 

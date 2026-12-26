@@ -517,8 +517,11 @@ func TestSixtyFourRelayers(t *testing.T) {
 		}}
 		return ten
 	}
-	n.run()
-	n.submit()
+	// from distance 4 on a turn has a random part, drawn when an id can be taken
+	for range 4 {
+		n.submit()
+		r.w.Advance(2 * time.Minute)
+	}
 	if r.nextWithdrawal() != 3 {
 		t.Fatal(r.nextWithdrawal())
 	}
@@ -598,5 +601,60 @@ func TestBatchNotSent(t *testing.T) {
 	n.submit()
 	if r.nextWithdrawal() != 3 {
 		t.Fatal(r.nextWithdrawal())
+	}
+}
+
+// An answer with fewer lines than entries says nothing about any of them: the outcome is unknown.
+func TestShortAnswerOfABatch(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 3, 0)
+	r.signAll(burnItems(r.burns(3))...)
+	n := r.nodes[0]
+	n.hookBurns(func(_ context.Context, _ cert.Type, list []cert.Signed,
+		_ func() ([]contracts.EntryAnswer, error)) ([]contracts.EntryAnswer, error) {
+		for _, x := range list {
+			if rec := n.state(cert.Burn, x.Fact.Key(), cert.TargetCustody); rec.State != store.RelaySent {
+				t.Errorf("%s not stored before the call: %+v", x.Fact.Key(), rec)
+			}
+		}
+		return []contracts.EntryAnswer{{Word: "applied"}}, nil
+	})
+	n.submit()
+	for i := range 3 {
+		if rec := n.state(cert.Burn, strconv.Itoa(i), cert.TargetCustody); rec.State != store.RelaySent ||
+			rec.Answer != "unknown" {
+			t.Fatalf("%d: %+v", i, rec)
+		}
+	}
+}
+
+// A group has one turn: what gets its signatures while the turn runs goes with the rest when it comes.
+func TestALaterCertificateSharesTheTurnOfItsGroup(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 5, 0)
+	r.turns(15 * time.Second)
+	members := make([]cert.Member, 5)
+	for i, id := range r.w.Identities {
+		members[i] = cert.Member{Signer: id.Signer.Address()}
+	}
+	var second *node
+	for i, m := range members {
+		if pipeline.Distance(members, m.Signer, cert.MintOrder, "0", cert.TargetToken, 0) == 1 {
+			second = r.nodes[i]
+		}
+	}
+	f := orders(t, 7, -1)
+	r.signAll(orderItems(f[:6])...)
+	second.submit()
+	r.w.Advance(10 * time.Second)
+	r.signAll(orderItems(f[6:])...)
+	second.submit()
+	if r.sent(cert.TargetToken, cert.MintOrder) != 0 {
+		t.Fatal("not in turn")
+	}
+	r.w.Advance(5 * time.Second)
+	second.submit()
+	if n := r.sent(cert.TargetToken, cert.MintOrder); n != 1 || !r.w.Credited(6) {
+		t.Fatal(n, "the group goes in one call")
 	}
 }

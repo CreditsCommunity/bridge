@@ -109,6 +109,7 @@ func TestReadyCertificatesGoTogether(t *testing.T) {
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
 	m := trace(n, 8)
+	n.single = true // the calls counted are those of single certificates
 	n.build()
 	facts := r.mints(20)
 	n.submit()
@@ -127,6 +128,7 @@ func TestOneFailureDoesNotTouchTheOthers(t *testing.T) {
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
 	m := trace(n, 8)
+	n.single = true
 	m.outcome = func(key string) error {
 		switch key {
 		case "3":
@@ -167,6 +169,7 @@ func TestStrictChannelsGoOneByOne(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
+	n.single = true
 	var mu sync.Mutex
 	var keys []string
 	var now, peak int
@@ -321,7 +324,7 @@ func TestTurnsDifferByKey(t *testing.T) {
 	}
 	firsts := map[int]bool{}
 	for k := range 40 {
-		key := strconv.Itoa(k)
+		key := strconv.Itoa(16 * k) // the ids of a group share their turns
 		var seen []int
 		for i, m := range members {
 			d := pipeline.Distance(members, m.Signer, cert.Mint, key, cert.TargetMint, 0)
@@ -370,6 +373,7 @@ func TestMaxInFlightOneIsTheOldOrder(t *testing.T) {
 		return nil
 	}
 	m.full = nil
+	n.single = true
 	n.build()
 	r.mints(5)
 	burns := r.burns(2)

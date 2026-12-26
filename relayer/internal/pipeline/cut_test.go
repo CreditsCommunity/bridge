@@ -9,6 +9,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -23,7 +24,7 @@ func longest(t *testing.T, n int) (out []cert.Fact) {
 	}
 	const most = 1<<62 - 1
 	for i := range n {
-		f, err := cert.NewMint(uint64(most-i), to, units.CsUSDC(most), units.Price(most), to)
+		f, err := cert.NewMint(uint64(most-1000+i), to, units.CsUSDC(most), cert.ClampMaxPrice(most), to)
 		must(t, err)
 		out = append(out, f)
 	}
@@ -87,7 +88,7 @@ func TestLargestTransaction(t *testing.T) {
 	}
 	text, err := contracts.BatchEntries(cert.Mint, calls[0])
 	must(t, err)
-	data, err := credits.SerializeInvocation(&general.SmartContractInvocation{Method: "reportMany",
+	data, err := credits.SerializeInvocation(&api.SmartContractInvocation{Method: "reportMany",
 		Params: []*general.Variant{credits.VString(text)}})
 	must(t, err)
 	// the rest of a transaction (ids, addresses, amount, fee, signature) is below 200 bytes; a kilobyte is allowed

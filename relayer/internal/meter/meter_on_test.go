@@ -45,3 +45,35 @@ func TestNothingIsMeasuredUnlessAsked(t *testing.T) {
 		t.Error("marked")
 	}
 }
+
+// A moment is written at once, with its time to the millisecond or finer; First writes a name and id once only.
+func TestMomentsAreWrittenWhenTheyHappen(t *testing.T) {
+	on = true
+	var out bytes.Buffer
+	events.mu.Lock()
+	events.out = &out
+	events.mu.Unlock()
+	defer func() {
+		on = false
+		events.mu.Lock()
+		events.out, events.seen = nil, nil
+		events.mu.Unlock()
+	}()
+	Event("sent", "7", 120)
+	Event("sent", "7", 121)
+	First("quorum", "7", 120)
+	First("quorum", "7", 130)
+	First("quorum", "8", 120)
+	got := out.String()
+	for want, n := range map[string]int{`"kind":"event","name":"sent","id":"7"`: 2,
+		`"name":"quorum","id":"7","at":120`: 1, `"name":"quorum","id":"7","at":130`: 0, `"name":"quorum","id":"8"`: 1} {
+		if strings.Count(got, want) != n {
+			t.Errorf("%s: not %d times in\n%s", want, n, got)
+		}
+	}
+	on = false
+	out.Reset()
+	if Event("sent", "9", 1); out.Len() != 0 {
+		t.Error("written while off")
+	}
+}

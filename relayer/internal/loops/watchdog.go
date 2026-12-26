@@ -254,6 +254,9 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "bonds", atOnce: true, run: r.checkBondsHealth},
 		{name: "signed-burn-removed", run: r.checkSigned},
 		{name: "copies", run: r.checkCopies},
+		{name: "spurious", atOnce: true, run: r.checkSpurious},
+		// Everything above enters what a step or the gate reads of the run; below is only said, and runs once that
+		// result is out (WatchdogStep)
 		{name: "records", alarmOnly: true, run: r.checkRecords},
 		{name: "channels", alarmOnly: true, run: r.checkChannels},
 		{name: "flags", alarmOnly: true, run: r.checkFlags},
@@ -263,7 +266,6 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "own-bond", alarmOnly: true, run: r.checkOwnBond},
 		{name: "budgets", alarmOnly: true, run: r.checkBudgets},
 		{name: "held-views", alarmOnly: true, run: r.checkHeldViews},
-		{name: "spurious", atOnce: true, run: r.checkSpurious},
 	}
 }
 
@@ -325,12 +327,17 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 	return r
 }
 
-// run runs every check; failed is called with each check's failures at once. The error says the run was not complete.
-func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Failure, incomplete error) {
+// part are the checks that only alarm, or all the others.
+func (r *wdRun) part(alarmOnly bool) []wdCheck {
+	return slices.DeleteFunc(r.checks(), func(c wdCheck) bool { return c.alarmOnly != alarmOnly })
+}
+
+// run runs checks in their order; failed is called with each check's failures at once. The error says the run was not complete.
+func (r *wdRun) run(ctx context.Context, checks []wdCheck,
+	failed func([]Failure) error) (all []Failure, incomplete error) {
 	e := r.e
 	errs := slices.Clone(r.broken)
-	r.waits = nil
-	for _, c := range r.checks() {
+	for _, c := range checks {
 		var found []Failure
 		var err error
 		now := e.Clock.Now().UnixMilli()
@@ -389,6 +396,11 @@ func (r *wdRun) guarded(ctx context.Context, c wdCheck) (found []Failure, err er
 			found, err = nil, fmt.Errorf("loops: watchdog: panic: %v", p)
 		}
 	}()
+	if r.e.checkHook != nil {
+		if handled, found, err := r.e.checkHook(c.name); handled {
+			return found, err
+		}
+	}
 	return c.run(ctx)
 }
 
@@ -553,7 +565,7 @@ func (r *wdRun) polygon(ctx context.Context) (uint64, error) {
 func RunWatchdog(ctx context.Context, e *Env) ([]Failure, error) {
 	e.guard = guard{}
 	r := e.newRun(ctx)
-	all, incomplete := r.run(ctx, nil)
+	all, incomplete := r.run(ctx, r.checks(), nil)
 	return all, errors.Join(incomplete, r.save())
 }
 
@@ -562,7 +574,8 @@ func Failing(e *Env) []string { return slices.Clone(e.guard.failing) }
 
 // WatchdogStep runs the watchdog, pauses for each failure as it is found, sets WatchdogOK and Invariant, publishes
 // the evidence and the status. The cycle runs it right after Refresh. WatchdogOK is true only after a complete run
-// without a failure.
+// without a failure. The checks that only alarm run last: e.OnJudged, when set, is called between, when all that a
+// step or the gate reads of the run is set and kept; none of it changes after.
 func WatchdogStep(ctx context.Context, e *Env) error {
 	e.WatchdogOK, e.Invariant, e.guard = false, InvariantUnknown, guard{}
 	r := e.newRun(ctx)
@@ -572,7 +585,7 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	var errs []error
 	// one pause a cycle: again only when a later failure is critical and none before it was
 	paused, critical := false, false
-	found, incomplete := r.run(ctx, func(f []Failure) error {
+	found, incomplete := r.run(ctx, r.part(false), func(f []Failure) error {
 		if e.OnFailure != nil {
 			e.OnFailure()
 		}
@@ -591,12 +604,6 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		return errors.Join(err, r.evidence(f))
 	})
 	e.Invariant = r.invariant
-	// no failure of the bridge's: said, not paused for, and read after the checks and their pauses
-	look, done := e.OwnTime(ctx, admittedLook)
-	if admitted := e.BuildAdmitted(look); admitted != nil && !*admitted {
-		e.alarm(AlarmVersionUnadmitted, "running", e.Version)
-	}
-	done()
 	failing := len(found) > 0
 	for _, f := range found {
 		e.guard.failing = append(e.guard.failing, f.Check)
@@ -636,6 +643,21 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		errs = append(errs, err)
 	}
 	if err := r.noteIncidents(); err != nil {
+		errs = append(errs, err)
+	}
+	if e.OnJudged != nil {
+		e.OnJudged()
+	}
+	// what only alarms: no failure, nothing that a step or the gate reads
+	r.run(ctx, r.part(true), nil)
+	// no failure of the bridge's: said, not paused for
+	look, done := e.OwnTime(ctx, admittedLook)
+	if admitted := e.BuildAdmitted(look); admitted != nil && !*admitted {
+		e.alarm(AlarmVersionUnadmitted, "running", e.Version)
+	}
+	done()
+	// what those checks keep; the ledger is none of theirs
+	if err := e.saveReport(watchdogReport, r.s); err != nil {
 		errs = append(errs, err)
 	}
 	if err := r.status(ctx, failing, incomplete == nil); err != nil {

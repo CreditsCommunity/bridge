@@ -84,6 +84,27 @@ type PauseWatch struct {
 func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.look(ctx, src)
+}
+
+// Warm reads the pause if none has been read yet, ahead of the first question, which then pays nothing. A failure
+// leaves the watch as it was: that question reads as it would have.
+func (w *PauseWatch) Warm(ctx context.Context, src PauseSource) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state != nil {
+		return nil
+	}
+	failures, retryAtMs, failedFor, failure, owed := w.failures, w.retryAtMs, maps.Clone(w.failedFor), w.failure, w.owed
+	_, err := w.look(ctx, src)
+	if err != nil {
+		w.failures, w.retryAtMs, w.failedFor, w.failure, w.owed = failures, retryAtMs, failedFor, failure, owed
+	}
+	return err
+}
+
+// look is State, with the watch held.
+func (w *PauseWatch) look(ctx context.Context, src PauseSource) (PauseState, error) {
 	wallets, err := src.Members(ctx)
 	if err != nil {
 		return PauseState{}, err

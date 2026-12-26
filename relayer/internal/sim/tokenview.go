@@ -21,6 +21,8 @@ import (
 type tokenView struct {
 	contractView
 	watch contracts.PauseWatch
+	// pauseReads counts the paid reads of the pause made through this view
+	pauseReads int
 }
 
 var _ contracts.Token = (*tokenView)(nil)
@@ -144,7 +146,14 @@ func (v *tokenView) Flag(_ context.Context, node [32]byte, reason uint8) (out co
 
 // Pause follows Token's history with the adapter's own rule (contracts.PauseWatch).
 func (v *tokenView) Pause(ctx context.Context) (contracts.PauseState, error) {
-	return v.watch.State(ctx, contracts.PauseSource{
+	return v.watch.State(ctx, v.pauseSource())
+}
+
+// WarmPause reads the pause if this reader has read none (contracts.PauseWatch.Warm).
+func (v *tokenView) WarmPause(ctx context.Context) error { return v.watch.Warm(ctx, v.pauseSource()) }
+
+func (v *tokenView) pauseSource() contracts.PauseSource {
+	return contracts.PauseSource{
 		Address: v.w.Address(cert.TargetToken),
 		History: v.w.Chain(),
 		Members: func(ctx context.Context) ([][32]byte, error) {
@@ -160,10 +169,11 @@ func (v *tokenView) Pause(ctx context.Context) (contracts.PauseState, error) {
 			if err := v.timed("getPause", true); err != nil {
 				return contracts.PauseState{}, err
 			}
+			v.pauseReads++
 			return v.w.token().pauseState(v.w.headTimeMs()), nil
 		},
 		Now: v.Time,
-	})
+	}
 }
 
 func (v *tokenView) PauseCall(_ context.Context, reason string) error {
@@ -259,4 +269,14 @@ func (v *tokenView) Accounts(context.Context) (out contracts.Accounts, err error
 			Parked: units.CsUSDC(t.parked)}
 	})
 	return out, nil
+}
+
+// OwnToken is a reader of Token of its own, as a second adapter of identity i is: it has read nothing. reads counts
+// its paid reads of the pause.
+func (w *World) OwnToken(i int) (token contracts.Token, reads func() int) {
+	v := &tokenView{contractView: contractView{w, i, cert.TargetToken}}
+	return v, func() int {
+		defer v.lock()()
+		return v.pauseReads
+	}
 }

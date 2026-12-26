@@ -1,6 +1,7 @@
 package contracts
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -230,4 +231,39 @@ func TestReportMintSigsAnswers(t *testing.T) {
 			t.Fatal(bad, err)
 		}
 	}
+}
+
+// The reading ahead of the first question pays the one read that question would have paid; one that fails leaves the
+// reader as it was: the question after it reads at once.
+func TestWarmPause(t *testing.T) {
+	p, token, _ := newPauseStub(t)
+	w := token.(interface{ WarmPause(context.Context) error })
+	p.set("not a pause")
+	if err := w.WarmPause(ctx); err == nil || p.timedReads() != 1 {
+		t.Fatal("a read that fails:", p.timedReads(), err)
+	}
+	p.set("0|0|-1|-1|-1|-1")
+	wantPause(t, p, token, 2, 0)
+
+	p, token, _ = newPauseStub(t)
+	w = token.(interface{ WarmPause(context.Context) error })
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(w.WarmPause(ctx))
+	if p.timedReads() != 1 {
+		t.Fatal("reads", p.timedReads())
+	}
+	wantPause(t, p, token, 1, 0)
+	// with the pause read, what the history then shows is left to the question itself
+	p.add("pause", p.member, api.SmartOperationState_SOS_Success)
+	p.pausedBy(p.member)
+	must(w.WarmPause(ctx))
+	if p.timedReads() != 1 {
+		t.Fatal("read again", p.timedReads())
+	}
+	wantPause(t, p, token, 2, 1)
 }

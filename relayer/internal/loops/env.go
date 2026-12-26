@@ -205,6 +205,11 @@ type Env struct {
 	Waits []Wait
 	// OnFailure, when set, runs when the watchdog finds its first failure, before anything else is done about it.
 	OnFailure func()
+	// OnJudged, when set, runs in a run of the watchdog once every check that enters its result has run and what it
+	// found is kept and saved; the checks that only alarm follow.
+	OnJudged func()
+	// checkHook, when set, answers for a check of the watchdog (tests).
+	checkHook func(name string) (handled bool, found []Failure, err error)
 	// Verdict, when set, is whether the watchdog of the present cycle passed: for a step that runs on long after
 	// the cycle that started it (review G5 M-4).
 	Verdict func() bool

@@ -414,3 +414,147 @@ func TestI1NotJudgeableIsNotHolding(t *testing.T) {
 		t.Fatal(e.L.Invariant, e.L.WatchdogOK, e.L.Alarms)
 	}
 }
+
+// flakyOrder fails the reads of the order of id, the first fails times.
+type flakyOrder struct {
+	wdMint
+	id    uint64
+	fails *int
+}
+
+func (f flakyOrder) Order(ctx context.Context, id uint64) (contracts.OrderRecord, bool, error) {
+	if id == f.id && *f.fails > 0 {
+		*f.fails--
+		return contracts.OrderRecord{}, false, errors.New("the node does not answer")
+	}
+	return f.wdMint.Order(ctx, id)
+}
+
+// A mint of before the ledger whose order Mint still holds is tried again when it could not be compared: only an order
+// Mint says it does not hold leaves it unverified.
+func TestOldEvictedMintIsTriedAgain(t *testing.T) {
+	old := func(t *testing.T) (*cluster, *env, uint64) {
+		c := newCluster(t, 3)
+		c.jump(t, time.Hour)
+		c.view(t, cert.VaultValues{}, c.W.Mint(0))
+		victim := c.W.Deposit(user(1), 1000*usd, 0)
+		c.finalize()
+		c.redirect(t, victim, 256)
+		return c, c.Envs[2], victim
+	}
+	ends := func(t *testing.T, c *cluster, e *env) {
+		if w := c.honest(t, e, 6); !w.seen["FAILURE mint-hash"] || e.L.WatchdogOK {
+			t.Fatal("the redirected credit is no failure:", w.seen, w.err)
+		}
+	}
+	t.Run("the order is not read", func(t *testing.T) {
+		t.Parallel()
+		c, e, victim := old(t)
+		fails := 1
+		e.L.Ten.Mint = flakyOrder{e.L.Ten.Mint.(wdMint), victim, &fails}
+		ends(t, c, e)
+		if fails != 0 {
+			t.Fatal("the order was not read")
+		}
+	})
+	t.Run("the deposit is not kept yet", func(t *testing.T) {
+		t.Parallel()
+		c, e, _ := old(t)
+		c.jump(t, 20*time.Second)
+		must(t, e.L.Refresh(ctx))
+		// the mints are archived past it
+		must(t, e.Store.SetCursor("nextMintToReport", 1))
+		if _, err := loops.RunWatchdog(ctx, e.L); err == nil {
+			t.Fatal("complete without the deposit")
+		}
+		ends(t, c, e)
+	})
+}
+
+// behindAt is a source whose finalized block is not after the node time at, when that is set.
+type behindAt struct {
+	evm.Source
+	at *int64
+}
+
+func (s behindAt) FinalizedHeader(ctx context.Context) (*types.Header, error) {
+	h, err := s.Source.FinalizedHeader(ctx)
+	for err == nil && *s.at != 0 && int64(h.Time)*1000 > *s.at {
+		h, err = s.Source.HeaderByNumber(ctx, new(big.Int).Sub(h.Number, big.NewInt(1)))
+	}
+	return h, err
+}
+
+// lagCase is relayer 2 with a second source behind, and the credit of n deposits by the signers: mints, and of the
+// first applied of them the order.
+func lagCase(t *testing.T) (c *cluster, e *env, at *int64, credit func(n, applied int), run func()) {
+	t.Helper()
+	c, e = started(t)
+	at = new(int64)
+	m, err := evm.NewMulti([]evm.Source{c.W.Source(0), behindAt{c.W.Source(1), at}})
+	must(t, err)
+	e.L.Polygon = m
+	history := &orderHistory{orders: map[uint64]contracts.OrderRecord{}}
+	e.L.Records = history
+	credit = func(n, applied int) {
+		ids := c.deposited(n)
+		var held []contracts.OrderRecord
+		for from := 0; from < n; from += 16 {
+			part := ids[from:min(from+16, n)]
+			orders := c.mintAll(t, c.mintSigned(part, 0, 1), part)
+			maps.Copy(history.orders, orders)
+			for _, id := range part {
+				if len(held) < applied {
+					held = append(held, orders[id])
+				}
+			}
+			// Token takes them near its watermark
+			if len(held) > from {
+				c.relayOrders(t, held[from:], 0, 1)
+			}
+		}
+	}
+	run = func() {
+		c.jump(t, 20*time.Second)
+		must(t, e.L.Refresh(ctx))
+		must(t, loops.DepositStep(ctx, e.L))
+		must(t, loops.ReportMintStep(ctx, e.L))
+		found, _ := loops.RunWatchdog(ctx, e.L)
+		for _, f := range found {
+			if f.Critical {
+				t.Fatal("an honest watchdog fails critically: ", f.Check, f.Details)
+			}
+		}
+	}
+	return c, e, at, credit, run
+}
+
+// Token applied mints of deposits the source does not show, and Mint has already evicted their orders.
+func TestLaggingSourceWithTheOrdersGone(t *testing.T) {
+	t.Parallel()
+	c, _, at, credit, run := lagCase(t)
+	*at = c.W.NowMs()
+	credit(1100, 1000)
+	for range 5 {
+		run()
+	}
+}
+
+// The lists still hold the first burst when the source has passed it and a second one is unseen.
+func TestLaggingSourceWithTheListsFull(t *testing.T) {
+	t.Parallel()
+	c, _, at, credit, run := lagCase(t)
+	*at = c.W.NowMs()
+	credit(1040, 1040)
+	for range 5 {
+		run()
+	}
+	c.jump(t, time.Minute)
+	past := c.W.NowMs()
+	c.jump(t, time.Minute)
+	credit(100, 100)
+	*at = past
+	for range 3 {
+		run()
+	}
+}

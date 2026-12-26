@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
@@ -348,5 +352,40 @@ func TestRefusedReadReplacesAKeptBlockThatIsGone(t *testing.T) {
 	if k := e.keptHoursOf(t)[strconv.FormatUint(hour, 10)]; k == nil || k["unread"] != true ||
 		!e.alarm(loops.AlarmVaultHourChanged) || !e.alarm(loops.AlarmVaultHourUnread) {
 		t.Fatal(k, e.L.Alarms)
+	}
+}
+
+type countedHeaders struct {
+	evm.Source
+	n *atomic.Int64
+}
+
+func (s countedHeaders) HeaderByNumber(ctx context.Context, n *big.Int) (*types.Header, error) {
+	s.n.Add(1)
+	return s.Source.HeaderByNumber(ctx, n)
+}
+
+// An hour that began before the vault was deployed has nothing to keep: the step looks for its block once.
+func TestHourBeforeTheVaultIsLookedForOnce(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	c.atOffset(t, 30*time.Second)
+	n := &atomic.Int64{}
+	polygon, err := evm.NewMulti([]evm.Source{countedHeaders{e.W.Source(0), n}, countedHeaders{e.W.Source(1), n}})
+	must(t, err)
+	e.L.Polygon = polygon
+	e.refresh(t)
+	e.L.Cfg.Polygon.VaultDeployBlock = e.L.Finalized.Number.Uint64() + 1
+	must(t, loops.VaultHourStep(ctx, e.L))
+	if n.Load() == 0 {
+		t.Fatal("not looked for")
+	}
+	n.Store(0)
+	e.refresh(t)
+	n.Store(0)
+	must(t, loops.VaultHourStep(ctx, e.L))
+	if got := n.Load(); got != 0 {
+		t.Fatal("looked for again", got)
 	}
 }

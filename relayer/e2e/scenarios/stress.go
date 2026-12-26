@@ -544,6 +544,9 @@ func until(ctx context.Context, end time.Time, what string, cond func() (bool, e
 		if ok && err == nil {
 			return nil
 		}
+		if final := (finalError{}); errors.As(err, &final) {
+			return fmt.Errorf("%s: %w", what, err)
+		}
 		last = err
 		if !time.Now().Before(end) {
 			return fmt.Errorf("not in time: %s: %v", what, last)
@@ -556,17 +559,17 @@ func until(ctx context.Context, end time.Time, what string, cond func() (bool, e
 	}
 }
 
-// served waits until every deposit is minted, credited and its CS delivered, every withdrawal recorded and every credit
-// applied in Exchange and settled in Token. What is missing at the end is counted in fact and in the error.
-func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving []*customer,
-	fact map[string]any) error {
-	e, end := s.e, time.Now().Add(limit)
-	type hop struct {
-		name string
-		left []*customer
-		done func(*customer) (bool, error)
-	}
-	hops := []hop{
+// waveHop is something a wave waits for: left are those it has not been seen for. What is seen once stays seen.
+type waveHop struct {
+	name string
+	left []*customer
+	done func(*customer) (bool, error)
+}
+
+// hops are what served waits for, in order.
+func (s *stress) hops(ctx context.Context, fresh, leaving []*customer) []waveHop {
+	e := s.e
+	return []waveHop{
 		{"minted", fresh, func(c *customer) (bool, error) {
 			r, err := e.Ten.Mint.MintRecord(ctx, c.deposit.ID)
 			return r.Status != 0, err
@@ -586,9 +589,20 @@ func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving
 		}},
 		{"delivered", fresh, func(c *customer) (bool, error) {
 			b, err := e.Credits.Node.Balance(ctx, c.wallet.Public())
-			return b > 0, err
+			if err != nil || b > 0 {
+				return b > 0, err
+			}
+			return false, s.conversionBack(ctx, c)
 		}},
 	}
+}
+
+// served waits until every deposit is minted, credited and its CS delivered, every withdrawal recorded and every credit
+// applied in Exchange and settled in Token. What is missing at the end is counted in fact and in the error.
+func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving []*customer,
+	fact map[string]any) error {
+	e, end := s.e, time.Now().Add(limit)
+	hops := s.hops(ctx, fresh, leaving)
 	for i := range hops {
 		h := &hops[i]
 		h.left = slices.Clone(h.left)

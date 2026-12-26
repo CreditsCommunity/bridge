@@ -112,7 +112,7 @@ func (claimSlots) ClaimSlots(context.Context) (uint64, uint64, error) { return 7
 // A conversion that bought nothing comes back to the wallet in csUSDC: no CS will follow, however long one waits.
 func TestAConversionThatCameBackIsAFailureAtOnce(t *testing.T) {
 	s := &stress{e: &harness.Env{}}
-	c := &customer{name: "customer 7", deposit: harness.Deposited{ID: 3}}
+	c := &customer{name: "customer 7", wallet: harness.TestWallet("customer 7"), deposit: harness.Deposited{ID: 3}}
 	s.e.Ten.Mint = oldMint{net: 9_000_000, conversion: 180_000}
 	s.e.Ten.Exchange = claimSlots{}
 	s.e.Ten.Token = tokenBalance{held: 9_000_000}

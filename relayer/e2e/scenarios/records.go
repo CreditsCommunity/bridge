@@ -42,3 +42,26 @@ func (s *stress) paidWithoutRecord(ctx context.Context, c *customer) error {
 	}
 	return nil
 }
+
+// finalError is a failure that waiting does not mend.
+type finalError struct{ error }
+
+// conversionBack is a finalError when the conversion of c's deposit came back to the wallet in csUSDC: Exchange bought
+// no CS with it, so none will be delivered. A read that fails is an error that is not final.
+func (s *stress) conversionBack(ctx context.Context, c *customer) error {
+	order, ok, err := s.e.Ten.Mint.Order(ctx, c.deposit.ID)
+	if err != nil || !ok || order.Conversion <= 0 {
+		return err
+	}
+	held, err := s.e.Ten.Token.BalanceOf(ctx, c.wallet.Public())
+	if err != nil || held < order.Net+order.Conversion {
+		return err
+	}
+	used, bound, err := s.e.Ten.Exchange.ClaimSlots(ctx)
+	if err != nil {
+		return err
+	}
+	return finalError{fmt.Errorf("the conversion of deposit %d brought no CS: the wallet of %s holds %s csUSDC, its net "+
+		"%s and its conversion %s come back; Exchange's claims %d of %d", c.deposit.ID, c.name, held, order.Net,
+		order.Conversion, used, bound)}
+}

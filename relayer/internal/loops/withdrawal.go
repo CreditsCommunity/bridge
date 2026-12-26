@@ -57,6 +57,14 @@ func (e *Env) mayRelease() bool {
 // SuspicionOpen says that a comparison with Polygon is open: what lets USDC leave the vault waits (spec 7.5).
 func (e *Env) SuspicionOpen() bool { return e.openSuspicion }
 
+// SinglePause says that Token is paused once: what the vault would delay waits.
+func (e *Env) SinglePause() bool { return e.View.TokenPause.Kind == tokenPauseSingle }
+
+// delayedInAPause says that a withdrawal of kind and amount is one a single pause holds back.
+func delayedInAPause(kind uint8, amount *big.Int) bool {
+	return kind != 0 || amount.Cmp(big.NewInt(delayThreshold)) >= 0
+}
+
 // ReleaseAllowed is the part of it the verdict says: the watchdog passed, no suspicion is open, Token is not fully
 // paused and Mint is not in mismatch.
 func (e *Env) ReleaseAllowed() bool {
@@ -720,7 +728,15 @@ func (e *Env) publishClaim(c eip712.Claim, seq int64, blockHash []byte, record b
 	} else if _, isFalse := accepted[c.WithdrawalID]; isFalse {
 		return nil
 	}
-	sig, err := e.SignerFor(ForClaim).SignDigest(e.claimDigest(c))
+	// every writing of a claim comes here: the step, its signing again after a key change, and Republish
+	p := ForClaim
+	if delayedInAPause(c.Kind, c.Amount) {
+		if e.SinglePause() {
+			return fmt.Errorf("loops: claim %d: a single pause of Token holds it back: %w", c.WithdrawalID, ErrRefused)
+		}
+		p = ForDelayedClaim
+	}
+	sig, err := e.SignerFor(p).SignDigest(e.claimDigest(c))
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}

@@ -45,6 +45,8 @@ var acceptable = map[string]acceptedCheck{
 	"mint-hash":           func(l *wdLedger) map[uint64]finding { return findingsOf(l.BadMints, mintFinding) },
 	"fabricated-slash":    func(l *wdLedger) map[uint64]finding { return findingsOf(l.BadSlash, slashFinding) },
 	"unknown-claim":       claimFindings,
+	// the id is the channel's number
+	"applied-differs": appliedFindings,
 	// the id is the first of the range
 	"debit-record-differs": debitFindings,
 }

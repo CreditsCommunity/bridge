@@ -13,7 +13,7 @@ import (
 // judgedChecks enter what a step and the gate read of a run of the watchdog: they run before OnJudged. alarmOnlyChecks
 // only raise alarms: they run after it.
 var (
-	judgedChecks = []string{"mint-mismatch", "ledger", "custody", "debits", "i1", "mints", "orders", "genesis",
+	judgedChecks = []string{"mint-mismatch", "ledger", "custody", "applied", "debits", "i1", "mints", "orders", "genesis",
 		"fabricated-slash", "bonds", "signed-burn-removed", "copies", "spurious"}
 	alarmOnlyChecks = []string{"records", "channels", "flags", "decisions", "applications", "bonds-wallets",
 		"own-bond", "budgets", "held-views"}

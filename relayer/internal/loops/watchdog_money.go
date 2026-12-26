@@ -106,6 +106,12 @@ type wdLedger struct {
 	NextOrder uint64          `json:"nextOrder,omitempty"`
 	BadOrders map[uint64]bool `json:"badOrders,omitempty"`
 
+	// Applied are the channels whose target applied what the source did not issue, by number (watchdog_applied.go);
+	// Agreed the target's count when a channel last agreed; PayoutsDue the parts Exchange has not received, by key.
+	Applied    map[uint64]appliedBad `json:"applied,omitempty"`
+	Agreed     map[string]uint64     `json:"agreed,omitempty"`
+	PayoutsDue map[string]dueTerm    `json:"payoutsDue,omitempty"`
+
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record
 	BadSlash  map[uint64]string `json:"badSlash,omitempty"`
@@ -191,6 +197,15 @@ func (l *wdLedger) init() {
 	}
 	if l.BadOrders == nil {
 		l.BadOrders = map[uint64]bool{}
+	}
+	if l.Applied == nil {
+		l.Applied = map[uint64]appliedBad{}
+	}
+	if l.Agreed == nil {
+		l.Agreed = map[string]uint64{}
+	}
+	if l.PayoutsDue == nil {
+		l.PayoutsDue = map[string]dueTerm{}
 	}
 	if l.Slashes == nil {
 		l.Slashes = map[uint64]bool{}

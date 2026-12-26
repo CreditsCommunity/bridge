@@ -66,7 +66,7 @@ func (r *wdRun) checkCopies(ctx context.Context) ([]Failure, error) {
 		if c == nil {
 			continue
 		}
-		set, err := c.CopySet(ctx, -1)
+		set, err := r.copySet(ctx, t)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", t, err))
 			continue

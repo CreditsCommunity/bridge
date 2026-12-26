@@ -228,6 +228,10 @@ type wdRun struct {
 	final *types.Header
 	// broken is what newRun could not read.
 	broken []error
+	// channels and sets are read once a run for the checks that share them; reads counts the readings of channels.
+	channels map[cert.Target]endsRead
+	sets     map[cert.Target]contracts.CopySet
+	reads    int
 }
 
 type wdCheck struct {
@@ -244,6 +248,8 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "mint-mismatch", atOnce: true, run: r.checkMismatch},
 		{name: "ledger", atOnce: true, run: r.checkAccounts},
 		{name: "custody", run: r.checkCustody},
+		// before debits, whose reading of Token's channels it makes in its own order
+		{name: "applied", run: r.checkApplied},
 		{name: "debits", run: r.checkDebits},
 		{name: "i1", run: r.checkI1},
 		{name: "mints", run: r.checkMints},

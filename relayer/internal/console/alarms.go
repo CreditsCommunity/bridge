@@ -39,7 +39,7 @@ var alarmTexts = func() map[string]string {
 			"channel-mismatch copy-lag relay-lag relay-refused decision-undelivered decision-expired epoch-expired unconfigured-target",
 		"In Bootstrap the founders are not all applied and qualified, or a stranger is, or the list is empty.": "bootstrap-waiting",
 		"A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; tell the other relayers.": "burn-record-differs " +
-			"debit-record-differs exchange-record-differs stored-hash status-differs set-differs set-lost set-unbound-key " +
+			"applied-differs debit-record-differs exchange-record-differs stored-hash status-differs set-differs set-lost set-unbound-key " +
 			"set-waived-key set-grace-key unbound-keys genesis-differs genesis-refused conditions-day-differs " +
 			"participation-differs payout-differs payees-differ framed-member vault-view-differs band-params-unknown " +
 			"band-ratchet flag-not-rederived flag-off-unrelayed vote-outcome-not-rederived vault-action-unusable " +
@@ -55,6 +55,7 @@ var alarmTexts = func() map[string]string {
 		"The payees of a member for this epoch are not read (they can be read only in its first day), or are read and not signed because this relayer may not sign now. Check the node and the watchdog; without the lists the delegators get nothing for the epoch.":        "payees-unsigned",
 		"A list of parked balances does not give the root Token holds, for longer than the history takes to show why: it is not served. Check that your node is in sync and read the log of the step Parked and the archive's alarms; if it stays, tell the other relayers.": "parked-list-differs",
 		"Token has made three quarters of the buckets it can for parked balances; once they are all made nothing more is parked and the ledger grows again. Give your node's executor more heap and tell the other relayers.":                                                "parked-table",
+		"A Payout part on its way was never seen by this relayer, so the payouts Exchange applied are not compared. Nothing is paused and signing goes on. It stays until the part is delivered.":                                                                            "payouts-unverified",
 		"A request of this console crashed. Read the log and report it.": "console-panic",
 		"The web console does not serve. Read the log.":                  "console-down",
 	} {

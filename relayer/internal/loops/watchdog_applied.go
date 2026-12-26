@@ -1,0 +1,681 @@
+package loops
+
+// What a target applied against what its source issued (spec 7.5, applied-differs). Both ends of a channel hold a
+// count and a sum that does not depend on order (spec 7.11). The source's end, less what the target has not applied,
+// must be the target's:
+//
+//	expected = source.acc - sum of the terms of (issued, not applied) == target.acc
+//
+// The target's end is read before the source's: all it holds was issued before the source was read, so that equal
+// counts need no more reads, and different sums are then a record the source never issued. With different counts the
+// records on their way are read and taken off; the counts read along must be those of the two ends, else a block came
+// between two reads: three tries, then the run is not complete. No count is ever a failure.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+)
+
+// AlarmPayoutsUnverified is a Payout part on its way that this relayer never saw at Rewards: what Exchange applied
+// cannot be compared. Nothing is paused and signing goes on.
+const AlarmPayoutsUnverified = "payouts-unverified"
+
+const (
+	appliedCheck = "applied-differs"
+	// appliedTries is how often a comparison is read again when its counts do not match.
+	appliedTries = 3
+	// creditSpan is how far an applied credit can lie from Exchange's count: its done window.
+	creditSpan = depositWindow
+	// backlogMost bounds the records on their way that one comparison reads.
+	backlogMost = 8192
+)
+
+// The numbers of the three channels in `relayer ctl accept-incident applied-differs <n>`.
+var appliedChannels = map[string]uint64{"mintOrders": 1, "credits": 2, "payouts": 3}
+
+// appliedBad is a difference found on a channel: the target's sum less the expected one. It is confirmed once it has
+// stood a confirmation depth; only then can the operator accept it.
+type appliedBad struct {
+	Diff      [32]byte `json:"diff"`
+	Confirmed bool     `json:"confirmed,omitempty"`
+}
+
+// dueTerm is the term of a Payout part Rewards showed and Exchange had not received, and the head it was read at.
+// Rewards shows only the parts of the epoch it closed last.
+type dueTerm struct {
+	Term [32]byte `json:"term"`
+	Head int64    `json:"head"`
+}
+
+func appliedFindings(l *wdLedger) map[uint64]finding {
+	return findingsOf(l.Applied, func(n uint64, x appliedBad) finding {
+		f := finding{values: map[string]string{"difference": hexHash(x.Diff)}}
+		for name, m := range appliedChannels {
+			if m == n {
+				f.values["channel"] = name
+			}
+		}
+		if !x.Confirmed {
+			f.blocked = "the difference is only suspected: it is not at depth"
+		}
+		return f
+	})
+}
+
+// ---- the reads shared with other checks ---------------------------------------------------------------------
+
+// endsRead is one reading of a contract's channel ends and its place among the readings of the run.
+type endsRead struct {
+	list  []contracts.ChannelEnd
+	order int
+}
+
+// channelsOf is getChannels of t, read once a run; after says that a reading made no later than that one will not do.
+func (r *wdRun) channelsOf(ctx context.Context, t cert.Target, after int) (endsRead, error) {
+	if x, ok := r.channels[t]; ok && x.order > after {
+		return x, nil
+	}
+	list, err := r.e.Ten.Target(t).Channels(ctx)
+	if err != nil {
+		return endsRead{}, fmt.Errorf("loops: watchdog: channels of %s: %w", t, err)
+	}
+	r.reads++
+	if r.channels == nil {
+		r.channels = map[cert.Target]endsRead{}
+	}
+	x := endsRead{list, r.reads}
+	r.channels[t] = x
+	return x, nil
+}
+
+func (x endsRead) end(channel, role string) (contracts.ChannelEnd, error) {
+	for _, e := range x.list {
+		if e.Channel == channel && e.Role == role {
+			return e, nil
+		}
+	}
+	return contracts.ChannelEnd{}, fmt.Errorf("loops: watchdog: no %s end of channel %s", role, channel)
+}
+
+// bothEnds are the target's end of channel and then the source's. fresh reads both anew.
+func (r *wdRun) bothEnds(ctx context.Context, channel string, target, source cert.Target,
+	fresh bool) (dst, src contracts.ChannelEnd, err error) {
+	since := 0
+	if fresh {
+		since = r.reads
+	}
+	t, err := r.channelsOf(ctx, target, since)
+	if err != nil {
+		return dst, src, err
+	}
+	s, err := r.channelsOf(ctx, source, max(since, t.order))
+	if err != nil {
+		return dst, src, err
+	}
+	if dst, err = t.end(channel, "target"); err == nil {
+		src, err = s.end(channel, "source")
+	}
+	return dst, src, err
+}
+
+// copySet is the current signer set of the contract t, read once a run.
+func (r *wdRun) copySet(ctx context.Context, t cert.Target) (contracts.CopySet, error) {
+	if s, ok := r.sets[t]; ok {
+		return s, nil
+	}
+	s, err := r.e.Ten.Target(t).CopySet(ctx, -1)
+	if err != nil {
+		return s, err
+	}
+	if r.sets == nil {
+		r.sets = map[cert.Target]contracts.CopySet{}
+	}
+	r.sets[t] = s
+	return s, nil
+}
+
+// ---- the check ----------------------------------------------------------------------------------------------
+
+// compared is what a comparison of one channel found. judged is false when there is nothing to say.
+type compared struct {
+	judged bool
+	diff   [32]byte
+	// count is the target's; applied lists the ids applied from about the count of the last agreement on.
+	count, issued uint64
+	applied       string
+}
+
+func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
+	e := r.e
+	var errs []error
+	found := map[string]string{}
+	verdict := func(key string, details map[string]string) bool {
+		out, err := r.verdictAt(appliedCheck+"/"+key, true, details)
+		errs = append(errs, err)
+		if len(out) == 0 {
+			return false
+		}
+		for k, v := range details {
+			found[k] = v
+		}
+		return true
+	}
+	// Exchange is read before Token, Token before Mint, Exchange before Rewards: each target before its source
+	for _, c := range []struct {
+		name           string
+		target, source cert.Target
+		compare        func(context.Context) (compared, error)
+	}{
+		{"credits", cert.TargetExchange, cert.TargetToken, r.comparedCredits},
+		{"mintOrders", cert.TargetToken, cert.TargetMint, r.comparedOrders},
+		{"payouts", cert.TargetExchange, cert.TargetRewards, r.comparedPayouts},
+	} {
+		if e.Ten.Target(c.target) == nil || e.Ten.Target(c.source) == nil {
+			continue
+		}
+		got, err := c.compare(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
+			continue
+		}
+		if !got.judged {
+			continue
+		}
+		n := appliedChannels[c.name]
+		var details map[string]string
+		if got.diff == ([32]byte{}) {
+			delete(r.l.Applied, n)
+			r.l.Agreed[c.name] = got.count
+		} else {
+			was := r.l.Applied[n]
+			r.l.Applied[n] = appliedBad{Diff: got.diff, Confirmed: was.Confirmed && was.Diff == got.diff}
+			if !r.accepted(appliedCheck)[n] {
+				details = map[string]string{c.name: fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s",
+					n, got.count, got.issued, hexHash(got.diff), got.applied)}
+			}
+		}
+		if verdict(c.name, details) {
+			x := r.l.Applied[n]
+			x.Confirmed = true
+			r.l.Applied[n] = x
+		}
+	}
+	details, err := r.comparedSets(ctx)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if err == nil || details != nil {
+		verdict("sets", details)
+	}
+	var out []Failure
+	if len(found) > 0 {
+		out = []Failure{{Check: appliedCheck, Critical: true, Details: found}}
+	}
+	return out, errors.Join(errs...)
+}
+
+// comparedSets says which copies hold other members than one another at the same nonce; nil when none.
+func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
+	var errs []error
+	held := map[uint64]map[string][]string{} // by nonce, by members, the contracts
+	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+		if r.e.Ten.Target(t) == nil {
+			continue
+		}
+		set, err := r.copySet(ctx, t)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("sets: %s: %w", t, err))
+			continue
+		}
+		if len(set.Members) == 0 {
+			continue
+		}
+		rows := make([]string, len(set.Members))
+		for i, m := range set.Members {
+			rows[i] = fmt.Sprintf("%x:%x:%x", m.Signer, m.NodeWallet, m.EvmWallet)
+		}
+		slices.Sort(rows)
+		key := fmt.Sprintf("%x", crypto.Keccak256([]byte(strings.Join(rows, ",")))[:8])
+		if held[set.Nonce] == nil {
+			held[set.Nonce] = map[string][]string{}
+		}
+		held[set.Nonce][key] = append(held[set.Nonce][key], t.String())
+	}
+	var out map[string]string
+	for _, nonce := range sortedKeys(held) {
+		if len(held[nonce]) < 2 {
+			continue
+		}
+		var parts []string
+		for members, who := range held[nonce] {
+			parts = append(parts, members+" at "+strings.Join(who, ","))
+		}
+		slices.Sort(parts)
+		if out == nil {
+			out = map[string]string{}
+		}
+		out["sets "+dec(nonce)] = "members differ: " + strings.Join(parts, "; ")
+	}
+	return out, errors.Join(errs...)
+}
+
+// term is what a record adds to a channel end.
+func term(channel, key string, record [32]byte) [32]byte {
+	return foldChannel([32]byte{}, channel, key, record)
+}
+
+// less is a - b modulo 2^256.
+func less(a, b [32]byte) (out [32]byte) {
+	x := new(big.Int).Sub(new(big.Int).SetBytes(a[:]), new(big.Int).SetBytes(b[:]))
+	x.Mod(x, new(big.Int).Lsh(big.NewInt(1), 256))
+	x.FillBytes(out[:])
+	return out
+}
+
+func straddled(channel string) error {
+	return fmt.Errorf("%w: the counts of %s do not match: a block came between the reads", errNotYet, channel)
+}
+
+// idRanges writes ascending ids as 3-9,12.
+func idRanges(ids []uint64) string {
+	var out []string
+	for i := 0; i < len(ids); {
+		j := i
+		for j+1 < len(ids) && ids[j+1] == ids[j]+1 {
+			j++
+		}
+		if j == i {
+			out = append(out, dec(ids[i]))
+		} else {
+			out = append(out, dec(ids[i])+"-"+dec(ids[j]))
+		}
+		i = j + 1
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(out, ",")
+}
+
+// since lists, of the ids applied (all below `all`, and those of above), the ones an application since the last
+// agreement can be among: an id lies at most a window below the count.
+func (r *wdRun) since(channel string, all uint64, above []uint64) string {
+	from := r.l.Agreed[channel]
+	from -= min(from, creditSpan-1)
+	var ids []uint64
+	for id := from; id < all && len(ids) < backlogMost; id++ {
+		ids = append(ids, id)
+	}
+	for _, id := range above {
+		if id >= from {
+			ids = append(ids, id)
+		}
+	}
+	return "ids " + idRanges(ids)
+}
+
+// ---- which records are compared --------------------------------------------------------------------------
+//
+// The ids a target applied and the hash the source issued under each are read here and nowhere else: the sums take
+// off what is not applied, and a comparison id by id (the target's own hash of an applied record against the
+// source's) is to stand beside them on the same two.
+
+// creditsApplied are the ids from to below to that Exchange applied.
+func (r *wdRun) creditsApplied(ctx context.Context, from, to uint64) (out []uint64, err error) {
+	done := donePagesOf(r.e.Ten.Exchange, cert.ExchangeCredit)
+	for id := from; id < to; id++ {
+		d, err := done.done(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("credit %d at Exchange: %w", id, err)
+		}
+		if d.State == "applied" {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// ordersApplied are the ids of Token's window that it applied: all below the watermark are applied besides.
+func (r *wdRun) ordersApplied(ctx context.Context, w contracts.Window) (out []uint64, err error) {
+	done := donePagesOf(r.e.Ten.Token, cert.MintOrder)
+	for id := w.MintedBelow; id < min(w.MintedAbove, w.MintedBelow+depositWindow); id++ {
+		d, err := done.done(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("order %d at Token: %w", id, err)
+		}
+		if d.State == "applied" {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// issuedCredit is the hash of credit id as Token issued it, read through records.
+func (r *wdRun) issuedCredit(ctx context.Context, records *paged[contracts.CreditRecord], id uint64) (string,
+	[32]byte, error) {
+	c, ok, err := records.get(ctx, id)
+	if err != nil {
+		return "", [32]byte{}, fmt.Errorf("credit %d at Token: %w", id, err)
+	}
+	if !ok {
+		return "", [32]byte{}, fmt.Errorf("%w: Token shows no credit %d", errNotYet, id)
+	}
+	f := c.Fact()
+	return f.Key(), f.StructHash(r.e.bridge()), nil
+}
+
+// issuedOrder is the hash of an order as Mint issued it.
+func (r *wdRun) issuedOrder(o contracts.OrderRecord) (string, [32]byte) {
+	f := o.Fact()
+	return f.Key(), f.StructHash(r.e.bridge())
+}
+
+// ---- the sums --------------------------------------------------------------------------------------------
+
+// comparedCredits: Exchange's `credits` against Token's. Exchange applies credit ids in its done window: all below a
+// watermark and some of the 256 from it, so that with a count of n every applied id is in [n-255, n+256) or below.
+func (r *wdRun) comparedCredits(ctx context.Context) (compared, error) {
+	e := r.e
+	for try := range appliedTries {
+		dst, src, err := r.bothEnds(ctx, "credits", cert.TargetExchange, cert.TargetToken, try > 0)
+		if err != nil {
+			return compared{}, err
+		}
+		out := compared{judged: true, count: dst.Counter, issued: src.Counter}
+		lo := dst.Counter - min(dst.Counter, creditSpan-1)
+		if dst.Counter == src.Counter {
+			if out.diff = less(dst.Acc, src.Acc); out.diff != ([32]byte{}) {
+				out.applied = r.since("credits", lo, nil)
+			}
+			return out, nil
+		}
+		if src.Counter > lo+backlogMost {
+			return compared{}, fmt.Errorf("%w: %d credits on their way", errNotYet, src.Counter-dst.Counter)
+		}
+		applied, err := r.creditsApplied(ctx, lo, dst.Counter+creditSpan)
+		if err != nil {
+			return compared{}, err
+		}
+		if lo+uint64(len(applied)) != dst.Counter {
+			continue
+		}
+		in := map[uint64]bool{}
+		for _, id := range applied {
+			in[id] = true
+		}
+		expected := src.Acc
+		records := e.creditPages()
+		for id := lo; id < src.Counter; id++ {
+			if in[id] {
+				continue
+			}
+			key, hash, err := r.issuedCredit(ctx, records, id)
+			if err != nil {
+				return compared{}, err
+			}
+			expected = less(expected, term("credits", key, hash))
+		}
+		if out.diff = less(dst.Acc, expected); out.diff != ([32]byte{}) {
+			out.applied = r.since("credits", lo, applied)
+		}
+		return out, nil
+	}
+	return compared{}, straddled("credits")
+}
+
+// comparedOrders: Token's `mintOrders` against Mint's. Token applied every id below its watermark and says which
+// above it; what Mint issued and Token has not applied is read from Mint, and of an order Mint evicted from this
+// relayer's records or archive. An id Mint never had is checkOrders' to find.
+func (r *wdRun) comparedOrders(ctx context.Context) (compared, error) {
+	e := r.e
+	for try := range appliedTries {
+		dst, src, err := r.bothEnds(ctx, "mintOrders", cert.TargetToken, cert.TargetMint, try > 0)
+		if err != nil {
+			return compared{}, err
+		}
+		out := compared{judged: true, count: dst.Counter, issued: src.Counter}
+		if dst.Counter == src.Counter {
+			if out.diff = less(dst.Acc, src.Acc); out.diff != ([32]byte{}) {
+				w, err := e.Ten.Token.OrdersApplied(ctx)
+				if err != nil {
+					return compared{}, err
+				}
+				out.applied = r.since("mintOrders", w.MintedBelow, nil)
+			}
+			return out, nil
+		}
+		w, err := e.Ten.Token.OrdersApplied(ctx)
+		if err != nil {
+			return compared{}, err
+		}
+		applied, err := r.ordersApplied(ctx, w)
+		if err != nil {
+			return compared{}, err
+		}
+		if w.MintedBelow+uint64(len(applied)) != dst.Counter || src.Counter < dst.Counter {
+			continue
+		}
+		counted := map[uint64]bool{}
+		for _, id := range applied {
+			counted[id] = true
+		}
+		waiting, err := r.ordersWaiting(ctx, w.MintedBelow, counted, src.Counter-dst.Counter)
+		if err != nil {
+			return compared{}, err
+		}
+		if uint64(len(waiting)) != src.Counter-dst.Counter {
+			continue
+		}
+		expected := src.Acc
+		for _, o := range waiting {
+			key, hash := r.issuedOrder(o)
+			expected = less(expected, term("mintOrders", key, hash))
+		}
+		if out.diff = less(dst.Acc, expected); out.diff != ([32]byte{}) {
+			out.applied = r.since("mintOrders", w.MintedBelow, applied)
+		}
+		return out, nil
+	}
+	return compared{}, straddled("mintOrders")
+}
+
+// ordersWaiting are the orders from id below on that Token has not applied, n of them by the two counters. Mint keeps
+// the last 1,024 orders: older ones, the lowest, are taken from this relayer's own records or its archive.
+func (r *wdRun) ordersWaiting(ctx context.Context, below uint64, applied map[uint64]bool,
+	n uint64) ([]contracts.OrderRecord, error) {
+	e := r.e
+	if n > backlogMost {
+		return nil, fmt.Errorf("%w: %d orders on their way", errNotYet, n)
+	}
+	w, err := e.Ten.Mint.Window(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []contracts.OrderRecord
+	lowest := w.MintedAbove
+	for from := below; from < w.MintedAbove; from += orderPage {
+		page, err := e.Ten.Mint.OrdersFrom(ctx, from, orderPage)
+		if err != nil {
+			return nil, fmt.Errorf("orders of Mint from %d: %w", from, err)
+		}
+		for _, o := range page {
+			lowest = min(lowest, o.DepositID)
+			if !applied[o.DepositID] {
+				out = append(out, o)
+			}
+		}
+	}
+	for id := below; id < lowest && uint64(len(out)) < n; id++ {
+		if applied[id] {
+			continue
+		}
+		o, err := r.evictedWaiting(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("%w: order %d, which Mint no longer lists: %v", errNotYet, id, err)
+		}
+		if o != nil {
+			out = append(out, *o)
+		}
+	}
+	return out, nil
+}
+
+// evictedWaiting is the order of id as this relayer recorded or archived it; nil when it has none.
+func (r *wdRun) evictedWaiting(ctx context.Context, id uint64) (*contracts.OrderRecord, error) {
+	e := r.e
+	raw, _, final, ok, err := e.Store.Record("orders", id)
+	if err != nil {
+		return nil, err
+	}
+	if ok && final {
+		var o contracts.OrderRecord
+		if err := json.Unmarshal(raw, &o); err != nil {
+			return nil, err
+		}
+		return &o, nil
+	}
+	if e.Records == nil {
+		return nil, nil
+	}
+	rec, err := e.Records.Get(ctx, archive.Orders, id)
+	switch {
+	case errors.Is(err, archive.ErrNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case rec.Order == nil || rec.Order.DepositID != id || !rec.Final:
+		return nil, nil
+	}
+	return rec.Order, nil
+}
+
+// comparedPayouts: Exchange's `payouts` against Rewards'. Rewards shows only the parts of the epoch it closed last,
+// so the terms of the parts not yet received are kept. They are read before the source's end: each was issued by then
+// and Exchange had not received it after its end was read. More of them than the counts differ by is therefore a part
+// Exchange applied that Rewards never issued; fewer is a part this relayer never saw, which only alarms.
+func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
+	for try := range appliedTries {
+		dst, src, err := r.bothEnds(ctx, "payouts", cert.TargetExchange, cert.TargetRewards, try > 0)
+		if err != nil {
+			return compared{}, err
+		}
+		out := compared{judged: true, count: dst.Counter, issued: src.Counter, applied: "parts"}
+		if dst.Counter == src.Counter {
+			out.diff = less(dst.Acc, src.Acc)
+			return out, nil
+		}
+		waiting, err := r.payoutsWaiting(ctx)
+		if err != nil {
+			return compared{}, err
+		}
+		s, err := r.channelsOf(ctx, cert.TargetRewards, r.reads)
+		if err != nil {
+			return compared{}, err
+		}
+		if src, err = s.end("payouts", "source"); err != nil {
+			return compared{}, err
+		}
+		out.issued = src.Counter
+		if dst.Counter+uint64(len(waiting)) < src.Counter {
+			continue
+		}
+		expected := src.Acc
+		for _, key := range waiting {
+			expected = less(expected, r.l.PayoutsDue[key].Term)
+		}
+		out.diff = less(dst.Acc, expected)
+		// more parts on their way than the counts allow is a proof whatever the sums
+		if dst.Counter+uint64(len(waiting)) > src.Counter && out.diff == ([32]byte{}) {
+			return compared{}, straddled("payouts")
+		}
+		return out, nil
+	}
+	r.e.alarm(AlarmPayoutsUnverified)
+	return compared{}, nil
+}
+
+// payoutsWaiting takes up the parts Rewards shows and gives the keys of those Exchange certainly has not received.
+// A part Exchange received leaves; of an epoch Exchange closed it says only how many parts it had.
+func (r *wdRun) payoutsWaiting(ctx context.Context) ([]string, error) {
+	e := r.e
+	due := r.l.PayoutsDue
+	// what a replaced block may have held is read again
+	for key, x := range due {
+		if x.Head <= r.h.LastUncertain {
+			delete(due, key)
+		}
+	}
+	if _, _, cur, ok := e.rewardsClock(); ok {
+		for back := uint64(1); back <= 2 && back <= cur; back++ {
+			ep := cur - back
+			acc, err := e.Ten.Rewards.Accounting(ctx, ep)
+			if err != nil {
+				return nil, fmt.Errorf("accounting of %d: %w", ep, err)
+			}
+			for n := uint32(0); uint64(n) < min(acc.Parts, rwPartWallets); n++ {
+				key := dec(ep) + ":" + strconv.FormatUint(uint64(n), 10)
+				if _, ok := due[key]; ok {
+					continue
+				}
+				payload, ok, err := e.Ten.Rewards.Payout(ctx, ep, n)
+				if err != nil {
+					return nil, fmt.Errorf("payout %s: %w", key, err)
+				}
+				if !ok {
+					continue
+				}
+				f, err := payoutFact(ep, n, payload)
+				if err != nil {
+					return nil, fmt.Errorf("payout %s: %w", key, err)
+				}
+				due[key] = dueTerm{term("payouts", f.Key(), f.StructHash(e.bridge())), r.h.Head}
+			}
+		}
+	}
+	var out []string
+	for all := sortedKeys(due); len(all) > 0; {
+		keys := all[:min(len(all), contracts.MaxKeys)]
+		all = all[len(keys):]
+		states, err := e.Ten.Exchange.CertsDone(ctx, cert.Payout, keys)
+		if err != nil {
+			return nil, err
+		}
+		if len(states) != len(keys) {
+			return nil, fmt.Errorf("%w: getCertsDone of %d keys answered %d", contracts.ErrAnswer, len(keys), len(states))
+		}
+		for i, key := range keys {
+			switch states[i].State {
+			case "none":
+				out = append(out, key)
+			case "stale":
+				epoch, _, _ := strings.Cut(key, ":")
+				ep, err := strconv.ParseUint(epoch, 10, 64)
+				if err != nil {
+					return nil, err
+				}
+				pot, err := e.Ten.Exchange.Pot(ctx, ep)
+				if err != nil && !errors.Is(err, contracts.ErrNoRecord) {
+					return nil, fmt.Errorf("pot of %d: %w", ep, err)
+				}
+				if pot.Parts == 0 {
+					out = append(out, key)
+				}
+			default:
+				delete(due, key)
+			}
+		}
+	}
+	return out, nil
+}

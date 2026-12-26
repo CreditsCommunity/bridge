@@ -61,7 +61,8 @@ func (m *traced) run(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
 		close(m.full)
 		m.full = nil
 	}
-	full, outcome := m.full, m.outcome
+	// read under the lock: the hook of a later Ten sets it while calls are in the air
+	full, outcome, inner := m.full, m.outcome, m.Mint
 	m.mu.Unlock()
 	if full != nil {
 		select {
@@ -79,7 +80,7 @@ func (m *traced) run(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
 			return err
 		}
 	}
-	return m.Mint.Mint(ctx, f, sigs)
+	return inner.Mint(ctx, f, sigs)
 }
 
 type tracedMint struct{ *traced }

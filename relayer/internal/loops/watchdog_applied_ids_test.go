@@ -1,0 +1,295 @@
+package loops_test
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+)
+
+// Applied against issued, id by id (spec 7.5): the sums can be forged when many records are chosen together, and do not
+// say which id.
+
+// allCredits relays to Exchange every credit Token made from id on, altered as change says, and gives the next id.
+func (c *cluster) allCredits(t *testing.T, id uint64, change func(*contracts.CreditRecord)) uint64 {
+	t.Helper()
+	for ; ; id++ {
+		r, ok, err := c.W.Token(0).Credit(ctx, id)
+		must(t, err)
+		if !ok {
+			return id
+		}
+		if change != nil {
+			change(&r)
+		}
+		if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(r.Fact(), 0, 1)); err != nil {
+			t.Fatalf("relay: %v (%s)", err, c.W.LastRefusal())
+		}
+	}
+}
+
+// converted are n conversions of user 9.
+func (c *cluster) converted(t *testing.T, n int) (ids []uint64) {
+	t.Helper()
+	c.applies(t, n)
+	for range n {
+		id, err := c.W.ToExchange(user(9), 2*usd, 0)
+		if err != nil {
+			t.Fatal(err, c.W.LastRefusal())
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// tapped is a started cluster with a tap on the honest relayer.
+func tapped(t *testing.T) (*cluster, *env, *tap) {
+	t.Helper()
+	c, e := started(t)
+	tp := &tap{w: c.W}
+	tp.install(e)
+	return c, e, tp
+}
+
+// named wants the listed finding of the channel to name exactly ids.
+func named(t *testing.T, e *env, channel uint64, ids string) {
+	t.Helper()
+	i, err := loops.FindIncident(e.L, "applied-differs", channel)
+	must(t, err)
+	if i.Values["ids"] != ids {
+		t.Fatal(i.Values, "want ids", ids)
+	}
+}
+
+func alter(ids ...uint64) func(*contracts.CreditRecord) {
+	return func(r *contracts.CreditRecord) {
+		for _, id := range ids {
+			if r.ID == id {
+				r.Amount *= 3
+			}
+		}
+	}
+}
+
+// Two false credits whose sum is the true one: only the comparison id by id sees them.
+func TestForgedSumOfTwoFalseCreditsIsSeenByID(t *testing.T) {
+	t.Parallel()
+	c, e, tp := tapped(t)
+	ids := c.converted(t, 3)
+	tp.forged = "credits"
+	c.allCredits(t, 0, alter(ids[0], ids[2]))
+	c.wantDiffers(t, e)
+	named(t, e, 2, dec(ids[0])+","+dec(ids[2]))
+}
+
+func TestForgedSumOfAFalseOrderIsSeenByID(t *testing.T) {
+	t.Parallel()
+	c, e, tp := tapped(t)
+	c.applies(t, 2)
+	tp.forged = "mintOrders"
+	victim := c.W.Deposit(user(1), 1000*usd, 0)
+	c.finalize()
+	o := c.mintAll(t, c.mintSigned([]uint64{victim}, 0, 1), []uint64{victim})[victim]
+	o.To = user(9)
+	c.relayOrders(t, []contracts.OrderRecord{o}, 0, 1)
+	c.wantDiffers(t, e)
+	named(t, e, 1, dec(victim))
+}
+
+// An id Token never made is named too.
+func TestCreditNeverMadeIsNamed(t *testing.T) {
+	t.Parallel()
+	c, e, _ := tapped(t)
+	ids := c.converted(t, 1)
+	next := c.allCredits(t, 0, nil)
+	r, _, err := c.W.Token(0).Credit(ctx, ids[0])
+	must(t, err)
+	f, err := cert.NewExchangeCredit(next+7, r.Kind, user(8), r.Amount, r.Price)
+	must(t, err)
+	if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	c.wantDiffers(t, e)
+	named(t, e, 2, dec(next+7))
+}
+
+// quietRun runs the check once with its alarms cleared, and wants no failure; it says whether ids went unverified.
+func (c *cluster) quietRun(t *testing.T, e *env) bool {
+	t.Helper()
+	e.L.Alarms = nil
+	deepen(c.W)
+	if _, err := c.appliedRun(t, e, false); err != nil && strings.Contains(err.Error(), "applied") {
+		t.Fatal(err)
+	}
+	return e.alarm(loops.AlarmAppliedUnverified)
+}
+
+// More applications between two runs than a target keeps: the lost ids are told of once, and nothing fails.
+func TestIDsOverrunAreUnverifiedOnce(t *testing.T) {
+	t.Parallel()
+	c, e, _ := tapped(t)
+	c.applies(t, 10)
+	if c.quietRun(t, e) {
+		t.Fatal("nothing was lost", e.L.Alarms)
+	}
+	c.applies(t, 300)
+	if !c.quietRun(t, e) {
+		t.Fatal("silent")
+	}
+	if c.quietRun(t, e) {
+		t.Fatal("told twice")
+	}
+	c.applies(t, 2)
+	if c.quietRun(t, e) {
+		t.Fatal("told again")
+	}
+}
+
+// A source record no longer kept is read from the archive; without one the id is unverified, never a failure.
+func TestAppliedIDWhoseSourceIsGone(t *testing.T) {
+	t.Parallel()
+	for name, archived := range map[string]bool{"archive": true, "no archive": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, tp := tapped(t)
+			ids := c.deposited(3)
+			orders := c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
+			for _, id := range ids {
+				c.relayOrders(t, []contracts.OrderRecord{orders[id]}, 0, 1)
+			}
+			tp.gone = map[uint64]bool{ids[1]: true}
+			if archived {
+				e.L.Records = &orderHistory{orders: orders}
+			}
+			if c.quietRun(t, e) == archived {
+				t.Fatal(e.L.Alarms)
+			}
+			if c.quietRun(t, e) {
+				t.Fatal("told twice")
+			}
+		})
+	}
+}
+
+// The archive's record is the one compared with.
+func TestFalseOrderAgainstTheArchive(t *testing.T) {
+	t.Parallel()
+	c, e, tp := tapped(t)
+	ids := c.deposited(2)
+	orders := c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
+	for _, id := range ids {
+		c.relayOrders(t, []contracts.OrderRecord{orders[id]}, 0, 1)
+	}
+	e.L.Records = &orderHistory{orders: orders}
+	tp.gone = map[uint64]bool{ids[1]: true}
+	tp.altered = map[uint64]bool{ids[1]: true}
+	c.wantDiffers(t, e)
+	named(t, e, 1, dec(ids[1]))
+}
+
+// Verified ids are not read again, unless a block that may have held them was replaced.
+func TestReplacedBlockReadsTheIDsAgain(t *testing.T) {
+	t.Parallel()
+	for name, changed := range map[string]bool{"same": false, "changed": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, tp := tapped(t)
+			ids := c.deposited(3)
+			orders := c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
+			for _, id := range ids {
+				c.relayOrders(t, []contracts.OrderRecord{orders[id]}, 0, 1)
+			}
+			for range 6 {
+				c.quietRun(t, e)
+			}
+			if changed {
+				tp.altered = map[uint64]bool{ids[1]: true}
+			}
+			before := tp.reads["Token.Applied"]
+			c.quietRun(t, e)
+			if tp.reads["Token.Applied"] != before {
+				t.Fatal("read again with nothing new")
+			}
+			c.W.ReplaceCreditsBlock(e.L.Health.Head)
+			deepen(c.W)
+			if !changed {
+				must(t, e.L.Refresh(ctx))
+				if found, _ := loops.RunWatchdog(ctx, e.L); len(found) != 0 || e.L.Health.LastUncertain == 0 {
+					t.Fatal(found, e.L.Health)
+				}
+				if tp.reads["Token.Applied"] == before {
+					t.Fatal("not read again")
+				}
+				return
+			}
+			must(t, e.L.Refresh(ctx))
+			_, _ = loops.RunWatchdog(ctx, e.L)
+			c.wantDiffers(t, e)
+			named(t, e, 1, dec(ids[1]))
+		})
+	}
+}
+
+// An acceptance covers the ids found: a later false one fails again.
+func TestSecondFalseIDAfterAnAcceptance(t *testing.T) {
+	t.Parallel()
+	c, e, tp := tapped(t)
+	ids := c.converted(t, 2)
+	tp.forged = "credits"
+	next := c.allCredits(t, 0, alter(ids[0]))
+	c.honest(t, e, 8)
+	accept(t, e, "applied-differs", 2)
+	if w := c.honest(t, e, 4); w.seen[appliedFailure] || w.err != nil {
+		t.Fatal(w.seen, w.err)
+	}
+	more := c.converted(t, 1)
+	c.allCredits(t, next, alter(more[0]))
+	if w := c.honest(t, e, 8); !w.seen[appliedFailure] {
+		t.Fatal(w.seen, w.err)
+	}
+	named(t, e, 2, dec(ids[0])+","+dec(more[0]))
+}
+
+func dec(n uint64) string { return strconv.FormatUint(n, 10) }
+
+// creditHistory is an archive that has the credits of rows.
+type creditHistory struct {
+	loops.Records
+	rows map[uint64]contracts.CreditRecord
+}
+
+func (a creditHistory) Get(_ context.Context, src archive.Source, id uint64) (archive.Record, error) {
+	r, ok := a.rows[id]
+	if src != archive.Credits || !ok {
+		return archive.Record{}, archive.ErrNotFound
+	}
+	return archive.Record{Source: src, ID: id, Final: true, Credit: &r}, nil
+}
+
+func TestAppliedCreditWhoseSourceIsGone(t *testing.T) {
+	t.Parallel()
+	for name, archived := range map[string]bool{"archive": true, "no archive": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, tp := tapped(t)
+			ids := c.converted(t, 2)
+			rows := map[uint64]contracts.CreditRecord{}
+			c.allCredits(t, 0, func(r *contracts.CreditRecord) { rows[r.ID] = *r })
+			tp.goneCredit = map[uint64]bool{ids[0]: true}
+			if archived {
+				e.L.Records = creditHistory{e.L.Records, rows}
+			}
+			if c.quietRun(t, e) == archived {
+				t.Fatal(e.L.Alarms)
+			}
+			if c.quietRun(t, e) {
+				t.Fatal("told twice")
+			}
+		})
+	}
+}

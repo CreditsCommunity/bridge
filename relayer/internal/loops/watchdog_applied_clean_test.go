@@ -33,6 +33,41 @@ type tap struct {
 	equal bool
 	ghost int
 	w     *sim.World
+	// altered flips the hash getApplied gives for an id; forged makes a target's sum of a channel the source's; gone
+	// hides an order of Mint and goneCredit a credit of Token, as records they no longer keep.
+	altered    map[uint64]bool
+	forged     string
+	gone       map[uint64]bool
+	goneCredit map[uint64]bool
+}
+
+// hashes is a getApplied answer as the tap gives it.
+func (t *tap) hashes(id uint64, out []contracts.AppliedHash) []contracts.AppliedHash {
+	out = slices.Clone(out)
+	for i := range out {
+		if out[i].Held && t.altered[id+uint64(i)] {
+			out[i].Hash[0]++
+		}
+	}
+	return out
+}
+
+// forge gives a target's ends with the sum of its source for the channel forged.
+func (t *tap) forge(ends []contracts.ChannelEnd, from func(context.Context) ([]contracts.ChannelEnd, error),
+	ctx context.Context) ([]contracts.ChannelEnd, error) {
+	src, err := from(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ends = slices.Clone(ends)
+	for _, s := range src {
+		for i := range ends {
+			if s.Channel == t.forged && s.Role == "source" && ends[i].Channel == t.forged && ends[i].Role == "target" {
+				ends[i].Acc = s.Acc
+			}
+		}
+	}
+	return ends, nil
 }
 
 func (t *tap) read(name string) {
@@ -67,6 +102,9 @@ type tapToken struct {
 func (x tapToken) Channels(ctx context.Context) ([]contracts.ChannelEnd, error) {
 	x.t.read("Token.Channels")
 	out, err := x.Token.Channels(ctx)
+	if x.t.forged == "mintOrders" && err == nil {
+		return x.t.forge(out, x.t.w.Mint(0).Channels, ctx)
+	}
 	if x.t.lie {
 		out = slices.Clone(out)
 		for i := range out {
@@ -95,11 +133,15 @@ func (x tapToken) CertsDone(ctx context.Context, t cert.Type, keys []string) ([]
 
 func (x tapToken) CreditsFrom(ctx context.Context, id uint64, n int) ([]contracts.CreditRecord, error) {
 	x.t.read("Token.CreditsFrom")
-	return x.Token.CreditsFrom(ctx, id, n)
+	out, err := x.Token.CreditsFrom(ctx, id, n)
+	return slices.DeleteFunc(out, func(c contracts.CreditRecord) bool { return x.t.goneCredit[c.ID] }), err
 }
 
 func (x tapToken) Credit(ctx context.Context, id uint64) (contracts.CreditRecord, bool, error) {
 	x.t.read("Token.Credit")
+	if x.t.goneCredit[id] {
+		return contracts.CreditRecord{}, false, nil
+	}
 	return x.Token.Credit(ctx, id)
 }
 
@@ -128,7 +170,28 @@ func (x tapMint) Window(ctx context.Context) (contracts.Window, error) {
 
 func (x tapMint) OrdersFrom(ctx context.Context, id uint64, n int) ([]contracts.OrderRecord, error) {
 	x.t.read("Mint.OrdersFrom")
-	return x.tappedMint.OrdersFrom(ctx, id, n)
+	out, err := x.tappedMint.OrdersFrom(ctx, id, n)
+	return slices.DeleteFunc(out, func(o contracts.OrderRecord) bool { return x.t.gone[o.DepositID] }), err
+}
+
+func (x tapMint) Order(ctx context.Context, id uint64) (contracts.OrderRecord, bool, error) {
+	x.t.read("Mint.Order")
+	if x.t.gone[id] {
+		return contracts.OrderRecord{}, false, nil
+	}
+	return x.tappedMint.Order(ctx, id)
+}
+
+func (x tapToken) Applied(ctx context.Context, id uint64, n int) ([]contracts.AppliedHash, error) {
+	x.t.read("Token.Applied")
+	out, err := x.Token.Applied(ctx, id, n)
+	return x.t.hashes(id, out), err
+}
+
+func (x tapExchange) Applied(ctx context.Context, id uint64, n int) ([]contracts.AppliedHash, error) {
+	x.t.read("Exchange.Applied")
+	out, err := x.Exchange.Applied(ctx, id, n)
+	return x.t.hashes(id, out), err
 }
 
 type tapExchange struct {
@@ -139,6 +202,9 @@ type tapExchange struct {
 func (x tapExchange) Channels(ctx context.Context) ([]contracts.ChannelEnd, error) {
 	x.t.read("Exchange.Channels")
 	out, err := x.Exchange.Channels(ctx)
+	if x.t.forged == "credits" && err == nil {
+		return x.t.forge(out, x.t.w.Token(0).Channels, ctx)
+	}
 	if x.t.equal && err == nil {
 		from, ferr := x.t.w.Rewards(0).Channels(ctx)
 		if ferr != nil {
@@ -725,6 +791,13 @@ func TestAppliedReads(t *testing.T) {
 		_, err = c.W.Exchange(0).Relay(ctx, c.W.Sign(r.Fact(), 0, 1))
 		must(t, err)
 	}
+	credit := uint64(0)
+	for ; ; credit++ {
+		if _, ok, err := c.W.Token(0).Credit(ctx, credit); err != nil || !ok {
+			must(t, err)
+			break
+		}
+	}
 	// as in production, the relayer has an archive: checkDebits reads Token's channels
 	e.L.Records = &orderHistory{}
 	tp := &tap{}
@@ -771,7 +844,11 @@ func TestAppliedReads(t *testing.T) {
 		t.Fatal("idle")
 	}
 	ids := c.deposited(256)
-	c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
+	minted := c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
+	var orders []contracts.OrderRecord
+	for _, id := range ids {
+		orders = append(orders, minted[id])
+	}
 	for i := range 32 {
 		c.W.ForceMint(wallet(i), 100*usd)
 		for range 8 {
@@ -782,6 +859,23 @@ func TestAppliedReads(t *testing.T) {
 	}
 	count()
 	t.Log("256 on their way, of the check:", count())
+	// 256 orders and 256 credits applied since the last run
+	for _, o := range orders {
+		c.relayOrders(t, []contracts.OrderRecord{o}, 0, 1)
+	}
+	for id := credit; ; id++ {
+		r, ok, err := c.W.Token(0).Credit(ctx, id)
+		must(t, err)
+		if !ok {
+			break
+		}
+		_, err = c.W.Exchange(0).Relay(ctx, c.W.Sign(r.Fact(), 0, 1))
+		must(t, err)
+	}
+	t.Log("256 of each applied since, of the check:", count())
+	if got := count(); got["Token.Applied"] != 0 || got["Exchange.Applied"] != 0 {
+		t.Fatal("read again", got)
+	}
 }
 
 // look is a run of the watchdog without priming the store, which would hide a replacement. Nothing may fail.

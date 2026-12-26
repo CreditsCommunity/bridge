@@ -33,6 +33,10 @@ import (
 // cannot be compared. Nothing is paused and signing goes on.
 const AlarmPayoutsUnverified = "payouts-unverified"
 
+// AlarmAppliedUnverified is a stretch of applied ids that could not be compared one by one with what the source issued.
+// The sums cover them still. Nothing is paused and signing goes on.
+const AlarmAppliedUnverified = "applied-unverified"
+
 const (
 	appliedCheck = "applied-differs"
 	// appliedTries is how often a comparison is read again when its counts do not match.

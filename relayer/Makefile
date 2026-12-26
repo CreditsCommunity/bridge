@@ -11,7 +11,7 @@ FORGE ?= forge
 EVM_DIR ?= ../contracts/evm
 VAULT_ABI := internal/evm/vaultabi/vault.json
 
-.PHONY: gen test build abi vectors fixtures
+.PHONY: gen test build tui abi vectors fixtures
 
 gen:
 	@v="$$(thrift --version 2>&1)"; \
@@ -28,9 +28,13 @@ gen:
 	# their command-line clients import the services from under GEN_PKG, where these are not
 	rm -r $(EXEC_GEN_DIR)/*/*-remote
 
+# cmd/relayer-tui is a module of its own (its libraries stay out of the relayer), so ./... does not reach it.
+TUI_DIR := cmd/relayer-tui
+
 test:
 	$(GO) vet ./...
 	$(GO) test -timeout 20m ./...
+	cd $(TUI_DIR) && $(GO) vet ./... && $(GO) test -timeout 10m ./...
 
 # The released build (plan Decision 19): the same sources and TAG give the same bytes, whose sha256 is the version
 # the relayer sends (`relayer version`).
@@ -40,6 +44,11 @@ VERSION_PKG := github.com/CreditsCommunity/bridge/relayer/internal/version
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X $(VERSION_PKG).Tag=$(TAG)" -o bin/ ./cmd/...
+
+# The operator's terminal interface into bin/ (README, "Terminal interface"). It is not part of the relayer's build.
+tui:
+	mkdir -p bin
+	cd $(TUI_DIR) && CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o ../../bin/relayer-tui .
 
 # Regenerates the vault ABI the relayer embeds; CI fails on any difference.
 abi:

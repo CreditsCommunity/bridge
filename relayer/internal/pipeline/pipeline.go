@@ -394,7 +394,8 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 			return fmt.Errorf("pipeline: %s %s: %w", f.Type.Name(), k.key, err)
 		}
 	}
-	if !found || rec.Hash != hash {
+	fresh := !found || rec.Hash != hash
+	if fresh {
 		rec = store.CertRecord{Type: f.Type, Key: k.key, Hash: hash, AtMs: p.nowMs(), Fields: f.FieldsText(),
 			Payload: f.Payload, Seq: it.Seq, NotBefore: it.NotBefore, Targets: targets, Strict: it.Strict}
 		err := p.d.Store.RecordFact(rec)
@@ -409,7 +410,8 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 			p.decided[k.key] = f
 		}
 	}
-	if p.d.Faults.Has(faults.CrashAfterStore) && p.d.Faults.Arg(faults.CrashAfterStore) == "sign-"+f.Type.Name() {
+	// only a fact stored just now: a start that takes up an older one is not between the store and the send
+	if fresh && p.d.Faults.Has(faults.CrashAfterStore) && p.d.Faults.Arg(faults.CrashAfterStore) == "sign-"+f.Type.Name() {
 		panic("fault: crash-after-store " + f.Type.Name())
 	}
 	digest := cert.Digest(p.d.ChainID, f, p.d.Bridge, p.d.Vault)

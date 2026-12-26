@@ -150,3 +150,23 @@ not json
 		t.Fatal("nothing measured proves nothing")
 	}
 }
+
+func TestAWaveWhereVerdictsRanOutSaysSo(t *testing.T) {
+	guard := func(maxMs int64, late int) string {
+		return Cycles{Loops: map[string]Loop{"(guard)": {Runs: 9, MaxMs: maxMs}}, LateSamples: late}.String()
+	}
+	for name, c := range map[string]string{"the relayers' alarm": guard(40_000, 7), "a run longer than a verdict": guard(73_751, 0)} {
+		if !strings.Contains(c, "verdicts that ran out: YES") {
+			t.Error(name, c)
+		}
+	}
+	if c := guard(73_751, 7); !strings.Contains(c, "7 samples") || !strings.Contains(c, "73751 ms") {
+		t.Error("on what it says so", c)
+	}
+	if c := guard(20_000, 0); !strings.Contains(c, "verdicts that ran out: none") {
+		t.Error(c)
+	}
+	if c := guard(40_000, 0); !strings.Contains(c, "verdicts that ran out: not known") {
+		t.Error(c)
+	}
+}

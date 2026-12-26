@@ -59,6 +59,8 @@ final class StateBudgetTest {
             x.applied.put(Long.MAX_VALUE - i, new long[] {Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE});
             x.credits.add(i);
         }
+        x.hashes = new byte[CsUsdcExchange.Done.WINDOW * 32];
+        java.util.Arrays.fill(x.hashes, (byte) 0x7f);
         java.util.Arrays.fill(x.win, Long.MAX_VALUE);
         x.winHour = Long.MAX_VALUE;
         for (long e = 0; e < CsUsdcExchange.Pots.OPEN; e++) {
@@ -94,6 +96,7 @@ final class StateBudgetTest {
         BudgetSupport.part("debits (512)", x.debits);
         BudgetSupport.part("applied credits (256), Done window, 24 hourly buckets", new Object[] {x.applied, x.credits,
                 x.win});
+        BudgetSupport.part("applied credit hashes (256)", x.hashes);
         BudgetSupport.part("pots (4 open epochs, 256 pending payout entries)", x.pots);
         BudgetSupport.part("band (3 days, 8 display days)", x.band);
         BudgetSupport.part("channel ends (4) and snapshots", new Object[] {x.ends, x.snap});

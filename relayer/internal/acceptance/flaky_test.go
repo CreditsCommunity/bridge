@@ -33,6 +33,13 @@ func (f flakyToken) Accounts(a0 context.Context) (r0 contracts.Accounts, err err
 	return f.in.Accounts(a0)
 }
 
+func (f flakyToken) Applied(a0 context.Context, a1 uint64, a2 int) (r0 []contracts.AppliedHash, err error) {
+	if err = f.p.call(f.class, "Token.Applied", ""); err != nil {
+		return r0, err
+	}
+	return f.in.Applied(a0, a1, a2)
+}
+
 func (f flakyToken) ApproveUnpause(a0 context.Context, a1 uint64, a2 bool) (err error) {
 	if err = f.p.call(f.class, "Token.ApproveUnpause", ""); err != nil {
 		return err
@@ -797,6 +804,13 @@ type flakyExchange struct {
 	in    contracts.Exchange
 	p     *process
 	class string
+}
+
+func (f flakyExchange) Applied(a0 context.Context, a1 uint64, a2 int) (r0 []contracts.AppliedHash, err error) {
+	if err = f.p.call(f.class, "Exchange.Applied", ""); err != nil {
+		return r0, err
+	}
+	return f.in.Applied(a0, a1, a2)
 }
 
 func (f flakyExchange) BandDay(a0 context.Context, a1 uint64) (r0 contracts.BandDaySums, err error) {

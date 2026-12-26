@@ -31,8 +31,9 @@ PER_WALLET = 20                             # Book.MAX_PER_WALLET
 PENDING_PARTS = 4                           # 4 × 64 = Pots.MAX_PENDING
 DAY = 86_400_000
 EPOCH = 7 * DAY
-# the synthetic worst case of unit/exchange/StateBudgetTest (194,596 B, Task 11) with a little room
-state_target = 196_000
+# the synthetic worst case of unit/exchange/StateBudgetTest (202,828 B with the applied hashes, revision 9.22) with a
+# little room
+state_target = 204_000
 
 FOUNDERS = 16
 KEYS = certs.make_keys(N, "xb-member")
@@ -150,7 +151,7 @@ def calls(env):
                ("getNextDebitId", ()), ("getEpoch", ()), ("getAsks", (env.I(100),)), ("getAsk", (env.L(500),)),
                ("getClaims", (env.I(924), env.I(100))), ("getCsClaimable", (env.S(cm.b58(claim(7))),)),
                ("getDebitsFrom", (env.L(cid - 150), env.I(100))), ("getDebit", (env.L(cid - 5),)),
-               ("getCreditApplied", (env.L(cid - 5),)), ("getPot", (env.L(0),)), ("getBandDay", (env.L(today),)),
+               ("getCreditApplied", (env.L(cid - 5),)), ("getApplied", (env.L(cid - 256), env.I(256))), ("getPot", (env.L(0),)), ("getBandDay", (env.L(today),)),
                ("getSignerSet", (env.L(0),)), ("getCertDone", (env.S("Payout"), env.S("0:0"))),
                ("getCertDone", (env.S("BandDay"), env.S(str(today))))]
     out = [

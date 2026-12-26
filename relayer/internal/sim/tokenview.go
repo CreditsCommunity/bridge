@@ -50,6 +50,11 @@ func (v *tokenView) OrdersApplied(context.Context) (out contracts.Window, err er
 	return out, nil
 }
 
+func (v *tokenView) Applied(_ context.Context, id uint64, n int) (out []contracts.AppliedHash, err error) {
+	v.read(func(t *tokenModel) { out, err = t.hashes.read(&t.done, id, n) })
+	return out, err
+}
+
 func (v *tokenView) Burn(_ context.Context, id uint64) (out contracts.BurnRecord, ok bool, err error) {
 	v.read(func(t *tokenModel) { out, ok = t.burnRecord(id) })
 	return out, ok, nil

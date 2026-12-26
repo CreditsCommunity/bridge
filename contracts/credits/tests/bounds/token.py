@@ -44,8 +44,9 @@ CHURN = 8 if SMALL else 512                       # credits created and settled 
 PARK = 256                                        # rows of one parking
 OPEN = 40 if SMALL else MAX_OPEN                  # open credits at the end
 DAY = 86_400_000
-# the synthetic worst case of unit/token/StateBudgetTest (1,518,698 B with parking, revision 9.19) with a little room
-state_target = 1_520_000
+# the synthetic worst case of unit/token/StateBudgetTest (1,526,914 B with parking and the applied hashes, revision 9.22)
+# with a little room
+state_target = 1_528_000
 EVM = "0x" + "11" * 20
 RELAYER = cm.key("tb-relayer")
 WHALE = cm.key("tb-whale")
@@ -240,7 +241,7 @@ def calls(env):
                ("getState", ()), ("getDebits", ()), ("getShortfalls", ()), ("getBounds", ()), ("getAccounts", ()),
                ("getParams", ()), ("getSignerSet", (env.L(-1),)), ("getGenesis", ()), ("getSnapshot", ()),
                ("getChannels", ()), ("getCertDone", (env.S("MintOrder"), env.S(str(gap + 3)))),
-               ("getCertDone", (env.S("ExchangeDebits"), env.S("5"))), ("getOrdersApplied", ()),
+               ("getCertDone", (env.S("ExchangeDebits"), env.S("5"))), ("getOrdersApplied", ()), ("getApplied", (env.L(gap), env.I(256))),
                ("getVaultView", ()), ("getBurn", (env.L(BURNS - 1),)), ("getBurnsFrom", (env.L(BURNS - 100), env.I(100))),
                ("getNextWithdrawalId", ()), ("getCredit", (env.L(next_credit - 3),)),
                ("getCreditsFrom", (env.L(next_credit - 100), env.I(100))), ("getOpenCredits", ()), ("getEpoch", ()),

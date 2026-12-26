@@ -64,6 +64,9 @@ final class StateBudgetTest {
             x.ledger.done.add(Long.MAX_VALUE / 2 + i);
         }
         x.ledger.above = Long.MAX_VALUE / 2 + CsUsdcToken.Done.WINDOW;
+        // the record hashes of the last 256 applied orders
+        x.ledger.hashes = new byte[CsUsdcToken.Done.WINDOW * 32];
+        java.util.Arrays.fill(x.ledger.hashes, (byte) 0x7f);
         // 1,024 open credit records and 512 settled ones kept
         for (int i = 0; i < CsUsdcToken.Ledger.MAX_OPEN + CsUsdcToken.Ledger.KEPT; i++) {
             byte[] r = new byte[CsUsdcToken.Ledger.CREDIT];
@@ -170,6 +173,7 @@ final class StateBudgetTest {
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("balances (" + CsUsdcToken.Ledger.MAX_HOLDERS + " and EXCHANGE)", x.ledger.bal);
         BudgetSupport.part("mint-order window", x.ledger.done);
+        BudgetSupport.part("applied order hashes (256)", x.ledger.hashes);
         BudgetSupport.part("allowances (512)", x.ledger.allow);
         BudgetSupport.part("credit records (1,024 open, 512 kept)", x.ledger.recs);
         BudgetSupport.part("burn requests (512)", x.ledger.ring);

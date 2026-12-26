@@ -44,6 +44,25 @@ func TestMajorityFalseCredit(t *testing.T) {
 	must(t, err)
 	_, err = c.W.Exchange(3).Relay(ctx, c.W.Sign(f, 3, 4, 5, 6))
 	must(t, err)
+	// every relayer finds a credit Exchange applied and Token never made (channel 2 of applied-differs) and signs no
+	// debit until its operator accepts that one difference
+	c.until("the applied credit found", 30, func() bool {
+		return c.failedCheck(0, "applied-differs") && c.failedCheck(1, "applied-differs") && c.failedCheck(2, "applied-differs")
+	})
+	if d, err := c.W.Token(0).Debits(ctx); err != nil || d.Next != debits.Next {
+		t.Fatal("debits applied while the difference stands", d, debits, err)
+	}
+	c.run(3)
+	for i := range c.N {
+		c.do(i, control.Op{Kind: "accept-incident", Check: "applied-differs", ID: 2, Reason: "the false credit"})
+	}
+	c.run(5)
+	for i := range c.N {
+		if vault, _ := c.vaultPaused(); vault || c.paused() {
+			c.do(i, control.Op{Kind: "unpause", Contract: "all"})
+			c.run(1)
+		}
+	}
 	c.until("the debits of the false credit are applied", 60, func() bool {
 		d, err := c.W.Token(0).Debits(ctx)
 		must(t, err)

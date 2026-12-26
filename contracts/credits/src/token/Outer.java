@@ -549,7 +549,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             ledger.credit(Ledger.EXCHANGE, conv);
             record(1, to, conv, c.u64(5), now);
         }
-        ends[MINT_ORDERS].add(Cert.key(c), Cert.hashStruct(c));
+        byte[] h = Cert.hashStruct(c);
+        ends[MINT_ORDERS].add(Cert.key(c), h);
+        ledger.keep(c.u64(0), h);
     }
 
     /**
@@ -789,6 +791,21 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getOrdersApplied() {
         return ledger.ordersText();
+    }
+
+    /**
+     * For each of the ids id to id + min(n, 256) - 1, joined by \n: the record hash (0x hex) of the applied mint order, the
+     * one its `mintOrders` target end took, or "-" when its slot does not hold that id (never applied, or taken by
+     * id + 256: the last 256 are kept).
+     */
+    @Getter
+    public String getApplied(long id, int n) {
+        StringBuilder b = new StringBuilder();
+        for (long k = id; k < id + Math.min(n, 256); k++) {
+            b.append(k == id ? "" : "\n").append(k >= 0 && ledger.done.has(k) && !ledger.done.has(k + 256)
+                    ? Enc.of(Recs.slice(ledger.hashes, (int) (k % 256) * 32, 32)) : "-");
+        }
+        return b.toString();
     }
 
     /** The held vault view: hour|userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId|at. */

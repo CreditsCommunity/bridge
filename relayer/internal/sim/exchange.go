@@ -64,6 +64,7 @@ type exchangeModel struct {
 	claims  []csClaim // by wallet
 	dust    int64
 	done    doneSet
+	hashes  appliedRing
 	win     [24]int64
 	winHour int64
 	debits  []contracts.DebitRecord
@@ -416,7 +417,9 @@ func (m *exchangeModel) exchangeCredit(c *callCtx, f cert.Fact) int {
 	id := num(f, 0)
 	m.done.add(id)
 	fills := m.applyCredit(c, id, uint8(num(f, 1)), word(f, 2), amt(f, 3), amt(f, 4))
-	m.end("credits").add(f.Key(), f.StructHash(c.w.bridge))
+	h := f.StructHash(c.w.bridge)
+	m.end("credits").add(f.Key(), h)
+	m.hashes.keep(id, h)
 	return fills
 }
 

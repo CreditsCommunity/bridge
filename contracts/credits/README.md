@@ -292,6 +292,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcExchange`** (pruned; `relayMany`, `getCertsDone`; +1,534) | speed C1 | **75,474** | 23 | **77,316** (77,394 / 77,316) |
 | **`CsUsdcCustody`** (pruned; `relayMany`, `getCertsDone`; +1,419) | speed C1 | **73,146** | 30 | **75,305** (75,383 / 75,305) |
 | **`CsUsdcMint`** (pruned; `mintMany`, `reportMany`, `getMintsFrom`, `getCertsDone`; +2,655) | speed C2 | **85,908** | 32 | **87,989** (88,067 / 87,989) |
+| **`CsUsdcToken`** (pruned; the record hashes of the last 256 applied mint orders, `getApplied`; +492 on the build of the commit before) | applied ring | **92,771** | 26 | **94,712** (94,790 / 94,712) |
+| **`CsUsdcExchange`** (pruned; the record hashes of the last 256 applied credits, `getApplied`; +479) | applied ring | **75,953** | 23 | **77,795** (77,873 / 77,795) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -577,7 +579,7 @@ defines classes in name order, so the outer class could not). Wave 2 (`SET0_HASH
 `Json`, types `VaultView MintOrder ExchangeDebits Decision` received and `Burn ExchangeCredit RelayerFlag` emitted,
 `"l6": true` (L6 since Task 16); the modules `Flags` and `Pause` since Task 19, whose bounds builder is
 `tests/bounds/token.py`. The constant `HOLDER_CAP` (`MAX_HOLDERS`) is **22,000**, the largest multiple of 500 at which
-`StateBudgetTest.testTokenWorstCase` stays at or below 1.2 MB (1,215,434 B; 22,500 would be 1,235,434 B). It is in the
+`StateBudgetTest.testTokenWorstCase` stays at or below 1.2 MB (1,223,650 B with the 8 KB of applied hashes of revision 9.22; 22,500 would be 1,243,650 B). It is in the
 manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests);
 `tools/build.py` (so `build --deploy` and `tools/verify_deploy.py`) refuses a non-test Token deploy whose `HOLDER_CAP` is not exactly `22000` or `22000L` (no octal, hex, sign, space or underscore forms).
 
@@ -713,7 +715,7 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCreditsFrom`, `getOpenCredits`,
   `getEpoch`, `getBurn`, `getBurnsFrom`, `getNextWithdrawalId`, `getCertDone`, `getCertsDone`, `getParkedInfo`,
   `getParked` and the common ones.
-  Worst-case state (`unit/token/StateBudgetTest`): 1,518,698 B against a gate of 1,638,400 B (balances 880 KB, 8,192
+  Worst-case state (`unit/token/StateBudgetTest`): 1,526,914 B (revision 9.22: 8 KB of applied order hashes) against a gate of 1,638,400 B (balances 880 KB, 8,192
   parked roots and 4 lists 303 KB, credit records 137 KB for 1,024 open and 512 kept, burn requests 62 KB, decisions
   49 KB with 16 pending values of 1,280 characters, allowances 37 KB, pause 20 KB, flags 14 KB, core 11 KB, 64 voided
   debit ids 0.5 KB).
@@ -1279,6 +1281,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getPause()` | `String` | getPause: kind\|nonce\|by\|second\|since\|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). |
 | `getFlag(String nodeWallet, int reason)` | `String` | on flags.token: seq\|on\|at, 0\|0\|0 for a flag never set (reason 16: unfounded pause). |
 | `getOrdersApplied()` | `String` | mintedBelow\|mintedAbove. |
+| `getApplied(long id, int n)` | `String` | For each of the ids `id` to `id` + min(n, 256) − 1, one line joined by \n: the record hash (0x hex) of the applied mint order, `hashStruct(MintOrder)`, or `-` when its slot does not hold that id (never applied, or `id` + 256 was applied): the last 256 are kept (spec §7.11). |
 | `getVaultView()` | `String` | The held vault view: hour\|userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId\|at. |
 | `getBurn(long id)` | `String` | Burn request id (spec §5.5.2): its Burn relay fields withdrawalId\|kind\|from\|to\|amount\|creditsTo\|fallback (0x hex, amount in 10^-6 units), then \|time; "" when not among the last 512 (no roots: the archives and replay, C1). |
 | `getBurnsFrom(long id, int n)` | `String` | The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. |
@@ -1381,6 +1384,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getDebitsFrom(long id, int n)` | `String` | The kept debits from id, at most n (≤ 100), one getDebit line each. |
 | `getNextDebitId()` | `long` | The id the next debit takes (the next `ExchangeDebits` `fromId` Token must apply). |
 | `getCreditApplied(long creditId)` | `String` | amount\|spent\|fromDebit\|toDebit of an applied credit still kept, or "". |
+| `getApplied(long id, int n)` | `String` | For each of the ids `id` to `id` + min(n, 256) − 1, one line joined by \n: the record hash (0x hex) of the applied credit, `hashStruct(ExchangeCredit)`, or `-` when its slot does not hold that id (never applied, or `id` + 256 was applied): the last 256 are kept (spec §7.11). |
 | `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. A buy (kind 0) can spend `room` − 50,000 csUSDC, a conversion all of it (`BUY_WINDOW`). |
 | `getPot(long epoch)` | `String` | epoch\|pot\|paid\|parts\|closed. |
 | `getEpoch()` | `long` | The current reward epoch (a number). |

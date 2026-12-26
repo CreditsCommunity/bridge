@@ -75,14 +75,14 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 	if e.Ten.Token == nil || e.Ten.Exchange == nil || e.Records == nil {
 		return nil, nil
 	}
-	ends, err := e.Ten.Token.Channels(ctx)
+	ends, err := r.channelsOf(ctx, cert.TargetToken, 0)
 	if err != nil {
-		return nil, fmt.Errorf("loops: watchdog: channels of Token: %w", err)
+		return nil, err
 	}
 	var applied uint64
 	var acc [32]byte
 	found := false
-	for _, x := range ends {
+	for _, x := range ends.list {
 		if x.Channel == "debits" && x.Role == "target" {
 			applied, acc, found = x.Counter, x.Acc, true
 		}

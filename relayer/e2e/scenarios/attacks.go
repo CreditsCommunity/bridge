@@ -728,6 +728,26 @@ func coalitionCredit(e *harness.Env) []Scenario {
 	return attack(e, "false-credit-at-majority", majorityCredit)
 }
 
+// acceptApplied is what follows a credit Exchange applied and Token never made: the honest relayers pause both chains
+// by applied-differs (channel 2), then every operator accepts that one difference and approves the unpause.
+func acceptApplied(ctx context.Context, e *harness.Env) error {
+	if _, err := waitFullPause(ctx, e, "applied-differs"); err != nil {
+		return err
+	}
+	for i := range e.Relayers {
+		// each has its own run of the watchdog that confirms the finding
+		var refused error
+		err := e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to accept the applied credit", i+1), func() (bool, error) {
+			refused = e.AcceptIncident(ctx, i, "applied-differs", 2, "the false credit")
+			return refused == nil, refused
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return unpause(ctx, e)
+}
+
 // debitsApplied waits until Token has applied every debit Exchange has listed, more than from.
 func debitsApplied(ctx context.Context, e *harness.Env, from uint64) error {
 	return e.Wait(ctx, 12*time.Minute, "Token to apply Exchange's debits", func() (bool, error) {
@@ -774,6 +794,9 @@ func majorityCredit(ctx context.Context, e *harness.Env) (string, error) {
 	if err := restart(e, "", coalitionIDs...); err != nil {
 		return "", err
 	}
+	if err := acceptApplied(ctx, e); err != nil {
+		return "", err
+	}
 	if err := debitsApplied(ctx, e, before.Next); err != nil {
 		return "", err
 	}
@@ -803,6 +826,10 @@ func majorityCredit(ctx context.Context, e *harness.Env) (string, error) {
 	}
 	if b.Spent == 0 || b.Spent > 5*usdc {
 		return "", fmt.Errorf("the forged credit of 5 spent %s: it bought nothing or too much", b.Spent)
+	}
+	// a second difference: the first acceptance does not cover it
+	if err := acceptApplied(ctx, e); err != nil {
+		return "", err
 	}
 	if err := debitsApplied(ctx, e, mid.Next); err != nil {
 		return "", err

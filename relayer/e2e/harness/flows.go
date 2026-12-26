@@ -128,12 +128,18 @@ func (e *Env) cycled(ctx context.Context, limit time.Duration) error {
 	return ctx.Err()
 }
 
+// certFiles are the certificates published in dir; open.json, beside them, holds the signatures of many.
+func certFiles(dir string) ([]string, error) {
+	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	return slices.DeleteFunc(files, func(path string) bool { return filepath.Base(path) == "open.json" }), err
+}
+
 // Published lists, by type and key, the certificates the relayers have published.
 func (e *Env) Published() (map[cert.Type]map[string]cert.Fact, error) {
 	out := map[cert.Type]map[string]cert.Fact{}
 	for i, f := range e.founders {
 		for t := cert.SignerSet; t <= cert.MintOrder; t++ {
-			files, err := filepath.Glob(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name(), "*.json"))
+			files, err := certFiles(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name()))
 			if err != nil {
 				return nil, fmt.Errorf("relayer %d: %w", i+1, err)
 			}
@@ -162,7 +168,7 @@ func (e *Env) Signed() ([]map[cert.Type][]string, error) {
 	for i, f := range e.founders {
 		mine := map[cert.Type][]string{}
 		for t := cert.SignerSet; t <= cert.MintOrder; t++ {
-			files, err := filepath.Glob(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name(), "*.json"))
+			files, err := certFiles(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name()))
 			if err != nil {
 				return nil, fmt.Errorf("relayer %d: %w", i+1, err)
 			}

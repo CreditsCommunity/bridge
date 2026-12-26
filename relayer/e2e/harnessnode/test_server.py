@@ -10,6 +10,7 @@ HARNESS_REQUIRE_EXECUTOR=1 (CI) a missing one is a failure.
 """
 import json
 import os
+import signal
 import pathlib
 import socket
 import struct
@@ -762,3 +763,64 @@ def test_flow_names_the_type_of_a_batch(chain, capsys):
         h._flow(t, 0)
     lines = [l.split() for l in capsys.readouterr().out.splitlines() if l.startswith("flow ")]
     assert [l[2] for l in lines] == ["relayMany:MintOrder", "mintMany"]
+
+
+# ---- what the executor ran, and a fresh one ------------------------------------------------------------------------------
+def test_the_two_signals_of_the_harness_count_and_restart(capsys):
+    class Engine:
+        restarts = 0
+
+        def figures(self):
+            return {"runs": 5, "gets": 3, "getSeconds": 0.25, "runsSinceStart": 5, "restarts": self.restarts}
+
+        def restart(self):
+            self.restarts += 1
+            return 0.1
+
+    engine = Engine()
+    before = [(s, signal.getsignal(s)) for s in (signal.SIGUSR1, signal.SIGUSR2)]
+    try:
+        server.controls(engine)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        out = ""
+        for _ in range(100):
+            time.sleep(0.05)
+            out += capsys.readouterr().out
+            if "EXECUTOR restarted" in out:
+                break
+        os.kill(os.getpid(), signal.SIGUSR2)
+        for _ in range(100):
+            time.sleep(0.05)
+            out += capsys.readouterr().out
+            if "EXECUTOR {" in out:
+                break
+    finally:
+        [signal.signal(s, h) for s, h in before]
+    said = [line for line in out.splitlines() if line.startswith("EXECUTOR ")]
+    assert said[0].startswith("EXECUTOR restarted in ")
+    assert json.loads(said[1][len("EXECUTOR "):]) == {"runs": 5, "gets": 3, "getSeconds": 0.25, "runsSinceStart": 5,
+                                                    "restarts": 1}
+
+
+def test_a_fresh_executor_loses_no_run_and_the_runs_are_counted(real, registry):
+    engine = real.chain.engine
+    pid, at_start = engine.ex.proc.pid, engine.figures()
+    stop, answers = threading.Event(), []
+
+    def ask():
+        while not stop.is_set():
+            answers.append(real.TransactionFlow(getter(MASTER, registry, "getState")).status.code)
+    asking = [threading.Thread(target=ask) for _ in range(4)]
+    [t.start() for t in asking]
+    time.sleep(2)
+    before = len(answers)
+    engine.restart()
+    time.sleep(2)
+    stop.set()
+    [t.join() for t in asking]
+    now = engine.figures()
+    assert engine.ex.proc.pid != pid and before > 0 and len(answers) > before and set(answers) == {0}
+    # every getter asked is a run; the runs of the process begin again, those of the node do not
+    assert now["gets"] - at_start["gets"] == len(answers) and now["runs"] - at_start["runs"] == len(answers)
+    assert 0 < now["runsSinceStart"] <= len(answers) - before + 4 and now["restarts"] == at_start["restarts"] + 1
+    assert now["getSeconds"] > at_start["getSeconds"]

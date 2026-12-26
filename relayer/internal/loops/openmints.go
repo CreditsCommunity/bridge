@@ -316,6 +316,6 @@ func (e *Env) witnessSig(id uint64, own [32]byte) (f cert.Fact, sig [65]byte, ok
 		}
 		return f, sig, false, err
 	}
-	sig, err = e.Signer.SignDigest(cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e)))
+	sig, err = e.SignerFor(ForWitness).SignDigest(cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e)))
 	return f, sig, err == nil, err
 }

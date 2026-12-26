@@ -393,7 +393,27 @@ func (r *wdRun) guarded(ctx context.Context, c wdCheck) (found []Failure, err er
 }
 
 func (r *wdRun) save() error {
-	return errors.Join(r.e.saveReport(watchdogReport, r.s), r.e.saveReport(watchdogLedger, r.l))
+	err := r.e.saveReport(watchdogReport, r.s)
+	if lerr := r.e.saveReport(watchdogLedger, r.l); lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	return errors.Join(err, r.signBack())
+}
+
+// signBack moves the signing back to the ids the saved ledger no longer holds as false. Not before it is saved: a
+// withdrawal step that reads the ledger as it was would pass an id again and move the cursor past it for good. Doing
+// it twice, after a crash before the second save, does no harm.
+func (r *wdRun) signBack() error {
+	if len(r.l.SignAgain) == 0 {
+		return nil
+	}
+	for _, id := range sortedKeys(r.l.SignAgain) {
+		if err := r.e.signAgain(id); err != nil {
+			return err
+		}
+		delete(r.l.SignAgain, id)
+	}
+	return r.e.saveReport(watchdogLedger, r.l)
 }
 
 // seenMs is the node's time of an observation made now: the head's time and what has passed here since the head was
@@ -553,6 +573,9 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	// one pause a cycle: again only when a later failure is critical and none before it was
 	paused, critical := false, false
 	found, incomplete := r.run(ctx, func(f []Failure) error {
+		if e.OnFailure != nil {
+			e.OnFailure()
+		}
 		// kept first: a crash in the pause must not lose that signing is stopped
 		err := e.Store.SetFlag(watchdogFlag, true)
 		worse := slices.ContainsFunc(f, func(x Failure) bool { return x.Critical })

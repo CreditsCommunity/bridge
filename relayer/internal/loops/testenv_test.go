@@ -46,7 +46,9 @@ type env struct {
 	PubDir string
 	Peers  publish.PeerFetcher
 	Pipe   *pipeline.Pipeline
-	Rand   *rand.Rand
+	// purposes, when set, sees what each signature of the env is asked for.
+	purposes func(loops.Purpose)
+	Rand     *rand.Rand
 	// L is the loops' environment over the same parts; Faults and Signer go into both.
 	L      *loops.Env
 	Faults faults.Set
@@ -100,7 +102,7 @@ func (e *env) start(t *testing.T) {
 		Store: e.Store, Pub: e.Pub, Peers: e.Peers,
 		Ten:     func() contracts.Ten { return e.Ten },
 		Balance: func(ctx context.Context) (units.CS, error) { return w.Chain().Balance(ctx, id.NodeWallet) },
-		Vault:   w.VaultAddress(), ChainID: w.ChainID(), Bridge: w.Bridge(), Signer: id.Signer,
+		Vault:   w.VaultAddress(), ChainID: w.ChainID(), Bridge: w.Bridge(), Signer: noting{id.Signer, e, t},
 		Self: id.NodeWallet, Clock: w.Clock, Rand: e.Rand, Faults: e.Faults,
 		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
@@ -136,7 +138,7 @@ func (e *env) start(t *testing.T) {
 		Self: loops.SelfInfo{NodeWallet: id.NodeWallet, Signer: id.Signer.Address()},
 		Ten:  e.Ten, Chain: w.Chain(), Watch: credits.NewWatch(w.Chain(), e.Store, 10, 100, w.Clock.Now),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(e.I), Pipe: e.Pipe, Store: e.Store,
-		Pub: e.Pub, Peers: e.Peers, Signer: id.Signer, Clock: w.Clock, Rand: e.Rand, Faults: e.Faults, Cfg: cfg,
+		Pub: e.Pub, Peers: e.Peers, Signer: noting{id.Signer, e, t}, Pauser: id.Signer, Clock: w.Clock, Rand: e.Rand, Faults: e.Faults, Cfg: cfg,
 		MemberURLs: func() map[common.Address]string { return e.urls },
 	}
 }

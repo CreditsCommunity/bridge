@@ -101,7 +101,8 @@ func TestAcceptIncidentRefused(t *testing.T) {
 	raw, err = json.Marshal(ledger)
 	must(t, err)
 	must(t, g.Nodes[0].st.PutReport("watchdog/ledger", raw))
-	if _, err := g.S.Execute(ctx, p.ID, nil); err == nil || !strings.Contains(err.Error(), "changed") {
+	// without the run of the guard of the other commands: its watchdog writes the ledger anew
+	if _, err := g.S.Service.Execute(ctx, p.ID, nil); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatal(err)
 	}
 	list, err := g.S.Incidents(ctx)

@@ -511,7 +511,7 @@ func (e *Env) pauseVault(ctx context.Context, critical bool) (*signedPause, erro
 // finalized block and at most an hour past it.
 func SignPause(e *Env, nonce, deadline uint64) ([65]byte, error) {
 	var none [65]byte
-	if e.Finalized == nil || e.Signer == nil {
+	if e.Finalized == nil || e.pauser() == nil {
 		return none, errors.New("loops: pause: no finalized block or no signer")
 	}
 	now := e.Finalized.Time
@@ -522,11 +522,11 @@ func SignPause(e *Env, nonce, deadline uint64) ([65]byte, error) {
 	if err != nil {
 		return none, err
 	}
-	sig, err := e.Signer.SignDigest(digest)
+	sig, err := e.pauser().SignDigest(digest)
 	if err != nil {
 		return none, fmt.Errorf("loops: pause: %w", err)
 	}
-	if err := e.Store.RecordPauseSig(e.Signer.Address(), nonce, deadline, hash, sig, now); err != nil {
+	if err := e.Store.RecordPauseSig(e.pauser().Address(), nonce, deadline, hash, sig, now); err != nil {
 		return none, fmt.Errorf("loops: pause: %w", err)
 	}
 	return sig, nil

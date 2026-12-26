@@ -28,7 +28,6 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
-	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -104,6 +103,16 @@ type SnapshotWaiter interface {
 
 var _ StoreAPI = (*store.Store)(nil)
 
+// Signer is the relayer's certificate key; *keys.ECKey is one.
+type Signer = pipeline.Signer
+
+func (e *Env) pauser() Signer {
+	if e.Pauser != nil {
+		return e.Pauser
+	}
+	return e.Signer
+}
+
 // SelfInfo is who this relayer is.
 type SelfInfo struct {
 	NodeWallet [32]byte
@@ -150,8 +159,15 @@ type Env struct {
 	Store     StoreAPI
 	Pub       *publish.Publisher
 	Peers     publish.PeerFetcher
-	Signer    *keys.ECKey
-	Clock     clock.Clock
+	// Signer makes the signatures of certificates, claims and vault updates; in a relayer it asks the gate.
+	Signer Signer
+	// Bind, when set, is ctx for a signature of the pipeline made outside a step (an operator's command).
+	Bind func(context.Context) context.Context
+	// Seen is the head as the node gave it at the last Rehead; Health vouches for no block above the verdict's.
+	Seen credits.Health
+	// Pauser signs the vault's Pause, which follows a revocation at once and so asks no gate; nil: Signer.
+	Pauser Signer
+	Clock  clock.Clock
 	// headReadAt is when the head of Health was read, by Clock.
 	headReadAt time.Time
 	Rand       *rand.Rand
@@ -187,6 +203,8 @@ type Env struct {
 	WatchdogOK bool
 	// Waits are the checks of the last run of the watchdog that are not complete yet.
 	Waits []Wait
+	// OnFailure, when set, runs when the watchdog finds its first failure, before anything else is done about it.
+	OnFailure func()
 	// Verdict, when set, is whether the watchdog of the present cycle passed: for a step that runs on long after
 	// the cycle that started it (review G5 M-4).
 	Verdict func() bool
@@ -252,6 +270,12 @@ type Env struct {
 	Run context.Context
 	// Sends keeps the sends of the vault's pause to one at a time, shared by the Envs of a relayer; nil: this Env's.
 	Sends *PauseSends
+	// Current are the values of the verdict in force now; false: there is none, or it is too old to act on. nil: no
+	// relayer keeps one, and the step's own values stand.
+	Current func() (*Env, bool)
+	// Rewinds keeps the withdrawal step's cursor behind a move back of the watchdog; nil: this Env's own.
+	Rewinds *Rewind
+	rewound uint64
 	// DeployWarned is set once the warning of polygon.vault_deploy_block is out, shared by the Envs of a relayer;
 	// nil: this Env's.
 	DeployWarned *atomic.Bool

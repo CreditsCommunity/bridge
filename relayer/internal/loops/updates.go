@@ -81,16 +81,16 @@ func (e *Env) hashMessage(m eip712.Message) (hash, digest [32]byte, err error) {
 // SignAndPublish records this relayer's signature of the vault update (kind, nonce) and publishes it. Another message
 // already signed for the pair is store.ErrConflict: nothing is published.
 func SignAndPublish(e *Env, kind string, nonce uint64, m eip712.Message) error {
-	return e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig)
+	return e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig, ForOperator)
 }
 
 // ReplaceAndPublish is SignAndPublish for an operator who asked for m in the place of the message signed before.
 func ReplaceAndPublish(e *Env, kind string, nonce uint64, m eip712.Message) error {
-	return e.signAndPublish(kind, nonce, m, e.Store.ReplaceVaultSig)
+	return e.signAndPublish(kind, nonce, m, e.Store.ReplaceVaultSig, ForOperator)
 }
 
 func (e *Env) signAndPublish(kind string, nonce uint64, m eip712.Message,
-	record func(string, uint64, [32]byte, [65]byte) error) error {
+	record func(string, uint64, [32]byte, [65]byte) error, p Purpose) error {
 	hash, digest, err := e.hashMessage(m)
 	if err != nil {
 		return err
@@ -99,7 +99,7 @@ func (e *Env) signAndPublish(kind string, nonce uint64, m eip712.Message,
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	sig, err := e.Signer.SignDigest(digest)
+	sig, err := e.SignerFor(p).SignDigest(digest)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
@@ -114,7 +114,7 @@ func (e *Env) signAndPublish(kind string, nonce uint64, m eip712.Message,
 	if err != nil {
 		return fmt.Errorf("loops: %s %d: %w", kind, nonce, err)
 	}
-	if sig, err = e.ownVaultSig(kind, nonce, hash, digest, stored); err != nil {
+	if sig, err = e.ownVaultSig(kind, nonce, hash, digest, stored, p); err != nil {
 		return err
 	}
 	return e.publishUpdate(kind, nonce, data, hash, sig)
@@ -419,6 +419,7 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 		return err
 	}
 	var chosen eip712.Message
+	purpose := ForNothing
 	for _, a := range list {
 		if a.ExecutedAtMs > deepMs {
 			break
@@ -451,6 +452,13 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 			continue
 		}
 		chosen = m
+		switch {
+		case lowering:
+			purpose = ForLowering
+		case kind == "cap" || kind == "migration":
+			// the gate asks of every verdict what is asked above of the step's own values
+			purpose = ForRelease
+		}
 		break
 	}
 	if chosen == nil {
@@ -464,7 +472,7 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 	if isSigned && hash != signed {
 		record = e.Store.ReplaceVaultSig
 	}
-	return e.signAndPublish(kind, nonce, chosen, record)
+	return e.signAndPublish(kind, nonce, chosen, record, purpose)
 }
 
 // publishSignerSet publishes this relayer's signature of the set the vault takes next, which SetsStep recorded.
@@ -494,7 +502,7 @@ func (e *Env) publishSignerSet(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loops: set %d: %w", nonce, err)
 	}
-	if sig, err = e.ownVaultSig(vaultSignerSet, nonce, hash, eip712.Digest(domain, m), sig); err != nil {
+	if sig, err = e.ownVaultSig(vaultSignerSet, nonce, hash, eip712.Digest(domain, m), sig, ForSignerSet); err != nil {
 		return err
 	}
 	return e.publishUpdate(vaultSignerSet, nonce, data, hash, sig)

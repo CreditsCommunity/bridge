@@ -69,12 +69,25 @@ type Watch struct {
 
 	generation atomic.Uint64 // of the Update that may be relied on
 	mu         sync.Mutex    // one Update at a time
-	lastHead   int64         // the highest head seen by this process
+	seen       *followed
 }
+
+// followed is what the watches of one store share: a lock around the stored hashes, how often they were written and
+// the highest head seen by this process.
+type followed struct {
+	mu       sync.Mutex
+	version  uint64
+	lastHead int64
+}
+
+// Share makes w follow the chain with o, as two watches of one store must: else one takes the other's half-written
+// blocks for a gap, or its older reading for blocks that were removed. Call it before the first Update.
+func (w *Watch) Share(o *Watch) { w.seen = o.seen }
 
 // NewWatch returns a watch; the first Update reports an impossible confirmations or proofDepth.
 func NewWatch(c Chain, s HashStore, confirmations, proofDepth int64, now func() time.Time) *Watch {
-	return &Watch{chain: c, store: s, confirmations: confirmations, proofDepth: proofDepth, now: now}
+	return &Watch{chain: c, store: s, confirmations: confirmations, proofDepth: proofDepth, now: now,
+		seen: &followed{}}
 }
 
 func (w *Watch) near(blockMs int64) bool {
@@ -92,17 +105,33 @@ func (w *Watch) Update(ctx context.Context) (Health, error) {
 		return Health{}, fmt.Errorf("credits: block watch with %d confirmations and proof depth %d",
 			w.confirmations, w.proofDepth)
 	}
-	sync, err := w.chain.Sync(ctx)
-	if err != nil {
-		return Health{}, err
-	}
-	head := sync.LastBlock
-	if head < 0 || sync.CurrRound < 0 {
-		return Health{}, badResponse("negative sync state")
-	}
-	headTime, err := w.follow(ctx, head)
-	if err != nil {
-		return Health{}, fmt.Errorf("credits: block watch at %d: %w", head, err)
+	// A reading during which another watch wrote may be older than what it wrote: it is made again. No lock is held
+	// over a call to the node, so that a watch never waits for another one's.
+	var head, headTime int64
+	var sync SyncInfo
+	for tries := 0; ; tries++ {
+		w.seen.mu.Lock()
+		version := w.seen.version
+		w.seen.mu.Unlock()
+		var err error
+		if sync, err = w.chain.Sync(ctx); err != nil {
+			return Health{}, err
+		}
+		head = sync.LastBlock
+		if head < 0 || sync.CurrRound < 0 {
+			return Health{}, badResponse("negative sync state")
+		}
+		var overtaken bool
+		headTime, overtaken, err = w.follow(ctx, head, version)
+		if err != nil {
+			return Health{}, fmt.Errorf("credits: block watch at %d: %w", head, err)
+		}
+		if !overtaken {
+			break
+		}
+		if err := ctx.Err(); err != nil || tries >= maxOvertaken {
+			return Health{}, fmt.Errorf("credits: block watch at %d: overtaken %d times: %w", head, tries+1, err)
+		}
 	}
 	uncertain, err := w.store.UncertainSeq()
 	if err != nil {
@@ -116,16 +145,30 @@ func (w *Watch) Update(ctx context.Context) (Health, error) {
 	}, nil
 }
 
-// follow brings the stored hashes up to head, records an uncertain block and returns head's block time.
-func (w *Watch) follow(ctx context.Context, head int64) (int64, error) {
+// maxOvertaken bounds how often a reading is made again because another watch wrote during it.
+const maxOvertaken = 100
+
+// follow brings the stored hashes up to head, records an uncertain block and returns head's block time. overtaken: the
+// hashes were written since version, so nothing was written now.
+func (w *Watch) follow(ctx context.Context, head int64, version uint64) (at int64, overtaken bool, err error) {
+	w.seen.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			w.seen.mu.Unlock()
+		}
+	}()
+	if w.seen.version != version {
+		return 0, true, nil
+	}
 	keep := w.proofDepth + 2*w.confirmations
 	newest, found, err := w.newestStored(head, keep)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	mark := int64(-1)
-	if head < w.lastHead {
-		mark = w.lastHead // blocks were removed
+	if head < w.seen.lastHead {
+		mark = w.seen.lastHead // blocks were removed
 	}
 	var low int64
 	if !found || head-newest > w.proofDepth {
@@ -139,7 +182,7 @@ func (w *Watch) follow(ctx context.Context, head int64) (int64, error) {
 		low = max(0, min(newest, head)-2*w.confirmations+1)
 		for seq, bottom := newest, max(0, newest-keep+1); seq >= bottom; seq-- {
 			if _, ok, err := w.store.BlockHash(seq); err != nil {
-				return 0, err
+				return 0, false, err
 			} else if !ok {
 				mark = max(mark, head) // a gap in what was stored
 				break
@@ -147,16 +190,25 @@ func (w *Watch) follow(ctx context.Context, head int64) (int64, error) {
 		}
 	}
 
+	w.seen.mu.Unlock()
+	locked = false
 	blocks, err := w.blocks(ctx, head, low)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
+	w.seen.mu.Lock()
+	locked = true
+	if w.seen.version != version {
+		return 0, true, nil
+	}
+	// from here on the store may change, also when a write fails part of the way
+	w.seen.version++
 	var changed []Block // oldest first, so that an interrupted write leaves no gap
 	for i := len(blocks) - 1; i >= 0; i-- {
 		b := blocks[i]
 		old, ok, err := w.store.BlockHash(b.Seq)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if ok && !bytes.Equal(old, b.Hash) {
 			mark = max(mark, b.Seq)
@@ -169,7 +221,7 @@ func (w *Watch) follow(ctx context.Context, head int64) (int64, error) {
 			previous = blocks[i+1].Hash
 		} else if b.Seq > 0 {
 			if previous, _, err = w.store.BlockHash(b.Seq - 1); err != nil {
-				return 0, err
+				return 0, false, err
 			}
 		}
 		if previous != nil && !bytes.Equal(previous, b.PrevHash) {
@@ -180,21 +232,21 @@ func (w *Watch) follow(ctx context.Context, head int64) (int64, error) {
 	// The mark goes first: once the new hashes are stored, the change cannot be seen again.
 	if mark >= 0 {
 		if err := w.store.SetUncertainSeq(mark); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 	for _, b := range changed {
 		if err := w.store.PutBlockHash(b.Seq, b.Hash); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 	if len(changed) > 0 && head >= keep {
 		if err := w.store.PruneBelow(head - keep + 1); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
-	w.lastHead = max(w.lastHead, head)
-	return blocks[0].TimeMs, nil
+	w.seen.lastHead = max(w.seen.lastHead, head)
+	return blocks[0].TimeMs, false, nil
 }
 
 // newestStored is the highest block within keep of head that has a stored hash.

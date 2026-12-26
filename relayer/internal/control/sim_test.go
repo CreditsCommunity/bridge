@@ -48,7 +48,7 @@ func must(t testing.TB, err error) {
 type rig struct {
 	W     *sim.World
 	Nodes []*node
-	S     *control.Service // of node 0
+	S     operator // of node 0
 }
 
 type node struct {
@@ -215,7 +215,7 @@ func newRig(t testing.TB, o sim.Options, n int, alter ...func(*node)) *rig {
 		g.Nodes = append(g.Nodes, x)
 		x.start(t)
 	}
-	g.S = control.NewService(g.Nodes[0].r, control.Options{})
+	g.S = newOperator(g.Nodes[0])
 	return g
 }
 
@@ -308,4 +308,27 @@ func marshal(t testing.TB, v any) string {
 	b, err := json.Marshal(v)
 	must(t, err)
 	return string(b)
+}
+
+// operator is the service as an operator of a running relayer meets it: the guard has run within the last seconds,
+// while the simulated clock of these tests jumps by more than a verdict lasts between a cycle and a command.
+type operator struct {
+	*control.Service
+	x *node
+}
+
+func newOperator(x *node) operator { return operator{control.NewService(x.r, control.Options{}), x} }
+
+func (o operator) Prepare(ctx context.Context, op control.Op) (control.Plan, error) {
+	if err := o.x.r.GuardRun(ctx); err != nil {
+		return control.Plan{}, err
+	}
+	return o.Service.Prepare(ctx, op)
+}
+
+func (o operator) Execute(ctx context.Context, id string, sig []byte) (control.Result, error) {
+	if err := o.x.r.GuardRun(ctx); err != nil {
+		return control.Result{}, err
+	}
+	return o.Service.Execute(ctx, id, sig)
 }

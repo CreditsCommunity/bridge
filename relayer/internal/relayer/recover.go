@@ -37,7 +37,6 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/period"
-	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
@@ -65,8 +64,13 @@ const (
 // settled, reads again what was sent, writes again the claim files that are gone and checks that the blocks of the
 // burns signed in the last day are still in the chain. Until it has passed, nothing is signed.
 func (r *Relayer) Recover(ctx context.Context) error {
-	r.cycle.Lock()
-	defer r.cycle.Unlock()
+	r.slow.run.Lock()
+	defer r.slow.run.Unlock()
+	r.slow.mu.Lock()
+	defer r.slow.mu.Unlock()
+	if r.closed.Load() {
+		return errors.New("relayer: closed")
+	}
 	return r.attempt(ctx)
 }
 
@@ -90,7 +94,7 @@ type ownCert struct {
 // night M-6, M-7). Nothing else is signed for a subject left out: a first signature reads the own file first, and taking
 // it fails for the same reason.
 func (r *Relayer) requeue(ctx context.Context) {
-	if len(r.leftOut) == 0 && !r.took.Load() || r.d.Clock.Now().Sub(r.attempted).Abs() < recoverRetry {
+	if len(r.leftOut) == 0 && len(r.unpublished) == 0 && !r.took.Load() || r.d.Clock.Now().Sub(r.attempted).Abs() < recoverRetry {
 		return
 	}
 	r.attempted = r.d.Clock.Now()
@@ -111,15 +115,60 @@ func (r *Relayer) requeue(ctx context.Context) {
 			r.leftOut = append(r.leftOut, c)
 		}
 	}
-	if !r.took.Swap(false) {
+	took := r.took.Swap(false)
+	if !took && len(r.unpublished) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, recoverLimit)
 	defer cancel()
-	if err := r.pipe.Restore(ctx); err != nil && !onlyFull(err) {
+	e := r.newEnv("requeue", r.d.Ten)
+	src, id := r.latest.Load().env, uint64(0)
+	before, live := r.gate.last()
+	if live {
+		src, id = before.env, before.id
+	}
+	r.adopt(e, src, id)
+	// the depth and the health are of a reading of its own: the verdict's belongs to the guard's watch, whose next run
+	// moves it on
+	if live {
+		if err := e.Rehead(ctx, src.Health.Head); err != nil {
+			r.log.Warn("the node's head is not read, nothing is signed", "error", err)
+		}
+		r.revokeIfBack(before, e.Seen)
+	}
+	unpublished := r.unpublished
+	r.unpublished = nil
+	for _, w := range unpublished {
+		if err := r.republish(ctx, e, w); err != nil {
+			r.unpublished = append(r.unpublished, w)
+		}
+	}
+	if !took {
+		return
+	}
+	if err := r.pipe.Restore(withStamp(ctx, id, e)); err != nil && (!onlyLater(err) || errors.Is(err, ErrRefused)) {
 		r.took.Store(true) // queued at the next try
 		r.log.Warn("what was taken into the store is not queued yet", "error", err)
 	}
+}
+
+// republish writes again the claim file of withdrawal id when it is gone. One that no verdict allows yet is kept for
+// requeue.
+func (r *Relayer) republish(ctx context.Context, e *loops.Env, id uint64) error {
+	e.Alarms = nil
+	err := e.Republish(ctx, id)
+	if errors.Is(err, ErrRefused) {
+		r.unpublished = append(r.unpublished, id)
+		return nil
+	}
+	if err != nil {
+		r.log.Warn("a claim file is not written again", "withdrawalId", id, "error", err)
+		return err
+	}
+	for _, name := range e.Alarms {
+		r.raise(name, true, "withdrawal "+strconv.FormatUint(id, 10))
+	}
+	return nil
 }
 
 // recover is one attempt. Each part that asks a node or a server has recoverLimit of its own. The parts that only
@@ -128,6 +177,10 @@ func (r *Relayer) requeue(ctx context.Context) {
 // (stress S2-3). They are made once in a process; a later attempt goes on after them.
 func (r *Relayer) recover(ctx context.Context) error {
 	defer r.gather()
+	r.unpublished = nil
+	if r.forget.Swap(false) {
+		r.filesRead, r.restored = false, false
+	}
 	whole := ctx
 	bounded := func() (context.Context, context.CancelFunc) { return context.WithTimeout(whole, recoverLimit) }
 	ctx, cancel := bounded()
@@ -179,6 +232,12 @@ func (r *Relayer) recover(ctx context.Context) error {
 
 	// the pause for a removed burn does not wait for the posts
 	e := r.newEnv("recover", r.d.GuardTen)
+	// what is signed here is signed under the verdict of the last run of the guard; before the first there is none
+	var under uint64
+	if v, ok := r.gate.last(); ok {
+		under = v.id
+	}
+	e.Signer = envSigner{r: r, e: e, id: under}
 	e.Rotated = len(r.former) > 0
 	errValues := e.Refresh(ctx)
 	if errValues != nil {
@@ -204,6 +263,16 @@ func (r *Relayer) recover(ctx context.Context) error {
 		return fmt.Errorf("relayer: own posts in Registry: %w", errPosts)
 	}
 
+	// signed with the values of the verdict it is signed under, and the depth of the reading just made
+	signing := e
+	if v, ok := r.gate.last(); ok && errValues == nil {
+		signing = r.newEnv("recover", r.d.GuardTen)
+		under = v.id
+		r.adopt(signing, v.env, under)
+		signing.AdoptReading(e)
+		signing.Rotated = e.Rotated
+	}
+
 	if !r.restored {
 		// which copies hold a former key is in the values: without them Restore would withdraw its signatures
 		// (review night N-2)
@@ -211,8 +280,13 @@ func (r *Relayer) recover(ctx context.Context) error {
 			return fmt.Errorf("relayer: values, needed after a rotation: %w", errValues)
 		}
 		r.took.Store(false) // it queues all that is in the store
-		if err := r.pipe.Restore(whole); err != nil && !onlyFull(err) {
-			return fmt.Errorf("relayer: %w", err)
+		if err := r.pipe.Restore(withStamp(whole, under, signing)); err != nil {
+			if !onlyLater(err) {
+				return fmt.Errorf("relayer: %w", err)
+			}
+			if errors.Is(err, ErrRefused) {
+				r.took.Store(true) // signed under the next verdict (requeue)
+			}
 		}
 		r.restored = true
 	}
@@ -231,14 +305,11 @@ func (r *Relayer) recover(ctx context.Context) error {
 	}
 	slices.Sort(unpaid)
 	for _, id := range slices.Compact(unpaid) {
-		if err := e.Republish(ctx, id); err != nil {
+		if err := r.republish(ctx, signing, id); err != nil {
 			return fmt.Errorf("relayer: %w", err)
 		}
-		for _, name := range e.Alarms {
-			r.raise(name, true, "withdrawal "+strconv.FormatUint(id, 10))
-		}
 	}
-	r.recovered = true
+	r.recovered.Store(true)
 	// the checks of a new store found no trace of a lost one: genesis-sign need not ask the own URL
 	if lost, err := r.d.Store.Flag(FlagStoreLost); err != nil {
 		return fmt.Errorf("relayer: %w", err)
@@ -259,19 +330,6 @@ func (r *Relayer) noOwnGenesis(ctx context.Context) bool {
 	}
 	_, err = r.d.Own.Cert(ctx, url, cert.Genesis, "0")
 	return errors.Is(err, publish.ErrPeerNotFound)
-}
-
-// onlyFull reports that every error of err is the pipeline's full queue: those certificates are queued later.
-func onlyFull(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, e := range joined.Unwrap() {
-			if !onlyFull(e) {
-				return false
-			}
-		}
-		return true
-	}
-	return errors.Is(err, pipeline.ErrQueueFull)
 }
 
 // checkBlocks pauses when the Credits block of a burn signed lately is not the one signed from: the burn may be gone.

@@ -111,6 +111,8 @@ func TestMintHistoryOutrunsNoParticipation(t *testing.T) {
 	for range 45 {
 		junk(125)
 		x.cycle(t)
+		// one reading a cycle, however long the machine takes over it: the time and the calls move on only after it
+		x.r.Settle()
 		g.W.Advance(61 * time.Second)
 	}
 	key := "0:" + strconv.Itoa(int(cert.TargetMint))

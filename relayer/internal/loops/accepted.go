@@ -50,6 +50,10 @@ func (e *Env) acceptedFalse() (map[uint64][32]byte, error) {
 
 // signAgain brings the signing back to id, which may have been passed as a false record.
 func (e *Env) signAgain(id uint64) error {
+	r := e.rewinds()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.n++
 	cursor, err := e.Store.Cursor(store.CurNextWithdrawalToSign)
 	if err == nil && id < cursor {
 		err = e.Store.SetCursor(store.CurNextWithdrawalToSign, id)

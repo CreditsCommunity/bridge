@@ -177,7 +177,7 @@ func (e *Env) certifyFalseClaim(ctx context.Context, id uint64, history []contra
 	}
 	// a Bind that cannot be relayed does not hold the certificate back: Bonds answers state and is asked again
 	bindErr := e.bindSigner(ctx, history, rec)
-	err = e.Pipe.Sign(ctx, pipeline.Item{Fact: rec.Fact(), Seq: seq, Targets: []cert.Target{cert.TargetBonds}})
+	err = e.Pipe.Sign(pipeline.WithLowering(ctx), pipeline.Item{Fact: rec.Fact(), Seq: seq, Targets: []cert.Target{cert.TargetBonds}})
 	if errors.Is(err, store.ErrConflict) {
 		e.alarm(AlarmCertConflict, "falseId", id, "error", err)
 		return false, bindErr

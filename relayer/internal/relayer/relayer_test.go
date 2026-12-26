@@ -151,6 +151,7 @@ func TestRecoverRepublishesMissingFiles(t *testing.T) {
 		must(t, os.Remove(filepath.Join(x.tree(), p)))
 	}
 	x.restart(t)
+	must(t, x.r.GuardRun(ctx)) // restart checks come after the guard's first run
 	must(t, x.r.Recover(ctx))
 	after := files(t, x.tree())
 	for _, p := range gone {

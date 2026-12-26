@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"maps"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -46,14 +49,14 @@ func (e *Env) HeadAge() time.Duration {
 // node is still in sync and whether a block became uncertain; it vouches for no block above cycleHead, the head the cycle
 // started with, which is the one the watchdog saw. The time of the cycle, View.NowMs, stays.
 func (e *Env) Rehead(ctx context.Context, cycleHead int64) error {
-	e.Health = credits.Health{}
+	e.Health, e.Seen = credits.Health{}, credits.Health{}
 	read := e.Clock.Now()
 	h, err := e.Watch.Update(ctx)
 	if err != nil {
 		e.alarm(AlarmHeadStale, "critical", false, "details", "the node's head could not be read again: "+err.Error())
 		return fmt.Errorf("loops: %w", err)
 	}
-	e.Health, e.headReadAt = h.Under(cycleHead), read
+	e.Health, e.headReadAt, e.Seen = h.Under(cycleHead), read, h
 	if !h.Synced {
 		e.alarm(AlarmHeadStale, "critical", false, "details", "the node is not in sync: nothing that needs a block "+
 			"at depth is signed", "head", h.Head, "headTimeMs", h.HeadTimeMs)
@@ -151,6 +154,43 @@ func address(s string) (common.Address, error) {
 func (e *Env) AdoptVerdict(w *Env) {
 	e.WatchdogOK, e.Invariant, e.guard, e.openSuspicion = w.WatchdogOK, w.Invariant, w.guard, w.openSuspicion
 	e.Waits = w.Waits
+}
+
+// AdoptReading takes from's reading of the node, vouching for no block above the head e has: the head of the verdict.
+func (e *Env) AdoptReading(from *Env) {
+	e.Health, e.headReadAt = from.Health.Under(e.Health.Head), from.headReadAt
+}
+
+// Snapshot is a copy of the values and the verdict of e that shares nothing e's next run writes.
+func (e *Env) Snapshot() *Env {
+	c := &Env{Self: e.Self, Clock: e.Clock}
+	c.Adopt(e)
+	c.Self.MemberIndex = maps.Clone(e.Self.MemberIndex)
+	c.Waits, c.guard.failing = slices.Clone(e.Waits), slices.Clone(e.guard.failing)
+	if s := e.guard.slashes; s != nil {
+		c.guard.slashes = &matchedSlashes{next: s.next, unmatched: maps.Clone(s.unmatched)}
+	}
+	c.View.Copies = maps.Clone(e.View.Copies)
+	for t, set := range c.View.Copies {
+		set.Members = slices.Clone(set.Members)
+		c.View.Copies[t] = set
+	}
+	if m := e.View.MintMismatch; m != nil {
+		x := *m
+		c.View.MintMismatch = &x
+	}
+	if l := e.View.BlockDepositLimit; l != nil {
+		x := *l
+		c.View.BlockDepositLimit = &x
+	}
+	if g := e.View.Genesis; g != nil {
+		x := *g
+		c.View.Genesis = &x
+	}
+	if e.Finalized != nil {
+		c.Finalized = types.CopyHeader(e.Finalized)
+	}
+	return c
 }
 
 // NoVerdict is that of a watchdog that did not finish: a failed one, with a suspicion open.

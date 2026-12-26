@@ -8,6 +8,7 @@
 package relayer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -145,15 +146,22 @@ type Deps struct {
 	OnStep func(name string)
 }
 
-// Relayer is one relayer. Cycle, Recover, Run and Locked exclude each other.
+// Relayer is one relayer. It runs three loops over its steps (lane.go): the guard, the money lane and the slow loop.
+// Cycle runs the steps of all three once, in one go. Locked excludes the steps of all three.
 type Relayer struct {
 	d    Deps
 	log  *slog.Logger
 	pipe *pipeline.Pipeline
 	arch *archive.Archive
 
-	// cycle is held by a cycle; what follows up to mu is its own.
+	// cycle is held by Cycle and Close.
 	cycle sync.Mutex
+	// guardLoop, lane, slow are the three loops; whole is the order of the steps of a Cycle.
+	guardLoop, lane, slow, whole *loop
+	// latest are the values of the last run of the guard, for when there is no verdict.
+	latest atomic.Pointer[values]
+	// chain is what the block watches of this relayer share.
+	chain *credits.Watch
 	// base is the context of every step; stop ends it.
 	base context.Context
 	// pauseReads are the reads of Token's state a critical pause left running; they end with base
@@ -161,35 +169,37 @@ type Relayer struct {
 	// genesis is the genesis Registry holds, for all the Envs
 	genesis    loops.GenesisHold
 	pauseSends *loops.PauseSends
+	rewinds    loops.Rewind
 	// deployWarned: the warning of polygon.vault_deploy_block is out
 	deployWarned atomic.Bool
 	stop         context.CancelFunc
 
 	refresh, watchdog, escalate, repause, prepare *task
-	// head reads the node's head again in a slow cycle; cycleHead is the head the cycle started with
+	// head reads the node's head again in a slow cycle
 	head *task
-	// filesRead and restored: the parts of the restart checks that read only this machine are made (recover.go)
+	// filesRead and restored: the parts of the restart checks that read only this machine are made (recover.go).
+	// They are the slow loop's; forget asks it to make them again.
 	filesRead, restored bool
+	forget              atomic.Bool
 	// leftOut are the own lists of epochs not taken back yet; took says that a certificate was taken into the store
 	// since Restore last ran. The steps set it too.
-	leftOut   []ownCert
-	took      atomic.Bool
-	cycleHead int64
-	steps     []*task
-	// resume is the step a cycle that ran out of budget starts from.
-	resume int
-	// now are the values of the running cycle.
-	now       *loops.Env
+	leftOut []ownCert
+	// unpublished are the withdrawals whose claim file is still to be written again (recover.go).
+	unpublished []uint64
+	took        atomic.Bool
+	steps       []*task
+	// gathering keeps the alarms and the status to one writer; heldUntil and status are under it.
+	gathering sync.Mutex
 	heldUntil int64 // the end of the hold last logged, ms
-	recovered bool
-	closed    bool
-	status    chan struct{} // closed when the status being written is
+	recovered atomic.Bool
+	closed    atomic.Bool
+	// hot: the pipeline has fresh work on its way, so the loops pause shorter.
+	hot    atomic.Bool
+	status chan struct{} // closed when the status being written is
 
-	// maySign is read by the pipeline's signer.
-	maySign   atomic.Bool
+	// gate holds the verdict and is the only way to a signature (gate.go).
+	gate      gate
 	watchOnly atomic.Bool
-	// verdictOK is read by the steps that run on past their cycle.
-	verdictOK atomic.Bool
 	// attempted is when the restart checks were last tried; postScan is the reading of Registry's posts that they
 	// go on with.
 	attempted time.Time
@@ -237,13 +247,21 @@ type task struct {
 	background  bool
 	group       string // steps of one group write the same rows of the store: one runs at a time
 	yields      *task  // of the group: a cycle that held it back for this one does not start this one again first
+	// loop is the loop the step is of; its lock is held while the step is waited for.
+	loop *loop
 
-	// the cycle's own
+	// held: the last run of its loop that would have run it found its group busy
+	held bool
+	// id is the verdict the run under way began with, 0 for none.
+	id uint64
+
+	// mu guards what follows: a step ends on its own goroutine, and every loop gathers the alarms.
+	mu      sync.Mutex
 	last    time.Time
 	started time.Time
-	done    chan outcome // while the step is alive
-	// held: the last cycle that would have run it found its group busy
-	held bool
+	done    chan struct{} // closed when the run ends; nil while none is alive
+	// left: the run under way is not waited for any more
+	left bool
 	// of the last run that ended
 	alarms   []string
 	panicked bool
@@ -255,18 +273,6 @@ type outcome struct {
 	err      error
 	alarms   []string
 	panicked bool
-}
-
-// signer keeps the pipeline from signing while this relayer must sign nothing.
-type signer struct{ r *Relayer }
-
-func (s signer) Address() common.Address { return s.r.d.Signer.Address() }
-
-func (s signer) SignDigest(d [32]byte) ([65]byte, error) {
-	if !s.r.maySign.Load() || s.r.watchOnly.Load() {
-		return [65]byte{}, errors.New("relayer: signing is stopped")
-	}
-	return s.r.d.Signer.SignDigest(d)
 }
 
 // records is the archive as one Env reads it: a Get that the archive's lock holds is left at ctx's end, and no
@@ -348,7 +354,8 @@ func New(d Deps) (*Relayer, error) {
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.pauseReads = loops.NewPauseReads(r.base)
 	r.pauseSends = &loops.PauseSends{}
-	r.maySign.Store(true)
+	r.gate.now = monotonic(d.Clock)
+	r.chain = credits.NewWatch(d.Chain, d.Store, d.Cfg.Credits.Confirmations, d.Cfg.ProofDepth(), d.Clock.Now)
 	r.watchOnly.Store(true) // until a record of this node wallet is read
 
 	bridge := key32(d.Cfg.Contracts.Registry)
@@ -394,13 +401,16 @@ func New(d Deps) (*Relayer, error) {
 		Prior: r.prior, MaxInFlight: d.Cfg.Credits.MaxInFlight, Turn: d.Cfg.Credits.SubmitTurn.Duration,
 		Wallet: d.Wallet,
 	})
-	r.now = r.newEnv("cycle", d.Ten)
+	blank := &loops.Env{Self: r.decisionsBy.Self, Clock: d.Clock}
+	blank.NoVerdict()
+	r.latest.Store(&values{env: blank, found: guarded{watchdog: "unknown"}})
 	r.wire()
 	if r.firstWave {
 		r.keepFirstWaveSteps()
 		log.Info("first wave: Registry and Bonds only; the bootstrap steps run, nothing else is signed or sent, " +
 			"and the watchdog does not run")
 	}
+	r.split()
 	return r, nil
 }
 
@@ -429,17 +439,20 @@ func (r *Relayer) claimCalls() func(context.Context, common.Hash) ([]loops.Claim
 func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 	d := r.d
 	var relayerID uint64
-	return &loops.Env{
+	e := &loops.Env{
 		Self: loops.SelfInfo{NodeWallet: d.NodeWallet, Signer: d.Signer.Address(), RelayerID: relayerID},
 		Ten:  ten, Chain: d.Chain, Polygon: d.Polygon, Vault: d.Vault, Submitter: d.Submitter, Pipe: r.pipe,
 		Watch: credits.NewWatch(d.Chain, d.Store, d.Cfg.Credits.Confirmations, d.Cfg.ProofDepth(), d.Clock.Now),
-		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
+		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Pauser: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
-		Sends: r.pauseSends, DeployWarned: &r.deployWarned, Genesis: &r.genesis,
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Current: r.currentOf(0), Reads: r.pauseReads, Run: r.base,
+		Sends: r.pauseSends, Rewinds: &r.rewinds, DeployWarned: &r.deployWarned, Genesis: &r.genesis,
 		IndexUnread: r.indexUnread,
 	}
+	e.Signer = envSigner{r: r, e: e}
+	e.Watch.Share(r.chain)
+	return e
 }
 
 // stepOf is a task of a step function with an Env of its own.
@@ -467,6 +480,7 @@ func (r *Relayer) wire() {
 	// the watchdog never waits for the pipeline: its status is written by this package
 	r.watchdog = r.guardStep("Watchdog", loops.WatchdogStep)
 	r.watchdog.env.Pipe = nil
+	r.watchdog.env.OnFailure = r.gate.drop
 	r.watchdog.wait, r.watchdog.limit = guardWait, guardWait
 
 	r.escalate = r.guardStep("EscalateFull", loops.EscalateFull)
@@ -483,10 +497,17 @@ func (r *Relayer) wire() {
 	})
 
 	// with the watch of the refresh: one reading of the node at a time, and the newest is the one relied on
-	r.head = r.guardStep("Head", func(ctx context.Context, e *loops.Env) error {
-		return e.Rehead(ctx, r.cycleHead)
-	})
-	r.head.env.Watch = r.refresh.env.Watch
+	r.guardLoop, r.lane, r.slow = &loop{}, &loop{own: true}, &loop{own: true, budget: true}
+	for _, t := range []*task{r.refresh, r.watchdog, r.escalate, r.repause, r.prepare} {
+		t.loop = r.guardLoop
+	}
+	r.lane.head, r.slow.head = r.headTask(r.lane), r.headTask(r.slow)
+	// a Cycle reads the head with the watch of the refresh: it runs no guard beside its steps
+	r.whole = &loop{budget: true}
+	r.whole.head = r.headTask(r.whole)
+	r.whole.head.env.Watch = r.refresh.env.Watch
+	r.whole.head.loop = r.slow
+	r.head = r.whole.head
 
 	add := func(t *task) *task { r.steps = append(r.steps, t); return t }
 	plain := func(name string, f func(context.Context, *loops.Env) error) *task { return add(r.stepOf(name, f)) }
@@ -590,12 +611,36 @@ func (r *Relayer) wire() {
 	background(plain("Parked", loops.ParkedStep))
 }
 
-// ControlEnv is an Env of the values and the verdict of the last cycle for one operator's command (package control).
-// Call it under Locked.
+// ControlEnv is an Env of the values and the last verdict for one operator's command (package control). Call it under
+// Locked. What it signs, it signs under that verdict, with its own reading of the node's head made at that moment.
 func (r *Relayer) ControlEnv() *loops.Env {
 	e := r.newEnv("ctl", r.d.Ten)
-	e.Adopt(r.now)
+	src, id := r.latest.Load().env, uint64(0)
+	if v, ok := r.gate.last(); ok {
+		src, id = v.env, v.id
+	}
+	r.adopt(e, src, id)
+	head := src.Health.Head
+	e.Signer = operatorSigner{r: r, e: e, id: id, head: head}
+	e.Bind = func(ctx context.Context) context.Context {
+		before, _ := r.gate.last()
+		if err := e.Rehead(ctx, head); err != nil {
+			r.log.Warn("the node's head is not read, nothing is signed", "error", err)
+		}
+		r.revokeIfBack(before, e.Seen)
+		return withStamp(ctx, id, e)
+	}
 	return e
+}
+
+// adopt takes into e the values of from, and signs under the verdict id.
+func (r *Relayer) adopt(e, from *loops.Env, id uint64) {
+	e.Adopt(from)
+	e.Current = r.currentOf(id)
+	// nil stays nil: a watch-only relayer signs nothing
+	if e.Signer != nil {
+		e.Signer = envSigner{r: r, e: e, id: id}
+	}
 }
 
 // Wallet is the hold of the node wallet, nil when there is none.
@@ -625,8 +670,39 @@ func (r *Relayer) noteHold() int64 {
 // Replayer replays contracts, nil without an executor.
 func (r *Relayer) Replayer() *archive.Replayer { return r.d.Replayer }
 
-// Verdict is whether the watchdog of the last cycle passed.
-func (r *Relayer) Verdict() bool { return r.verdictOK.Load() }
+// Verdict is whether there is a verdict, not revoked, whose watchdog passed. How old it may be to sign under is the
+// gate's to judge.
+func (r *Relayer) Verdict() bool {
+	v, ok := r.gate.last()
+	return ok && v.ok
+}
+
+// current are the values of the verdict in force, for what is asked right before USDC is sent. Unlike a signature such
+// a send passes no gate, so the age is asked here: with the guard stuck nothing revokes.
+func (r *Relayer) current() (*loops.Env, bool) {
+	v, ok := r.gate.current()
+	if !ok {
+		return nil, false
+	}
+	return v.env, true
+}
+
+// currentOf is what a step that began with verdict id asks right before USDC is sent: the values of the verdict in
+// force, or none when since its own one was revoked or dropped, or the one in force was read on a node not in sync
+// (spec 7.5).
+func (r *Relayer) currentOf(id uint64) func() (*loops.Env, bool) {
+	broke, held := r.gate.brokeAt(id)
+	return func() (*loops.Env, bool) {
+		if !held {
+			return nil, false
+		}
+		v, ok := r.gate.currentSince(broke)
+		if !ok {
+			return nil, false
+		}
+		return v.env, true
+	}
+}
 
 // Pipeline is the relayer's signature pipeline.
 func (r *Relayer) Pipeline() *pipeline.Pipeline { return r.pipe }
@@ -635,11 +711,14 @@ func (r *Relayer) Pipeline() *pipeline.Pipeline { return r.pipe }
 // sent.
 func (r *Relayer) WatchOnly() bool { return r.watchOnly.Load() }
 
-// Locked runs f while no cycle runs, and not at all once the relayer is closed.
+// Locked runs f while no step is run, and not at all once the relayer is closed. It waits for the step each loop is
+// running, not for a whole run of a loop; the guard is taken last, so that it waits for no other loop through f.
 func (r *Relayer) Locked(f func() error) error {
-	r.cycle.Lock()
-	defer r.cycle.Unlock()
-	if r.closed {
+	for _, l := range []*loop{r.slow, r.lane, r.guardLoop} {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+	}
+	if r.closed.Load() {
 		return errors.New("relayer: closed")
 	}
 	return f()
@@ -714,21 +793,30 @@ func (readOnlyToken) PauseCall(context.Context, string) error {
 
 // ---- running a task -----------------------------------------------------------------------------
 
-// collect takes the outcome of a task that ended after the cycle had stopped waiting for it.
-func (r *Relayer) collect(t *task) (alive bool) {
-	if t.done == nil {
-		return false
-	}
-	select {
-	case o := <-t.done:
-		r.ended(t, o)
-		return false
-	default:
-		return true
-	}
+// alive says that a run of t has not ended.
+func (r *Relayer) alive(t *task) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.done != nil
 }
 
+// completed says that the last run of t ended, and without a panic.
+func (r *Relayer) completed(t *task) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.done == nil && !t.panicked
+}
+
+func (r *Relayer) lastAlarms(t *task) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.alarms
+}
+
+// ended takes the outcome of a run of t, on the run's own goroutine.
 func (r *Relayer) ended(t *task, o outcome) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.done, t.alarms, t.panicked = nil, o.alarms, o.panicked
 	// a step cut by its deadline again and again has an alarm that names it; one that stopped at its own budget and
 	// kept its place has not failed, and runs again soon
@@ -748,6 +836,8 @@ func (r *Relayer) ended(t *task, o outcome) {
 		r.log.Info("the step stopped at its time budget and goes on in its next run", "step", t.name)
 	case errors.Is(o.err, archive.ErrReplaying), errors.Is(o.err, archive.ErrUnverified):
 		r.log.Info("waiting for the archive", "step", t.name, "error", o.err)
+	case errors.Is(o.err, ErrRefused):
+		r.log.Info("not signed: the step goes on with the next verdict", "step", t.name, "error", o.err)
 	case errors.Is(o.err, credits.ErrHeld):
 		r.log.Info("not sent: the node wallet is held", "step", t.name, "error", o.err)
 	default:
@@ -760,6 +850,10 @@ func (r *Relayer) ended(t *task, o outcome) {
 // is not an alarm. A step's own deadline, t.limit, is not that.
 func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 	stopped := func() bool { return ctx.Err() != nil || r.base.Err() != nil }
+	if t.loop != nil { // a task of a test is of none
+		t.loop.mu.Lock()
+		defer t.loop.mu.Unlock()
+	}
 	if stopped() {
 		return false
 	}
@@ -768,9 +862,12 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 	}
 	// the timer first: it measures the wait, not the step's start
 	timer := r.d.After(t.wait)
-	done := make(chan outcome, 1)
-	t.done, t.started = done, r.d.Clock.Now()
+	done := make(chan struct{})
+	t.mu.Lock()
+	t.done, t.started, t.left = done, r.d.Clock.Now(), false
+	t.mu.Unlock()
 	sctx, cancel := context.WithTimeout(r.base, t.limit)
+	sctx = withStamp(sctx, t.id, t.env)
 	stopWith := context.AfterFunc(ctx, cancel)
 	go func() {
 		var o outcome
@@ -782,7 +879,8 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 			}
 			stopWith()
 			cancel()
-			done <- o
+			r.ended(t, o)
+			close(done)
 		}()
 		if r.d.OnStep != nil {
 			r.d.OnStep(t.name)
@@ -794,16 +892,25 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 			o.alarms = slices.Clone(t.env.Alarms)
 		}
 	}()
+	leave := func() {
+		t.mu.Lock()
+		t.left = true
+		t.mu.Unlock()
+	}
 	select {
-	case o := <-done:
-		r.ended(t, o)
-		return !o.panicked
+	case <-done:
+		return r.completed(t)
 	case <-timer:
+		leave()
 		if !t.background {
 			r.log.Error("alarm "+AlarmStepHung, "step", t.name, "waited", t.wait)
 		}
 		return false
 	case <-ctx.Done():
+		leave()
+		return false
+	case <-r.base.Done():
+		leave()
 		return false
 	}
 }
@@ -811,17 +918,19 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 // groupBusy says that another task of t's group is alive.
 func (r *Relayer) groupBusy(t *task) bool {
 	return t.group != "" && slices.ContainsFunc(r.steps, func(o *task) bool {
-		return o != t && o.group == t.group && r.collect(o)
+		return o != t && o.group == t.group && r.alive(o)
 	})
 }
 
-// run runs a task with the values of the cycle, unless it is still alive or not yet due.
-func (r *Relayer) run(ctx context.Context, t *task) (ok bool) {
-	if r.collect(t) {
+// run runs a task with the values of base, under the verdict id, unless it is still alive or not yet due.
+func (r *Relayer) run(ctx context.Context, t *task, base *loops.Env, id uint64) (ok bool) {
+	if r.alive(t) {
 		return false
 	}
 	now := r.d.Clock.Now()
+	t.mu.Lock()
 	due := t.every <= 0 || t.last.IsZero() || now.Sub(t.last) >= t.every || !now.After(t.last)
+	t.mu.Unlock()
 	if r.groupBusy(t) {
 		t.held = due
 		return false
@@ -833,9 +942,12 @@ func (r *Relayer) run(ctx context.Context, t *task) (ok bool) {
 		t.yields.held = false
 		return true
 	}
-	t.held, t.last = false, now
+	t.held, t.id = false, id
+	t.mu.Lock()
+	t.last = now
+	t.mu.Unlock()
 	if t.env != nil {
-		t.env.Adopt(r.now)
+		r.adopt(t.env, base, id)
 	}
 	return r.do(ctx, t)
 }
@@ -850,13 +962,42 @@ func (r *Relayer) probe() error {
 	return nil
 }
 
-// Cycle runs the steps once. A step that fails, hangs or panics does not stop the others; only a store that no
-// longer answers is an error.
+// Cycle runs the steps of the three loops once, the guard first, then the others in their order. A step that fails,
+// hangs or panics does not stop the others; only a store that no longer answers is an error.
 func (r *Relayer) Cycle(ctx context.Context) error {
 	r.cycle.Lock()
 	defer r.cycle.Unlock()
 	defer meter.Since("(cycle)", time.Now())
-	if r.closed {
+	for _, l := range []*loop{r.guardLoop, r.lane, r.slow} {
+		l.run.Lock()
+		defer l.run.Unlock()
+	}
+	if err := r.ready(ctx); err != nil {
+		return err
+	}
+	// the watchdog and the pause first: a restart check that does not end holds neither back
+	found := r.guard(ctx)
+	r.restartChecks(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	r.publishStatus(found, true)
+	r.whole.read = nil
+	r.runSteps(ctx, r.whole)
+	r.noteHot()
+	// at a stop the status stays as it was: a step still running is not hung
+	if ctx.Err() == nil {
+		r.publishStatus(found, true)
+	}
+	if err := r.probe(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// ready says why no run of a loop starts: the relayer is closed, or its store does not answer.
+func (r *Relayer) ready(ctx context.Context) error {
+	if r.closed.Load() {
 		return errors.New("relayer: closed")
 	}
 	if err := r.probe(); err != nil {
@@ -868,179 +1009,174 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 			return err
 		}
 		if !read {
-			return ctx.Err()
+			return cmp.Or(ctx.Err(), errNotRead)
 		}
 	}
-	// the watchdog and the pause first: a restart check that does not end holds neither back
-	verdict := r.guard(ctx)
-	if now := r.d.Clock.Now(); ctx.Err() == nil && !r.recovered && now.Sub(r.attempted).Abs() >= recoverRetry {
+	return nil
+}
+
+// restartChecks makes the restart checks again while they have not passed, and queues what was taken back since.
+func (r *Relayer) restartChecks(ctx context.Context) {
+	r.slow.mu.Lock()
+	defer r.slow.mu.Unlock()
+	if now := r.d.Clock.Now(); ctx.Err() == nil && !r.recovered.Load() && now.Sub(r.attempted).Abs() >= recoverRetry {
 		if err := r.attempt(ctx); err != nil {
 			r.log.Error("restart checks not passed, nothing is signed", "error", err)
 		}
-		r.maySign.Store(verdict.watched)
-		verdict.signing = verdict.watched && r.recovered && !r.watchOnly.Load()
 	}
-	if r.recovered && ctx.Err() == nil {
+	if r.recovered.Load() && ctx.Err() == nil {
 		r.requeue(ctx)
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	r.publishStatus(verdict)
-	r.loops(ctx, verdict)
-	// at a stop the status stays as it was: a step still running is not hung
-	if ctx.Err() == nil {
-		r.publishStatus(verdict)
-	}
-	if err := r.probe(); err != nil {
-		return err
-	}
-	return ctx.Err()
 }
 
-// verdict is what the start of a cycle found.
-type verdict struct {
-	refreshed, watched, signing bool
-	watchdog                    string // ok, failing, unknown
-	waits                       []loops.Wait
+// guarded is what a run of the guard found.
+type guarded struct {
+	refreshed, watched bool
+	watchdog           string // ok, failing, unknown
+	waits              []loops.Wait
 }
 
-// guard is the start of a cycle: the values, the watchdog and the pause.
-func (r *Relayer) guard(ctx context.Context) verdict {
-	v := verdict{watchdog: "unknown"}
-	blank := &loops.Env{Self: r.now.Self}
-	blank.Self.MemberIndex = nil
-	r.now.Adopt(blank)
-	r.now.NoVerdict()
-	if !r.collect(r.refresh) {
+// values are what a run of the guard leaves beside the verdict: the values read, with no watchdog's result.
+type values struct {
+	env   *loops.Env
+	found guarded
+}
+
+// guard is one run of the guard: the values, the watchdog, the verdict and the pause.
+func (r *Relayer) guard(ctx context.Context) guarded {
+	v := guarded{watchdog: "unknown"}
+	began := r.gate.now()
+	// a revocation by another loop from here on voids this run, also one made while the values are read
+	since := r.gate.revocations()
+	before, _ := r.gate.last()
+	now := &loops.Env{Self: r.latest.Load().env.Self, Clock: r.d.Clock}
+	now.Self.MemberIndex = nil
+	now.NoVerdict()
+	if !r.alive(r.refresh) {
 		r.do(ctx, r.refresh)
-		if r.refresh.done == nil && !r.refresh.panicked && r.refresh.env.Health.Head != 0 {
+		if r.completed(r.refresh) && r.refresh.env.Health.Head != 0 {
 			v.refreshed = true
-			r.now.Adopt(r.refresh.env)
+			now.Adopt(r.refresh.env)
 		}
 	}
+	if v.refreshed {
+		// what this run's own reading finds ends the verdict before it, not the one it is about to publish
+		if r.back(before, now.Health) {
+			r.gate.drop()
+		}
+	} else {
+		r.gate.revoke("the values were not read")
+	}
 	r.mu.Lock()
-	r.depth = r.now.Health
-	r.keyBehind = r.now.FormerKeyAt()
+	r.depth = now.Health
+	r.keyBehind = now.FormerKeyAt()
 	r.mu.Unlock()
-	r.cycleHead = r.now.Health.Head
-	if !r.collect(r.head) {
+	if !r.alive(r.head) {
+		r.head.mu.Lock()
 		r.head.alarms = nil // of a slow cycle before this one
+		r.head.mu.Unlock()
+	}
+	publish := func(ok bool) {
+		r.gate.publish(&verdict{began: began, env: now.Snapshot(), ok: ok}, since)
+	}
+	keep := func() {
+		e := now.Snapshot()
+		e.NoVerdict()
+		r.latest.Store(&values{env: e, found: v})
 	}
 
 	if r.firstWave {
+		// the bootstrap steps sign under it; nothing that needs a watchdog is signed
+		keep()
+		if v.refreshed {
+			publish(false)
+		}
 		return v // no watchdog and no pause: there is no Token and no vault
 	}
 	watchOnly := r.watchOnly.Load()
-	if !r.collect(r.watchdog) {
+	if !r.alive(r.watchdog) {
 		w := r.watchdog.env
-		w.Signer, w.Submitter, w.Ten.Token = r.d.Signer, r.d.Submitter, r.d.GuardTen.Token
+		w.Submitter, w.Ten.Token = r.d.Submitter, r.d.GuardTen.Token
+		w.Signer, w.Pauser = envSigner{r: r, e: w}, r.d.Signer
 		if watchOnly {
-			w.Signer, w.Submitter = nil, nil
+			w.Signer, w.Pauser, w.Submitter = nil, nil, nil
 			if r.d.GuardTen.Token != nil { // wrapped, a nil Token would look like one
 				w.Ten.Token = readOnlyToken{r.d.GuardTen.Token}
 			}
 		}
-		if r.run(ctx, r.watchdog) {
+		if r.run(ctx, r.watchdog, now, 0) {
 			v.watched = true
-			r.now.AdoptVerdict(w)
+			now.AdoptVerdict(w)
 			v.waits = w.Waits
 			switch {
 			case w.WatchdogOK:
 				v.watchdog = "ok"
-			case slices.Contains(r.watchdog.alarms, loops.AlarmWatchdogFailure):
+			case slices.Contains(r.lastAlarms(r.watchdog), loops.AlarmWatchdogFailure):
 				v.watchdog = "failing"
 			}
 		}
 	}
-	r.verdictOK.Store(v.watched && v.watchdog == "ok")
-	// a watchdog that did not finish: nothing is signed until it passes again
-	r.maySign.Store(v.watched)
-	v.signing = v.watched && r.recovered && !watchOnly
+	// a watchdog that did not finish leaves no verdict: nothing is signed until one does
+	switch {
+	case watchOnly:
+		r.gate.revoke("not a member")
+	case !v.watched:
+		r.gate.revoke("the watchdog did not finish")
+	case v.refreshed:
+		publish(now.WatchdogOK)
+	}
+	keep()
 	if watchOnly {
-		r.recovered = false // to be made again once there is a record
-		r.filesRead, r.restored = false, false
+		r.recovered.Store(false) // to be made again once there is a record
+		r.forget.Store(true)
 		return v
 	}
-	r.run(ctx, r.escalate)
+	r.run(ctx, r.escalate, now, 0)
 	// the last run that ended found a failure and this one says nothing: the vault pause is offered again
-	if !v.watched && slices.Contains(r.watchdog.alarms, loops.AlarmWatchdogFailure) {
-		r.run(ctx, r.repause)
+	if !v.watched && slices.Contains(r.lastAlarms(r.watchdog), loops.AlarmWatchdogFailure) {
+		r.run(ctx, r.repause, now, 0)
 	}
-	r.run(ctx, r.prepare)
+	r.run(ctx, r.prepare, now, 0)
 	return v
-}
-
-// loops runs the steps, from the one the last cycle's budget left out.
-func (r *Relayer) loops(ctx context.Context, v verdict) {
-	// the first wave has no watchdog: its bootstrap step signs without a verdict, and no other step is scheduled
-	signing := v.signing || r.firstWave && r.recovered
-	start, from := r.d.Clock.Now(), r.resume
-	r.resume = 0
-	for n := range len(r.steps) {
-		i := (from + n) % len(r.steps)
-		t := r.steps[i]
-		if ctx.Err() != nil {
-			return
-		}
-		archiving := t.name == "Archive"
-		switch {
-		case !archiving && (r.watchOnly.Load() || !v.refreshed):
-			continue
-		case t.signs && !signing || t.vault && r.d.Vault == nil || t.queue && !r.recovered:
-			continue
-		}
-		if n > 0 && r.d.Clock.Now().Sub(start) > cycleBudget {
-			r.resume = i
-			r.log.Warn("the cycle's budget is spent; the next one starts here", "step", t.name)
-			return
-		}
-		r.freshHead(ctx)
-		r.run(ctx, t)
-	}
-}
-
-// freshHead reads the node's head again when the cycle's reading is older than headAge (stress S3-4): the steps of
-// a slow cycle would else all find it too old to sign with, without a word. A reading that fails leaves nothing to
-// sign with and raises AlarmHeadStale; one that does not end leaves the old head, and step-hung.
-func (r *Relayer) freshHead(ctx context.Context) {
-	if r.cycleHead == 0 || r.now.HeadAge() < headAge || r.collect(r.head) || r.collect(r.refresh) {
-		return
-	}
-	r.head.env.Adopt(r.now)
-	if !r.do(ctx, r.head) {
-		return
-	}
-	r.now.AdoptHead(r.head.env)
-	r.mu.Lock()
-	r.depth = r.now.Health
-	r.mu.Unlock()
 }
 
 // all are every task.
 func (r *Relayer) all() []*task {
-	return append([]*task{r.refresh, r.watchdog, r.escalate, r.repause, r.prepare, r.head}, r.steps...)
+	return append([]*task{r.refresh, r.watchdog, r.escalate, r.repause, r.prepare, r.head, r.lane.head, r.slow.head},
+		r.steps...)
 }
 
 // gather is the alarms that stand now.
 func (r *Relayer) gather() []string {
+	r.gathering.Lock()
+	defer r.gathering.Unlock()
+	return r.gatherHeld()
+}
+
+func (r *Relayer) gatherHeld() []string {
 	var out []string
 	for _, t := range r.all() {
+		t.mu.Lock()
 		out = append(out, t.alarms...)
 		if t.panicked {
 			out = append(out, AlarmStepPanic)
 		}
-		if r.collect(t) && (!t.background || r.d.Clock.Now().Sub(t.started) > t.limit) {
+		// hung is one that is not waited for any more; a step another loop is running is not
+		if t.done != nil && (!t.background && t.left || t.background && r.d.Clock.Now().Sub(t.started) > t.limit) {
 			out = append(out, AlarmStepHung)
 		}
 		if t.cuts >= stepCuts {
 			out = append(out, AlarmStepCut)
 		}
+		t.mu.Unlock()
+	}
+	if r.gate.lateRuns() >= lateRuns {
+		out = append(out, AlarmVerdictLate)
 	}
 	if r.watchOnly.Load() {
 		out = append(out, AlarmWatchOnly)
 	}
-	if !r.recovered && !r.watchOnly.Load() {
+	if !r.recovered.Load() && !r.watchOnly.Load() {
 		out = append(out, AlarmRestartUnchecked)
 	}
 	why := r.indexUnread()
@@ -1081,9 +1217,12 @@ func (r *Relayer) gather() []string {
 	return slices.Clone(r.alarms)
 }
 
-// publishStatus writes status.json: names and numbers only, no secret and no path of this machine.
-func (r *Relayer) publishStatus(v verdict) {
-	alarms := r.gather()
+// publishStatus writes status.json: names and numbers only, no secret and no path of this machine. wait: until it is
+// written, at most statusWait.
+func (r *Relayer) publishStatus(v guarded, wait bool) {
+	r.gathering.Lock()
+	defer r.gathering.Unlock()
+	alarms := r.gatherHeld()
 	if r.status != nil {
 		select {
 		case <-r.status:
@@ -1091,11 +1230,14 @@ func (r *Relayer) publishStatus(v verdict) {
 			return // still writing the last one
 		}
 	}
-	timer := r.d.After(statusWait)
+	var timer <-chan time.Time
+	if wait {
+		timer = r.d.After(statusWait)
+	}
 	done := make(chan struct{})
 	r.status = done
 	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: loops.Published(v.waits), Version: r.d.Version,
-		AtMs: r.now.View.NowMs, WalletHeldUntilMs: r.noteHold(), Incidents: loops.PublishedIncidents(r.d.Store)}
+		AtMs: r.latest.Load().env.View.NowMs, WalletHeldUntilMs: r.noteHold(), Incidents: loops.PublishedIncidents(r.d.Store)}
 	if n, sum, err := loops.QueueWaiting(r.d.Store); err != nil {
 		r.log.Warn("status.json: the vault queue", "error", err)
 	} else if n > 0 {
@@ -1115,6 +1257,9 @@ func (r *Relayer) publishStatus(v verdict) {
 			r.log.Error("status.json not written", "error", err)
 		}
 	}()
+	if !wait {
+		return
+	}
 	select {
 	case <-done:
 	case <-timer:
@@ -1185,54 +1330,51 @@ func (r *Relayer) Run(ctx context.Context) error {
 		}
 		r.log.Error("restart checks not passed yet, nothing is signed", "error", err)
 	}
-	interval := r.d.Cfg.Relayer.CycleInterval.Duration
-	for {
-		if err := r.Cycle(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-r.d.After(r.pause(interval)):
-		}
-	}
-}
-
-// hotInterval is the pause between two cycles while a certificate signed lately is still on its way: the cycle
-// interval is the idle rhythm, and a deposit or a withdrawal in progress should not wait it out at each of its hops
-// (signed, collected, sent, seen at depth, the next certificate signed).
-const hotInterval = 300 * time.Millisecond
-
-func (r *Relayer) pause(interval time.Duration) time.Duration {
-	if r.pipe != nil && r.pipe.Hot() {
-		return min(interval, hotInterval)
-	}
-	return interval
+	return r.runLoops(ctx)
 }
 
 // Close stops the steps and the replays. It does not close the store.
 func (r *Relayer) Close() {
-	r.cycle.Lock()
-	defer r.cycle.Unlock()
-	if r.closed {
+	if !r.closed.CompareAndSwap(false, true) {
 		return
 	}
-	r.closed = true
+	r.gate.revoke("closed")
 	r.stop()
+	r.cycle.Lock()
+	defer r.cycle.Unlock()
+	for _, l := range []*loop{r.guardLoop, r.lane, r.slow} {
+		l.run.Lock()
+		defer l.run.Unlock()
+	}
+	// an operator's command that is under way ends before the store is closed
+	for _, l := range []*loop{r.slow, r.lane, r.guardLoop} {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+	}
 	deadline := time.After(closeWait)
 	for _, t := range r.all() {
-		if t.done == nil {
+		t.mu.Lock()
+		done := t.done
+		t.mu.Unlock()
+		if done == nil {
 			continue
 		}
 		select {
-		case o := <-t.done:
-			r.ended(t, o)
+		case <-done:
 		case <-deadline:
 			r.log.Error("a step did not stop", "step", t.name)
 			deadline = time.After(0)
+		}
+	}
+	// a status being written ends first: the guard does not wait for it
+	r.gathering.Lock()
+	status := r.status
+	r.gathering.Unlock()
+	if status != nil {
+		select {
+		case <-status:
+		case <-time.After(closeWait):
+			r.log.Error("the status write did not stop")
 		}
 	}
 	closed := make(chan struct{})

@@ -64,7 +64,7 @@ func (l *life) try(i int, op control.Op) bool {
 		l.refusals[fmt.Sprintf("%s: %.90v", name, why)]++
 		return false
 	}
-	s := control.NewService(x.r, control.Options{})
+	s := l.operator(x)
 	p, err := s.Prepare(ctx, op)
 	if err != nil {
 		return refuse(err)

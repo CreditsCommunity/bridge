@@ -20,7 +20,7 @@ import (
 )
 
 // pausedVault is n founders whose vault is paused, and the control service of each.
-func pausedVault(t *testing.T, n int) (*rig, []*control.Service) {
+func pausedVault(t *testing.T, n int) (*rig, []operator) {
 	t.Helper()
 	g := newRig(t, sim.Options{Relayers: n, Founders: n}, n)
 	g.run(t, 2)
@@ -29,9 +29,9 @@ func pausedVault(t *testing.T, n int) (*rig, []*control.Service) {
 	if !g.vaultPaused(t) {
 		t.Fatal("not paused", g.W.LastRefusal())
 	}
-	var all []*control.Service
+	var all []operator
 	for _, x := range g.Nodes {
-		all = append(all, control.NewService(x.r, control.Options{}))
+		all = append(all, newOperator(x))
 	}
 	g.run(t, 1)
 	return g, all
@@ -48,7 +48,7 @@ func shown(p control.Plan, parts ...string) bool {
 	})
 }
 
-func execute(t *testing.T, s *control.Service, op control.Op) {
+func execute(t *testing.T, s operator, op control.Op) {
 	t.Helper()
 	p, err := s.Prepare(ctx, op)
 	must(t, err)
@@ -156,7 +156,7 @@ func TestFounderMessagesAreReplacedOnlyWhenAsked(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			t.Parallel()
 			g := three(t)
-			peer := control.NewService(g.Nodes[1].r, control.Options{})
+			peer := newOperator(g.Nodes[1])
 			execute(t, g.S, control.Op{Kind: op, Members: []string{a}})
 			execute(t, peer, control.Op{Kind: op, Members: []string{a}})
 			_, err := g.S.Prepare(ctx, control.Op{Kind: op, Members: []string{b}})

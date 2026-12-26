@@ -1303,7 +1303,7 @@ func (s *Service) setReturn(ctx context.Context, e *loops.Env, p *prepared) erro
 		return fmt.Errorf("control: the configured signing key is not the record's signer %s", rec.EvmSigner.Hex())
 	}
 	p.plan.Summary = fmt.Sprintf("set the CS return wallet from %s to %s", b58(rec.CsReturn), b58(to))
-	return p.bindBoth(e, rec, to, rec.EvmSigner, false, e.Signer.SignDigest, "setRelayerReturn",
+	return p.bindBoth(e, rec, to, rec.EvmSigner, false, e.SignerFor(loops.ForOperator).SignDigest, "setRelayerReturn",
 		func(ctx context.Context, x *exec, _ [65]byte) error {
 			return x.e.Ten.Registry.SetRelayerReturn(ctx, to, x.sig)
 		})
@@ -1608,6 +1608,9 @@ func (s *Service) resend(ctx context.Context, e *loops.Env, p *prepared) error {
 		ctx, cancel := context.WithTimeout(ctx, readingLimit)
 		defer cancel()
 		x.send(c, func() (string, error) {
+			if x.e.Bind != nil {
+				ctx = x.e.Bind(ctx)
+			}
 			n, err := x.e.Pipe.Resend(ctx, channel, wanted)
 			x.res.Requeued = n
 			return fmt.Sprintf("%d queued again", n), err

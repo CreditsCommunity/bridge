@@ -152,7 +152,7 @@ func TestDifferenceOfAChannelNoLongerJudged(t *testing.T) {
 		t.Fatal("neither fails nor is complete", w.seen, w.err, blocked(t, e, 3))
 	}
 	accept(t, e, "applied-differs", 3)
-	if w := c.clocked(t, e, 2); len(w.found) != 0 || w.err != nil || !w.seen[loops.AlarmPayoutsUnverified] {
+	if w := c.clocked(t, e, 2); len(w.found) != 0 || w.err != nil || !e.alarm(loops.AlarmPayoutsUnverified) {
 		t.Fatal(w.found, w.err, w.seen)
 	}
 }
@@ -162,12 +162,18 @@ func TestDifferenceReachedByAReplacedBlockOfAChannelNoLongerJudged(t *testing.T)
 	t.Parallel()
 	c, e := differThenUnseen(t)
 	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	// seen before a jump primes the stored hashes again
+	deepen(c.W)
+	must(t, e.L.Refresh(ctx))
+	if e.L.Health.LastUncertain == 0 {
+		t.Fatal("the replaced block was not seen")
+	}
 	var w runOutcome
 	for range 3 {
 		deepen(c.W)
 		w = c.clocked(t, e, 1)
 	}
-	if len(w.found) != 0 || w.err != nil || !w.seen[loops.AlarmPayoutsUnverified] {
+	if len(w.found) != 0 || w.err != nil || !e.alarm(loops.AlarmPayoutsUnverified) {
 		t.Fatal(w.found, w.err, w.seen)
 	}
 }

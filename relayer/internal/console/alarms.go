@@ -58,7 +58,7 @@ var alarmTexts = func() map[string]string {
 		"A list of parked balances does not give the root Token holds, for longer than the history takes to show why: it is not served. Check that your node is in sync and read the log of the step Parked and the archive's alarms; if it stays, tell the other relayers.":  "parked-list-differs",
 		"Token has made three quarters of the buckets it can for parked balances; once they are all made nothing more is parked and the ledger grows again. Give your node's executor more heap and tell the other relayers.":                                                 "parked-table",
 		"A Payout part on its way was never seen by this relayer, so the payouts Exchange applied are not compared. Nothing is paused and signing goes on. It stays until the part is delivered; after four epochs what is missing is set aside and it stays until accepted.": "payouts-unverified",
-		"Some applied mint orders or credits can no longer be compared one by one with their source (more than 256 applied between two runs, or a source record kept nowhere). The channel sums still cover them. Nothing is paused; it is said once.":                        "applied-unverified",
+		"Some applied mint orders or credits can no longer be compared one by one with their source (more than 256 applied between two runs, or a source record kept nowhere). The channel sums still count them, but a false pair made to keep a sum is not seen there. Nothing is paused; it is said once.":                        "applied-unverified",
 		"A request of this console crashed. Read the log and report it.": "console-panic",
 		"The web console does not serve. Read the log.":                  "console-down",
 	} {

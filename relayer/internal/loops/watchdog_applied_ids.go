@@ -297,8 +297,11 @@ func (r *wdRun) compareIDs(ctx context.Context, channel string) error {
 		}
 		switch {
 		case errors.Is(err, errGone):
-			gone++
-			settle(id)
+			// a mismatch not yet believed stays open: unread ends it, or the source answers again
+			if _, ok := s.Bad[id]; !ok {
+				gone++
+				settle(id)
+			}
 		case err != nil:
 			errs = append(errs, fmt.Errorf("%w: source of %s %d: %v", errNotYet, channel, id, err))
 		case ok && issued == applied:

@@ -3045,14 +3045,18 @@ first), so a restart never repeats an action with different data.
   issued. On `mintOrders` (Mint → Token), `credits` (Token → Exchange) and `payouts` (Rewards → Exchange) the source's
   end of the channel ([§7.11](#711-channel-checksums)), less the terms of the records issued and not yet applied, is
   the target's: `expected = source.acc − Σ term(issued, not applied) = target.acc` (mod 2^256). The target's end is
-  read first, then the source's: with equal counts the two sums are compared and no more is read. Else the applied ids
+  read first, then the source's: with equal counts and equal sums no more is read. Else (also with equal counts and
+  other sums: a record the source never made counts in the place of one on its way) the applied ids
   are read at the target (all below its watermark or window, and those it says above) and the records on their way at
   the source. An order that left Mint is read from the relayer's records or archive. Rewards shows only the parts of the
   epoch it closed last: while it shows a part not yet delivered the relayer reads it every run and uses what it read
   then; it keeps the term for later only once two readings a confirmation depth apart gave the same, with no new
   uncertain block between, and drops it when a replaced block may have held it (first read within `proofDepth` of an
   uncertain block not more than `proofDepth` behind the head, or within `proofDepth` of the last run before a new
-  mark). A dropped term is unverified, never a proof. Counts that do not add up are not
+  mark). A dropped term is unverified, never a proof. So is the term of a part whose epoch Exchange closed with parts
+  received or whose record there is gone (only a record that shows no part received keeps it: nobody can say of the
+  others whether they were paid); all kept terms are dropped when counts and sums agree. A part that expired unpaid is
+  therefore one never seen. Counts that do not add up are not
   a failure: the reads are made again, three times, after which the run is not complete. More `payouts` parts on their
   way than the two counts allow is a difference (Exchange applied a part that was never issued). Fewer, because this
   relayer never saw a part, is the alarm `payouts-unverified` and no failure; once the same parts have been missing
@@ -3066,7 +3070,9 @@ first), so a restart never repeats an action with different data.
   copies, fail once they have differed, by whatever amounts or words, for one confirmation depth** from the first sight
   and are seen differing then; until then, the run is not complete. The wait ends only with a difference of zero (for
   the copies: a reading of all of them that shows none), an acceptance, or, before the failure, a replaced block; a
-  failure stands while its comparison cannot be made. The operator can accept a difference only once that very value
+  failure stands while its comparison cannot be made. When it can no longer be made at all (`payouts` with a part never
+  seen, not a reading that failed), the first sight counts by itself: with no replaced block it stands after its depth,
+  fails and can be accepted; reached by one it is dropped, and `payouts-unverified` stays. The operator can accept a difference only once that very value
   has stood a depth. An id is believed by its own first sight: read as differing again a depth later, or, when it can
   no longer be read (the target's hash overwritten, the source's record kept nowhere), with a depth passed and no
   replaced block since the first sight; a replaced block reaching an id that cannot be read makes it
@@ -3078,7 +3084,7 @@ first), so a restart never repeats an action with different data.
   is read again and names the id in the finding. Verified ids are not read again, except those
   a replaced block may have changed (as for the payout terms). An id that can no longer be compared (overwritten after
   more than 256 later applications, or its source record kept nowhere) is the alarm `applied-unverified`, once for the
-  stretch and never a failure: the sums cover it. An acceptance covers the difference and the ids found, not a later
+  stretch and never a failure: the sums still count it, though a false pair made to keep a sum is not seen there. An acceptance covers the difference and the ids found, not a later
   one. `checkOrders` (an applied order Mint never had) stays.
 - **Channels** ([§7.11](#711-channel-checksums)): every source end and its target ends aligned. A mismatch or
   lag raises an **alarm only**: it is not a failure that pauses (I29), the applied-against-issued rule above excepted.

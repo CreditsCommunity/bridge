@@ -1102,7 +1102,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   fail once they have differed, by whatever amounts, for a confirmation depth; a difference can be accepted only once
   that very value has stood it (an id by its own first sight, also when it can no longer be read again and no replaced
   block came since). Until then nothing but what lowers risk is signed, and one already failed stays failed while it
-  cannot be read. The details give
+  cannot be read. A `payouts` difference that can no longer be judged, a part never having been seen, stands on its
+  first sight. An accepted credit id that Token had not reached yet changes the difference when Token issues that id:
+  it fails once more. The details give
   the channel, its number (1 `mintOrders`, 2 `credits`, 3 `payouts`), the two counts, the difference and the ids
   applied since about the last agreement. A sum of hashes can be forged by colluders who choose many records
   together, and does not say which record is false, so on `mintOrders` and `credits` every applied id is also compared
@@ -1110,7 +1112,7 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   must be the hash of what the source issued under the id (its record, or this relayer's archive). The finding names
   the ids that differ or were never issued. Ids already compared are not read again, except after a replaced block.
   Ids that can no longer be compared (more than 256 applied between two runs, a new relayer, a source record kept
-  nowhere) raise `applied-unverified` once; the sums cover them. The difference stays for good, so the operator can
+  nowhere) raise `applied-unverified` once; the sums still count them, though not a false pair made to keep them. The difference stays for good, so the operator can
   accept it (`accept-incident applied-differs <number>`): exactly that difference and those ids, anything more fails
   again. Copies with other members cannot be accepted.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
@@ -1383,7 +1385,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `rewards-history-behind` | Rewards' history has not been read to its end for more than an hour of this relayer's clock (a first start, a lost store, a slow node): it derives no payout and takes no payees from it meanwhile. A pass that is cut keeps what it read and goes on at the next step; if the alarm stays, look at the node. |
 | `payees-unsigned` | Past the first hour of an epoch a member of Rewards' copy has no list of payees derived here (the log names the members and why: the delegations are not read; critical in the last 6 hours of the day in which they can be read), or a list derived more than an hour ago is not signed, because this relayer may not sign now (the watchdog has not passed, the restart checks). The lists are read in the epoch's first day whatever the watchdog says and are signed as soon as signing is allowed, until the end of the next epoch. A member whose list does not reach `T` signatures is paid its whole share at its `csReturn`: its delegators get nothing for that epoch. |
 | `payouts-unverified` | A `Payout` part on its way was never seen by this relayer (Rewards shows only the epoch it closed last), so what Exchange applied of `payouts` cannot be compared. Nothing is paused and signing goes on. It stays until the part is delivered. After four epochs no part of then can be received any more (spec 5.7.4): what the two ends differ by is set aside and everything after it is judged. The alarm then stays, with `parts` and `sum`, until the operator accepts exactly those (`accept-incident payouts-unverified 1`): check them first, a false part applied before can be among them. Nothing is paused at any point. |
-| `applied-unverified` | Some applied ids of `mintOrders` or `credits` could not be compared one by one with what their source issued: more than 256 applied between two complete runs, a new relayer, or a source record that is kept nowhere. The channel sums cover them. Nothing is paused; said once for a stretch. |
+| `applied-unverified` | Some applied ids of `mintOrders` or `credits` could not be compared one by one with what their source issued: more than 256 applied between two complete runs, a new relayer, or a source record that is kept nowhere. The channel sums still count them, but a false pair made to keep a sum is not seen there. Nothing is paused; said once for a stretch. |
 | `parked-list-differs` | A stored list of parked balances does not give the root Token holds, for longer than the history takes to show what changed it: the list is not served until it does, so the owners in that bucket cannot make their proof from this relayer. The log names the bucket. Check that your node is in sync, read the log of the step `Parked` and see whether an `archive-gap` or `replay-failed` alarm stands (the leaves come back from another relayer or from a replay). If it stays, tell the other relayers. |
 | `parked-table` | Token has made three quarters of the 8,192 buckets it can make for parked balances. Once all are made nothing more is parked: nobody's money is touched, and the ledger grows again (spec §3.3 items 42 and 43). Give your node's executor more heap, as item 42 says, and tell the other relayers. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |

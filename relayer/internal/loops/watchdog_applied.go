@@ -34,7 +34,7 @@ import (
 const AlarmPayoutsUnverified = "payouts-unverified"
 
 // AlarmAppliedUnverified is a stretch of applied ids that could not be compared one by one with what the source issued.
-// The sums cover them still. Nothing is paused and signing goes on.
+// The sums count them still. Nothing is paused and signing goes on.
 const AlarmAppliedUnverified = "applied-unverified"
 
 const (
@@ -194,7 +194,10 @@ func (r *wdRun) copySet(ctx context.Context, t cert.Target) (contracts.CopySet, 
 // compared is what a comparison of one channel found. judged is false when there is nothing to say.
 type compared struct {
 	judged bool
-	diff   [32]byte
+	// unjudgeable says that no later run can judge it either, as long as what it lacks stays unseen: not a reading
+	// that failed, which may succeed next.
+	unjudgeable bool
+	diff        [32]byte
 	// count is the target's; applied lists the ids applied from about the count of the last agreement on.
 	count, issued uint64
 	applied       string
@@ -247,8 +250,24 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 				x.Since, x.Stood = r.seenAgain(x.Since)
 			}
 		}
+		// what nobody can read again is judged by its first sight: it stands after its depth unless a replaced block
+		// reached it, and then only the channel's own alarm stays
+		dropped := false
+		if got.unjudgeable && x.Since != 0 && !x.Stood {
+			if since, stood := r.seenAgain(x.Since); since != x.Since {
+				x.Diff, x.Head, x.Deep, x.Since, dropped = [32]byte{}, 0, false, 0, true
+			} else {
+				x.Stood = stood
+			}
+		}
+		if got.unjudgeable && x.Diff != ([32]byte{}) && !x.Deep {
+			x.Head, x.Deep = r.seenAgain(x.Head)
+		}
 		x.Records = ids.digest()
 		if x.Diff == ([32]byte{}) && x.Records == ([32]byte{}) {
+			if dropped {
+				delete(r.l.Applied, n)
+			}
 			if got.judged {
 				delete(r.l.Applied, n)
 				r.l.Agreed[c.name] = got.count
@@ -515,10 +534,9 @@ func (r *wdRun) comparedCredits(ctx context.Context) (compared, error) {
 		}
 		out := compared{judged: true, count: dst.Counter, issued: src.Counter}
 		lo := dst.Counter - min(dst.Counter, creditSpan-1)
-		if dst.Counter == src.Counter {
-			if out.diff = less(dst.Acc, src.Acc); out.diff != ([32]byte{}) {
-				out.applied = r.since("credits", lo, nil)
-			}
+		// equal counts and sums are the whole comparison. With other sums what is on its way is still taken off:
+		// a record the source never made counts in the target's place for one of them
+		if dst.Counter == src.Counter && dst.Acc == src.Acc {
 			return out, nil
 		}
 		if src.Counter > lo+backlogMost {
@@ -637,7 +655,9 @@ func (r *wdRun) ordersWaiting(ctx context.Context, below uint64, applied map[uin
 			}
 		}
 	}
-	for id := below; id < lowest && uint64(len(out)) < n; id++ {
+	// one more than n is looked for: an order minted between the two readings takes an evicted one's place, and the
+	// count must then not match
+	for id := below; id < lowest && uint64(len(out)) <= n; id++ {
 		if applied[id] {
 			continue
 		}
@@ -713,7 +733,15 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 		out := compared{judged: true, count: dst.Counter, issued: src.Counter, applied: "parts"}
 		if dst.Counter == src.Counter {
 			out.diff = less(dst.Acc, src.Acc)
-			return out, nil
+			// as for credits, and then nothing is on its way, whatever was kept of it; without the clock of the
+			// epochs what is on its way is not known
+			if out.diff == ([32]byte{}) {
+				clear(r.l.PayoutsDue)
+				return out, nil
+			}
+			if _, _, _, ok := r.e.rewardsClock(); !ok {
+				return out, nil
+			}
 		}
 		// without the clock of the epochs the parts on their way are not known: nothing is judged or kept
 		if _, _, _, ok := r.e.rewardsClock(); !ok {
@@ -755,7 +783,7 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 				continue
 			}
 			r.payoutsUnknown(src.Counter-known+r.l.PayoutsBase.Count, less(expected, less(dst.Acc, r.l.PayoutsBase.Sum)))
-			return compared{}, nil
+			return compared{unjudgeable: true}, nil
 		}
 		out.diff = less(dst.Acc, expected)
 		// more parts on their way than the counts allow is a proof whatever the sums
@@ -863,6 +891,7 @@ func (r *wdRun) payoutsWaiting(ctx context.Context) (map[string][32]byte, error)
 }
 
 // notReceived are those of terms, by part, that Exchange certainly has not received; the others leave the kept ones.
+// Of an epoch Exchange closed, only a record that is there and shows no part received says so.
 func (r *wdRun) notReceived(ctx context.Context, terms map[string][32]byte) (map[string][32]byte, error) {
 	e, due := r.e, r.l.PayoutsDue
 	out := map[string][32]byte{}
@@ -890,8 +919,11 @@ func (r *wdRun) notReceived(ctx context.Context, terms map[string][32]byte) (map
 				if err != nil && !errors.Is(err, contracts.ErrNoRecord) {
 					return nil, fmt.Errorf("pot of %d: %w", ep, err)
 				}
-				if pot.Parts == 0 {
+				if pot.Parts == 0 && pot.Pot != 0 {
 					out[key] = terms[key]
+				} else {
+					// parts were received, or the record of the epoch is gone: whether this one was is unknown
+					delete(due, key)
 				}
 			default:
 				delete(due, key)

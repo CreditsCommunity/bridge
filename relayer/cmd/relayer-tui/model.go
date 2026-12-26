@@ -25,6 +25,10 @@ const (
 	paidEvery     = 10 * time.Minute
 	retryEvery    = 5 * time.Second
 	readLimit     = 2 * time.Minute
+	overdueAfter  = 10 * time.Second
+	// a y answers a question that has been on the screen for this long, after this long without a key
+	readBeforeYes = time.Second
+	quietBeforeY  = 500 * time.Millisecond
 )
 
 type options struct {
@@ -115,8 +119,10 @@ type app struct {
 	alignment reading[[]loops.Alignment]
 	incidents reading[[]loops.Incident]
 	pending   reading[control.Pending]
-	// lost is set while the relayer does not answer: what is shown is old and no action is taken.
+	// lost is set while the relayer does not answer: what is shown is old, and no action but the pause is taken.
 	lost bool
+	// lastKey is when a key came last, prevKey the one before it: an answer is taken only from a quiet keyboard.
+	lastKey, prevKey time.Time
 	// running counts the plans being executed.
 	running int
 }
@@ -135,6 +141,10 @@ func newApp(api control.API, o options) *app {
 func transport(err error) bool {
 	return err != nil && (errors.Unwrap(err) != nil || strings.HasPrefix(err.Error(), "control: the relayer answered "))
 }
+
+// lostBy says that a read shows the connection lost. One that ran out of its own time does not: the relayer is only
+// slow, and takes commands all the same.
+func lostBy(err error) bool { return transport(err) && !errors.Is(err, context.DeadlineExceeded) }
 
 func (a *app) readStatus() tea.Cmd    { return ask(a, &a.status, a.api.Status) }
 func (a *app) readAlignment() tea.Cmd { return ask(a, &a.alignment, a.api.Alignment) }
@@ -188,6 +198,12 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.w, a.h = m.Width, m.Height
+		// the plans are wrapped anew: they are read again
+		for _, s := range a.stack {
+			if p, ok := s.(*planScreen); ok {
+				p.upto, p.seen, p.askedAt = 0, false, time.Time{}
+			}
+		}
 	case tickMsg:
 		life := statusLife
 		if a.lost {
@@ -205,28 +221,27 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = tea.Batch(read, a.clockTick())
 	case answered[control.Status]:
 		take(&a.status, m)
-		a.lost = transport(m.err)
+		if !errors.Is(m.err, context.DeadlineExceeded) {
+			a.lost = transport(m.err)
+		}
 		if !a.lost && m.err == nil && a.status.stale() {
 			cmd = a.readStatus()
 		}
 	case answered[[]loops.Alignment]:
 		take(&a.alignment, m)
-		a.lost = a.lost || transport(m.err)
+		a.lost = a.lost || lostBy(m.err)
 	case answered[[]loops.Incident]:
 		take(&a.incidents, m)
-		a.lost = a.lost || transport(m.err)
+		a.lost = a.lost || lostBy(m.err)
 	case answered[control.Pending]:
 		take(&a.pending, m)
-		a.lost = a.lost || transport(m.err)
-		// a paid read that failed is shown as failed, with its time, as the console does
-		if m.err != nil {
-			a.pending.at = m.began
-		}
+		a.lost = a.lost || lostBy(m.err)
 	case planMsg:
 		cmd = m.to.planned(a, m)
 	case resultMsg:
 		cmd = m.to.executedWith(a, m)
 	case tea.KeyMsg:
+		a.prevKey, a.lastKey = a.lastKey, a.o.now()
 		cmd = a.key(m)
 	}
 	a.settle()
@@ -288,10 +303,6 @@ func (a *app) pageStep() int {
 // emergency is the one key of the pause: the plan of a pause of Token and the vault, from any screen.
 func (a *app) emergency() tea.Cmd {
 	a.flash = ""
-	if a.lost {
-		a.flash = "the pause cannot be sent: no connection to the relayer. It pauses by itself on what its watchdog finds"
-		return nil
-	}
 	if p, ok := a.top().(*planScreen); ok && p.op.Kind == "pause" &&
 		(p.stage == stagePreparing || p.stage == stageSigning || p.stage == stageConfirming) {
 		a.flash = "the plan of the pause is on the screen"
@@ -300,10 +311,19 @@ func (a *app) emergency() tea.Cmd {
 	return a.prepare(control.Op{Kind: "pause", Contract: "all"}, true)
 }
 
+// blocked refuses an operation while the connection is lost. The pause is always tried: a socket that does not answer
+// says so at once.
+func (a *app) blocked(kind string) bool {
+	if !a.lost || kind == "pause" {
+		return false
+	}
+	a.flash = "blocked: no connection to the relayer"
+	return true
+}
+
 // prepare opens the plan of op.
 func (a *app) prepare(op control.Op, emergency bool) tea.Cmd {
-	if a.lost {
-		a.flash = "blocked: no connection to the relayer"
+	if a.blocked(op.Kind) {
 		return nil
 	}
 	s := newPlan(op, emergency)
@@ -321,22 +341,35 @@ func (a *app) prepare(op control.Op, emergency bool) tea.Cmd {
 func (a *app) header() (head []string) {
 	left := "Relayer: " + a.top().title()
 	right := ""
-	if a.status.ok {
+	overdue := a.status.busy && a.o.now().Sub(a.status.began) > overdueAfter
+	switch {
+	case a.status.ok && overdue:
+		right = "read " + clock(a.status.at) + ", overdue"
+	case a.status.ok:
 		right = "read " + clock(a.status.at)
+	case overdue:
+		right = "status overdue"
 	}
 	if gap := a.w - ansi.StringWidth(left) - ansi.StringWidth(right); gap > 0 && right != "" {
 		head = []string{stTitle.Render(left) + strings.Repeat(" ", gap) + stDim.Render(right)}
 	} else {
 		head = []string{stTitle.Render(ansi.Truncate(left, a.w, "…"))}
 	}
+	if a.status.ok {
+		head = append(head, a.stateLine())
+	}
 	p := &page{width: a.w}
 	switch {
 	case a.lost:
 		since := "nothing read yet"
 		if a.status.ok {
-			since = "old, read " + clock(a.status.at)
+			when := clock(a.status.at)
+			if a.status.at.UTC().Format(time.DateOnly) != a.o.now().UTC().Format(time.DateOnly) {
+				when = at(a.status.at.UnixMilli())
+			}
+			since = "old, read " + when
 		}
-		p.put(&stBad, "", "", "CONNECTION LOST: "+since+"; actions blocked")
+		p.put(&stBad, "", "", "CONNECTION LOST: "+since+"; actions blocked but the pause")
 		if a.status.err != nil {
 			p.put(&stDim, "", "", ansi.Truncate(shown(a.status.err.Error()), a.w, "…"))
 		}
@@ -344,6 +377,54 @@ func (a *app) header() (head []string) {
 		p.put(&stBad, "", "", ansi.Truncate("status not read: "+shown(a.status.err.Error()), a.w, "…"))
 	}
 	return append(head, p.lines...)
+}
+
+// stateLine is on every screen: the pauses, the watchdog and how many alarms there are.
+func (a *app) stateLine() string {
+	s := a.status.value
+	var paused []string
+	if s.Pause != nil && s.Pause.Level != "none" {
+		paused = append(paused, clean(s.Pause.Level))
+	}
+	token := len(paused) == 1
+	vault := s.Vault != nil && s.Vault.Paused
+	state := "none"
+	if s.Pause == nil || s.Vault == nil {
+		state = "not read"
+	}
+	long, short := state, state
+	if token {
+		long, short = "Token "+paused[0], paused[0]
+	}
+	if vault {
+		if token {
+			long, short = long+", vault", short+"+vault"
+		} else {
+			long, short = "vault", "vault"
+		}
+	}
+	crit := 0
+	for _, name := range s.Alarms {
+		if critical(name) {
+			crit++
+		}
+	}
+	dog, briefly := clean(s.Watchdog), clean(s.Watchdog)
+	if briefly == "failing" {
+		briefly = "fail"
+	}
+	line := fmt.Sprintf("pause: %s | watchdog %s | alarms %d, critical %d", long, dog, len(s.Alarms), crit)
+	if ansi.StringWidth(line) > a.w {
+		line = fmt.Sprintf("P %s|wd %s|al %d|crit %d", short, briefly, len(s.Alarms), crit)
+	}
+	if ansi.StringWidth(line) > a.w {
+		line = strings.TrimPrefix(line, "P ") // the narrowest: the label goes, never a number
+	}
+	style := stDim
+	if token || vault || s.Watchdog == "failing" || crit > 0 {
+		style = stBad
+	}
+	return style.Render(ansi.Truncate(line, a.w, "…"))
 }
 
 // footer is the keys of the screen; the pause comes first, so that it is never cut.
@@ -379,8 +460,8 @@ func (a *app) layout() (head []string, body *page, foot []string, room int) {
 	return head, body, foot, max(a.h-len(head)-len(foot), 1)
 }
 
-// seer is a screen that wants to know that its body has been shown to its end.
-type seer interface{ sawEnd() }
+// seer is a screen that wants to know that its body has been shown, all of it.
+type seer interface{ saw(from, to, of int) }
 
 // settle keeps the scroll within the body, after whatever changed it.
 func (a *app) settle() {
@@ -396,8 +477,12 @@ func (a *app) settle() {
 	}
 	v.follow = false
 	v.off = max(min(v.off, len(body.lines)-room), 0)
-	if s, ok := a.top().(seer); ok && v.off+room >= len(body.lines) {
-		s.sawEnd()
+	if s, ok := a.top().(seer); ok {
+		to := v.off + room
+		if to < len(body.lines) {
+			to-- // the last line says how many more there are
+		}
+		s.saw(v.off, min(to, len(body.lines)), len(body.lines))
 	}
 }
 
@@ -418,5 +503,8 @@ func (a *app) View() string {
 		out[len(out)-1] = stDim.Render(ansi.Truncate(fmt.Sprintf("-- %d more lines: pgdn --", more+1), a.w, ""))
 	}
 	out = append(out, foot...)
+	if s, ok := a.top().(*planScreen); ok && s.stage == stageConfirming && s.seen && s.askedAt.IsZero() {
+		s.askedAt = a.o.now() // the question is drawn
+	}
 	return strings.Join(out[:min(len(out), max(a.h, 1))], "\n")
 }

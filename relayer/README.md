@@ -1703,6 +1703,7 @@ It needs no unit of its own: it runs while you use it. Updating it does not touc
 
 ```
 Relayer: Home                                                  read 12:00:00 UTC
+pause: none | watchdog ok | alarms 1, critical 0
 relayer 3: Active (active), founder false
   version v1 (admitted yes), running build v1 (admitted yes)
 watchdog ok, last cycle 2026-12-26 12:00 UTC
@@ -1722,20 +1723,22 @@ fees: 0.4 CS in 24h, 2.9 CS in 7d; 3 timed reads today, 0.02 CS
 
 Waiting for you
 paid read of 12:00:00 UTC, 0s ago (R reads again, at most once in 10 minutes)
-vote on application 7, voting ends 2026-12-28 12:00 UTC (v)
--- 6 more lines: pgdn --
+-- 7 more lines: pgdn --
 [ctrl+p] PAUSE  [v] votes  [p] pause  [m] membership  [c] channels
 [i] incidents  [a] all operations  [R] paid read  [?] help  [q] quit
 ```
 
-Alarms carry the same meanings as in the web console; a balance is marked `LOW` while the relayer raises its alarm.
+The second line is on every screen: the pauses, the watchdog, how many alarms and how many of them critical (the
+watchdog's failure and those the relayer always raises as critical; the status does not give an alarm's level, so one
+that is critical only in some cases is not counted). Alarms carry the same meanings as in the web console, critical
+ones first; a balance is marked `LOW` while the relayer raises its alarm.
 
 ### Keys and screens
 
 | Key | |
 |---|---|
 | `ctrl+p` | **Pause**, from every screen: the plan of a pause of Token and the vault, sent with `y` |
-| `v` | Votes and proposals: `y` / `n` vote, `e` execute |
+| `v` | Votes and proposals: `f` vote yes, `n` vote no, `e` execute |
 | `p` | Pauses: `p` pause with a reason or a file, `u` unpause, `i` incidents |
 | `m` | Membership and CS: bond, exit, return wallet, key rotation, claim of CS, the hold of the node wallet |
 | `c` | Channels: `s` send again, `w` why was it refused, `r` read again |
@@ -1744,13 +1747,15 @@ Alarms carry the same meanings as in the web console; a balance is marked `LOW` 
 | `R` | Read what is pending (paid) |
 | `esc`, `?`, `q` | Back, help, quit (on the home screen; `ctrl+c` anywhere) |
 
-- **Confirmation.** The answer is No: only `y` sends. A plan longer than the screen has to be scrolled to its end
-  first. A false claim takes the word `yes` typed, an incident its number. A plan is good for 10 minutes; an expired
+- **Confirmation.** The answer is No: only `y` sends, once the question has been on the screen for a second and no
+  other key came in the last half second, so a held or impatient key sends nothing. A plan longer than the screen has
+  to be paged to its end first (a jump with `end` does not count). A false claim takes the word `yes` typed, an incident its number. A plan is good for 10 minutes; an expired
   or refused one says so and nothing is sent again by itself. When the answer is lost, or a chain does not say what
   became of a call, it is shown as **not known**, never as done or failed.
 - **The emergency pause.** `ctrl+p` takes the watchdog's finding as evidence, as `ctl pause --evidence auto`. When the
-  watchdog finds nothing, the relayer refuses that, and the form asks the reason: type it, `enter` (or `ctrl+s`), `y`.
-  The reason is published as the evidence.
+  watchdog finds nothing, the relayer refuses that, and the form asks the reason: `ctrl+p`, type the reason, `enter`,
+  read the plan, `y`. The reason is published as the evidence. The pause is tried even while the interface shows the
+  connection as lost.
 - **Reads.** As the web console: the status at most every 30 seconds, the channels at most every 5 minutes and only
   while looked at. What is pending is read with paid calls, so never by itself: `R`, at most once in 10 minutes (in
   one run of the program; the relayer's daily share of the operator's paid reads holds across all of them).
@@ -1758,8 +1763,8 @@ Alarms carry the same meanings as in the web console; a balance is marked `LOW` 
   path is shown (mode 0600, of the relayer's user; `-typed-data-dir`, the temporary directory by default). Sign it
   and paste the `0x...` signature.
 - **Files** (evidence, reserve list, claim) are named by their path on the server.
-- **Lost connection.** The last state stays, marked old with its time, and no action is taken until the relayer
-  answers again.
+- **Lost connection.** The last state stays, marked old with its time, and no action but the pause is taken until the
+  relayer answers again. A read that is only slow is marked overdue, not lost.
 - **Terminal.** 80x24; `NO_COLOR` is honoured, and nothing is said by colour alone. Text of the chain and of peers is
   cleaned of control characters before it is drawn.
 

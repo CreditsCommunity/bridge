@@ -79,8 +79,7 @@ type formScreen struct {
 
 // open opens the form of kind, with fixed values; an operation that asks nothing is prepared at once.
 func (a *app) open(kind string, fixed map[string]string) tea.Cmd {
-	if a.lost {
-		a.flash = "blocked: no connection to the relayer"
+	if a.blocked(kind) {
 		return nil
 	}
 	f, ok := formOf(kind)
@@ -184,7 +183,9 @@ func (s *formScreen) key(a *app, k tea.KeyMsg) tea.Cmd {
 		case "ctrl+s":
 			return s.submit(a)
 		case "enter":
-			if s.focus == len(asked)-1 {
+			// the reason of a pause is all it needs: enter must not wander on to the file
+			reason := s.form.Op == "pause" && f.Name == "reason" && strings.TrimSpace(f.input.Value()) != ""
+			if reason || s.focus == len(asked)-1 {
 				return s.submit(a)
 			}
 			move(1)

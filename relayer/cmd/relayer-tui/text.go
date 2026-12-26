@@ -100,5 +100,25 @@ type notSent struct{ err error }
 
 func (e notSent) Error() string { return e.err.Error() }
 
-// criticalAlarms are the alarms counted as critical.
-var criticalAlarms = map[string]bool{}
+// criticalAlarms are the alarms counted as critical: the watchdog's failure and those the relayer raises as critical
+// every time. The status gives the names only, so an alarm that is critical in some cases is not counted. A test holds
+// the list to the relayer's sources.
+var criticalAlarms = func() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range strings.Fields("archive-gap band-ratchet bond-withdrawable bondclear-vault-differs " +
+		"burn-record-differs claim-file-missing claim-ledger-full decision-contradiction exchange-record-differs " +
+		"false-claim-differs false-claim-unattributed framed-member genesis-differs mint-differs " +
+		"participation-differs pause-polygon-missing pause-submitter-funds payout-differs rebuild-mismatch " +
+		"replay-executor-listener set-grace-key shortfall-void shortfalls step-panic stored-hash unbound-inert " +
+		"unbound-keys uphold-without-record vault-action-unusable vault-view-differs watchdog-blind " +
+		"watchdog-failure withdrawal-gone") {
+		out[name] = true
+	}
+	return out
+}()
+
+// critical says whether the alarm of name, which may carry what it is about after a colon, is counted as critical.
+func critical(name string) bool {
+	base, _, _ := strings.Cut(name, ":")
+	return criticalAlarms[base]
+}

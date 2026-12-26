@@ -103,10 +103,16 @@ func pendingHead(a *app, p *page) (control.Pending, bool) {
 	switch {
 	case r.busy:
 		p.say("paid read under way...")
+		if r.ok {
+			p.say("below, the read of %s", clock(r.at))
+		}
 	case r.began.IsZero():
 		p.say("votes and claims: not read yet: a read is paid for, so it is made only with R")
 	case r.err != nil:
-		p.warn("the paid read of %s failed: %v", clock(r.at), r.err)
+		p.warn("the paid read of %s failed: %v", clock(r.began), r.err)
+		if r.ok {
+			p.warn("old: below, the read of %s", clock(r.at))
+		}
 	default:
 		p.say("paid read of %s, %s ago (R reads again, at most once in 10 minutes)", clock(r.at),
 			a.o.now().Sub(r.at).Truncate(1e9))
@@ -136,9 +142,16 @@ func relayerLines(a *app, p *page, s control.Status) {
 	for _, w := range s.Warnings {
 		p.warn("WARNING: %s", w)
 	}
+	for _, u := range s.Unread {
+		p.warn("not read: %s", u)
+	}
 	x := s.Relayer
 	if x == nil {
-		p.say("relayer: no record of this node wallet in Registry")
+		if slices.ContainsFunc(s.Unread, func(u string) bool { return strings.HasPrefix(u, "Registry:") }) {
+			p.warn("relayer: Registry was not read")
+		} else {
+			p.say("relayer: no record of this node wallet in Registry")
+		}
 		return
 	}
 	state := states[x.Status]
@@ -218,6 +231,9 @@ func alarmed(s control.Status, names ...string) bool {
 
 // balance is one line, marked LOW while the relayer raises an alarm of it: the thresholds are its own.
 func balance(p *page, what, v, unit string, low bool) {
+	if v == "" {
+		v, unit = "not", "read"
+	}
 	if low {
 		p.warn("%s %s %s  LOW", what, v, unit)
 		return
@@ -340,7 +356,17 @@ func (h *homeScreen) draw(a *app, p *page) {
 	if len(s.Alarms) == 0 {
 		p.say("none")
 	}
-	for _, name := range s.Alarms {
+	alarms := slices.Clone(s.Alarms)
+	slices.SortStableFunc(alarms, func(x, y string) int {
+		switch {
+		case critical(x) == critical(y):
+			return 0
+		case critical(x):
+			return -1
+		}
+		return 1
+	})
+	for _, name := range alarms {
 		text := console.AlarmText(name)
 		if text == "" {
 			text = "see the relayer's log and its README"
@@ -377,9 +403,6 @@ func (h *homeScreen) draw(a *app, p *page) {
 	for _, x := range s.Incidents {
 		incidentLines(p, x)
 	}
-	for _, u := range s.Unread {
-		p.warn("not read: %s", u)
-	}
 }
 
 // ---- votes -------------------------------------------------------------------------------------
@@ -389,7 +412,7 @@ type votesScreen struct{ list }
 func (*votesScreen) title() string      { return "Votes and proposals" }
 func (*votesScreen) prompt(*app, *page) {}
 func (*votesScreen) keys(*app) []string {
-	return []string{"[y] yes", "[n] no", "[e] execute", "[R] paid read", "[a] all operations", "[esc] back"}
+	return []string{"[f] vote yes", "[n] vote no", "[e] execute", "[R] paid read", "[a] all operations", "[esc] back"}
 }
 
 func (s *votesScreen) draw(a *app, p *page) {
@@ -438,15 +461,16 @@ func (s *votesScreen) key(a *app, k tea.KeyMsg) tea.Cmd {
 		kind, id = "vote-proposal", props[s.sel-len(apps)].ID
 	}
 	switch k.String() {
-	case "y", "n":
+	// y confirms a plan, so it asks for none
+	case "f", "n":
 		if kind != "" {
-			vote := map[string]string{"y": "yes", "n": "no"}[k.String()]
-			return a.run(kind, map[string]string{"id": fmt.Sprint(id), "vote": vote})
+			vote := map[string]string{"f": "yes", "n": "no"}[k.String()]
+			return a.fromPaid(a.run(kind, map[string]string{"id": fmt.Sprint(id), "vote": vote}))
 		}
 		return nil
 	case "e":
 		if kind == "vote-proposal" {
-			return a.run("execute", map[string]string{"id": fmt.Sprint(id)})
+			return a.fromPaid(a.run("execute", map[string]string{"id": fmt.Sprint(id)}))
 		}
 		return nil
 	}
@@ -461,6 +485,15 @@ func (a *app) run(kind string, fields map[string]string) tea.Cmd {
 		return nil
 	}
 	return a.prepare(op, false)
+}
+
+// fromPaid tells a plan asked from a paid read that is old that it is.
+func (a *app) fromPaid(cmd tea.Cmd) tea.Cmd {
+	if p, ok := a.top().(*planScreen); ok && cmd != nil && (a.pending.err != nil || a.pending.stale()) {
+		p.note = "this list is old (read of " + clock(a.pending.at) +
+			"): the relayer makes the plan from what it holds now"
+	}
+	return cmd
 }
 
 // ---- pause -------------------------------------------------------------------------------------
@@ -494,7 +527,14 @@ func (s *pauseScreen) draw(a *app, p *page) {
 	}
 	p.head("Evidence")
 	p.say("ctrl+p pauses with what the watchdog finds now. p takes your reason or a file, published as evidence.")
-	for _, x := range a.incidents.value {
+	r := &a.incidents
+	if r.err != nil {
+		p.warn("incidents not read: %v", r.err)
+	}
+	if r.ok {
+		p.say("incidents read %s", clock(r.at))
+	}
+	for _, x := range r.value {
 		incidentLines(p, x)
 	}
 }
@@ -738,6 +778,7 @@ func (h *helpScreen) key(a *app, k tea.KeyMsg) tea.Cmd {
 func (*helpScreen) draw(_ *app, p *page) {
 	p.head("From every screen")
 	p.say("ctrl+p: the plan of a pause of Token and the vault, then y sends it")
+	p.say("y is taken once the question has been on the screen for a second, from a quiet keyboard")
 	p.say("esc: back. ctrl+c: quit")
 	p.say("arrows, pgup, pgdn: move and scroll")
 	p.head("Screens")

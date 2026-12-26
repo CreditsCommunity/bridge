@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,9 @@ type planScreen struct {
 	file      string // of the typed data
 	bad       string // of the last entry
 	seen      bool   // the plan has been shown to its end
+	upto      int    // of its lines, shown from the first without a gap
+	askedAt   time.Time
+	note      string // what the operator is told before the plan
 	res       control.Result
 	err       error // of Execute
 }
@@ -80,15 +84,21 @@ func (s *planScreen) takesText() bool {
 	return s.stage == stageSigning || s.stage == stageConfirming && s.typed() != ""
 }
 
-func (s *planScreen) sawEnd() {
-	if s.stage != stagePreparing {
-		s.seen = true
+// saw takes the lines from up to to of the of lines as shown: a jump leaves what it passed over unread.
+func (s *planScreen) saw(from, to, of int) {
+	if s.stage == stagePreparing || from > s.upto {
+		return
 	}
+	s.upto = max(s.upto, to)
+	s.seen = s.seen || s.upto >= of
 }
 
 func (s *planScreen) planned(a *app, m planMsg) tea.Cmd {
-	if transport(m.err) {
+	if lostBy(m.err) {
 		a.lost = true
+	}
+	if !slices.Contains(a.stack, screen(s)) {
+		return nil // it was left while it was made: nothing is kept of it
 	}
 	switch {
 	case m.err != nil && s.emergency && !transport(m.err) && a.top() == screen(s):
@@ -137,6 +147,9 @@ func (s *planScreen) draw(a *app, p *page) {
 	// a plan is shown whole, addresses too: it is what is confirmed
 	whole := func(first, format string, args ...any) {
 		p.put(nil, first, "    ", clean(fmt.Sprintf(format, args...)))
+	}
+	if s.note != "" {
+		p.warn("%s", s.note)
 	}
 	switch {
 	case s.stage == stagePreparing:
@@ -358,6 +371,11 @@ func (s *planScreen) key(a *app, k tea.KeyMsg) tea.Cmd {
 				a.flash = "not yet: scroll to the end of the plan first"
 				return nil
 			}
+			now := a.o.now()
+			if s.askedAt.IsZero() || now.Sub(s.askedAt) < readBeforeYes || now.Sub(a.prevKey) < quietBeforeY {
+				a.flash = "not yet: press y again in a moment"
+				return nil
+			}
 			return s.execute(a)
 		}
 		switch {
@@ -382,8 +400,7 @@ func (s *planScreen) key(a *app, k tea.KeyMsg) tea.Cmd {
 
 // execute sends the confirmed plan, once.
 func (s *planScreen) execute(a *app) tea.Cmd {
-	if a.lost {
-		a.flash = "blocked: no connection to the relayer"
+	if a.blocked(s.op.Kind) {
 		return nil
 	}
 	s.stage, s.off = stageExecuting, 0
@@ -396,9 +413,9 @@ func (s *planScreen) execute(a *app) tea.Cmd {
 }
 
 func (s *planScreen) executedWith(a *app, m resultMsg) tea.Cmd {
-	s.stage, s.res, s.err, s.off = stageDone, m.res, m.err, 0
+	s.stage, s.res, s.err, s.off, s.note = stageDone, m.res, m.err, 0, ""
 	a.running--
-	if transport(m.err) && !errors.As(m.err, new(notSent)) {
+	if lostBy(m.err) && !errors.As(m.err, new(notSent)) {
 		a.lost = true
 	}
 	if a.top() != screen(s) {

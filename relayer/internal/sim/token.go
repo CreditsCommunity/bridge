@@ -97,6 +97,7 @@ type tokenModel struct {
 	bridgeFee, minWithdrawal, swapFeePpm int64
 	bridgeFeeRate                        int64 // parts per million
 	done                                 doneSet
+	hashes                               appliedRing
 	above                                uint64
 	blocked                              bool
 	blockedAt                            int64
@@ -443,7 +444,9 @@ func (t *tokenModel) mintOrder(c *callCtx, f cert.Fact) {
 		t.credit(exchangeAccount, conv)
 		t.record(c, 1, to, conv, amt(f, 5))
 	}
-	t.end("mintOrders").add(f.Key(), f.StructHash(c.w.bridge))
+	h := f.StructHash(c.w.bridge)
+	t.end("mintOrders").add(f.Key(), h)
+	t.hashes.keep(id, h)
 }
 
 type debitRow struct {

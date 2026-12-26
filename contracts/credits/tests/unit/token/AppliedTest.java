@@ -15,7 +15,7 @@ final class AppliedTest {
     /** What a mint order does with its id and record hash. */
     static void apply(CsUsdcToken t, long id) {
         t.ledger.done.add(id);
-        t.ledger.hashes = t.ledger.done.keep(t.ledger.hashes, id, h((int) id));
+        t.ledger.keep(id, h((int) id));
     }
 
     static void testEmptyContractKeepsNothing() {

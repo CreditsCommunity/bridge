@@ -15,7 +15,7 @@ final class AppliedTest {
     /** What a credit does with its id and record hash. */
     static void apply(CsUsdcExchange t, long id) {
         t.credits.add(id);
-        t.hashes = t.credits.keep(t.hashes, id, h((int) id));
+        t.keep(id, h((int) id));
     }
 
     static void testEmptyContractKeepsNothing() {

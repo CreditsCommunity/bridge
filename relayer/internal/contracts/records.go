@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -66,6 +67,47 @@ func from[T any](ctx context.Context, c *conn, method string, id uint64, n, fiel
 		return nil, err
 	}
 	return parseList(s, n, fields, fill)
+}
+
+// AppliedHash is one id's line of getApplied: the record hash of the applied record, when the contract still holds it
+// (it keeps the last 256). Held false: the id was never applied, or a later one took its slot.
+type AppliedHash struct {
+	Hash [32]byte
+	Held bool
+}
+
+// maxApplied is the most lines getApplied gives.
+const maxApplied = 256
+
+// applied reads getApplied of the ids id to id+n-1.
+func (c *conn) applied(ctx context.Context, id uint64, n int) ([]AppliedHash, error) {
+	p, err := long(id)
+	if err != nil {
+		return nil, err
+	}
+	if n < 1 || n > maxApplied {
+		return nil, fmt.Errorf("contracts: %d hashes asked, 1 to %d", n, maxApplied)
+	}
+	s, err := c.text(ctx, mApplied, p, credits.VInt(int32(n)))
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) != n {
+		return nil, badAnswer("%d lines, %d asked", len(lines), n)
+	}
+	out := make([]AppliedHash, n)
+	for i, l := range lines {
+		if l == "-" {
+			continue
+		}
+		w, ok := hexWord(l)
+		if !ok {
+			return nil, badAnswer("line %d is not 32 bytes: %q", i, l)
+		}
+		out[i] = AppliedHash{Hash: w, Held: true}
+	}
+	return out, nil
 }
 
 // vaultView reads hour|userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId|at; a contract

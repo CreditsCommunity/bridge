@@ -139,7 +139,8 @@ func TestKeptHoursAreBounded(t *testing.T) {
 	}
 }
 
-// An hour the relayer was down for is read as before; refused, it is said once and no step fails of it.
+// An hour the relayer was down for is read as before; refused, it is said once and no step fails of it, but the held
+// view of it stays unchecked, which the watchdog says.
 func TestMissedHourIsSaidOnce(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 5)
@@ -175,8 +176,7 @@ func TestMissedHourIsSaidOnce(t *testing.T) {
 		e.vaultView(t)
 		e.digest(t)
 		c.judged(t, e)
-		if e.alarm(loops.AlarmWatchdogUnreadable) || e.alarm(loops.AlarmWatchdogBlind) ||
-			e.alarm(loops.AlarmHeldViewDiffers) {
+		if !e.alarm(loops.AlarmWatchdogUnreadable) || e.alarm(loops.AlarmHeldViewDiffers) {
 			t.Fatal(e.L.Alarms)
 		}
 	}
@@ -288,5 +288,65 @@ func TestKeptHourBeforeTheDeployBlock(t *testing.T) {
 	e.digest(t)
 	if _, ok, err := e.Pub.GetDigest(hour); err != nil || ok {
 		t.Fatal("a digest of an hour before the vault", ok, err)
+	}
+}
+
+// refusedWhileKept is a provider that refuses a state another step of the relayer has just read and kept.
+type refusedWhileKept struct {
+	evm.VaultReader
+	meanwhile func()
+}
+
+func (v *refusedWhileKept) Values(ctx context.Context, block uint64) (cert.VaultValues, error) {
+	if f := v.meanwhile; f != nil {
+		v.meanwhile = nil
+		f()
+		return cert.VaultValues{}, fmt.Errorf("%w: call: %w", evm.ErrUnavailable, evm.ErrNoState)
+	}
+	return v.VaultReader.Values(ctx, block)
+}
+
+func TestRefusedReadDoesNotWipeWhatAnotherKept(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	hour := c.atOffset(t, 30*time.Second)
+	other := *e
+	other.start(t)
+	e.L.Vault = &refusedWhileKept{e.W.VaultReader(), func() { other.hourStep(t) }}
+	e.vaultView(t)
+	if k := e.keptHoursOf(t)[strconv.FormatUint(hour, 10)]; k == nil || k["unread"] != nil {
+		t.Fatal("wiped", k)
+	}
+	if e.alarm(loops.AlarmVaultHourUnread) {
+		t.Fatal(e.L.Alarms)
+	}
+	if _, ok := e.signed(t, cert.VaultView, hour); !ok {
+		t.Fatal("the values kept meanwhile are not used", e.L.Alarms)
+	}
+}
+
+// Values of a block the chain no longer has do not stand against the mark.
+func TestRefusedReadReplacesAKeptBlockThatIsGone(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	hour := c.atOffset(t, 30*time.Second)
+	e.hourStep(t)
+	kept := e.keptHoursOf(t)
+	k, ok := kept[strconv.FormatUint(hour, 10)]
+	if !ok {
+		t.Fatal("not kept", kept)
+	}
+	k["hash"] = "0x" + strings.Repeat("ab", 32)
+	raw, err := json.Marshal(kept)
+	must(t, err)
+	must(t, e.Store.PutReport("vault-hours", raw))
+	c.atOffset(t, 10*time.Minute)
+	e.forgetsStates()
+	e.digest(t)
+	if k := e.keptHoursOf(t)[strconv.FormatUint(hour, 10)]; k == nil || k["unread"] != true ||
+		!e.alarm(loops.AlarmVaultHourChanged) || !e.alarm(loops.AlarmVaultHourUnread) {
+		t.Fatal(k, e.L.Alarms)
 	}
 }

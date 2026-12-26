@@ -138,9 +138,7 @@ func TestHeldViewCompared(t *testing.T) {
 		{name: "old, agrees", age: old},
 		{name: "old, differs", age: old, more: true, differs: true},
 		{name: "old state gone", age: old, more: true, vault: gone},
-		// said once as vault-hour-unread, not every cycle
-		{name: "recent state gone", more: true, vault: gone},
-		{name: "recent, other failure", more: true, vault: errors.New("unreachable"), unreadable: true},
+		{name: "recent state gone", more: true, vault: gone, unreadable: true},
 		{name: "old, other failure", age: old, vault: errors.New("unreachable"), unreadable: true},
 		{name: "not final", vault: evm.ErrNotFinal},
 		// no honest relayer signs a view of such an hour: whatever it holds was certified falsely

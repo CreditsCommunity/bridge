@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -506,6 +507,7 @@ func TestSixtyFourRelayers(t *testing.T) {
 	}
 	n := r.nodes[0]
 	n.collect()
+	var mu sync.Mutex // two calls are made together
 	var sigs [][]int
 	n.hook = func(ten contracts.Ten) contracts.Ten {
 		ten.Mint = batchSpy{ten.Mint, func(list []cert.Signed) {
@@ -513,6 +515,8 @@ func TestSixtyFourRelayers(t *testing.T) {
 			for _, s := range list {
 				c = append(c, len(s.Sigs))
 			}
+			mu.Lock()
+			defer mu.Unlock()
 			sigs = append(sigs, c)
 		}}
 		return ten

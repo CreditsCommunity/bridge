@@ -3841,7 +3841,7 @@ false alarm never locks users out.
 | A majority certifies to Bonds a set with a key an honest member never bound (revision 9.12) | Honest software does not call `slashUnbound` for it (alarm `framed-member`); others can, and the appeal returns the bond ([§5.6.3](#563-bonds)) |
 | A relayer rotates its key in Registry only (H1) | Its `Bind` is read from Registry and relayed to Bonds by any relayer before the set is signed; otherwise `unboundKeys` alarms, and pauses from `T` keys on |
 | `Slashed` certified for an honest relayer without a slash in Bonds (H5) | Registry expels it; Bonds releases its bond as for `Exiting` (after its `BondClear`) |
-| A majority certifies a false credit (H2, P3) | Asks bought with csUSDC that does not exist, at most `MAX_CREDIT` of applied volume per 24 hours; the makers' debits are void in Token; no other user's csUSDC is touched (item 17) |
+| A majority certifies a false credit (H2, P3) | Asks bought with csUSDC that does not exist, at most `MAX_CREDIT` of applied volume per 24 hours; the makers' debits are void in Token; no other user's csUSDC is touched (item 17); the relayers fail `applied-differs` and pause, and apply those debits once their operators accept it (§7.5) |
 | `T` relayers certify a false debit | Bounded by the `EXCHANGE` balance; watchdog pause (`debit-record-differs`, [§7.5](#75-watchdog-every-cycle)) |
 | A stranger sends its own `Genesis` first | Refused by the eight contracts compiled with `SET0_HASH`; accepted by Bonds only with 200,000 CS of the stranger's bonds; Bonds alone is redeployed (item 21) |
 | A member without a bond in Bonds | Listed as `unbonded`; watchdog pause (item 24) |
@@ -4179,7 +4179,7 @@ fork), with faults. Revision 8's scenarios stay, with these added:
 | `VoteOutcome` passed signed by `T` < majority (H4, N ≥ 14) | Refused; the applicant is not activated |
 | `Slashed` without a slash in Bonds (H5) | The bond is released as on `Exiting`, after its `BondClear` |
 | `T` relayers certify a false `ExchangeDebits` | Bounded by the `EXCHANGE` balance; the watchdog sees I23 break and pauses |
-| A majority certifies a false `ExchangeCredit` (H2, P3) | Refused above the caps; within them asks are bought; its debits are void in Token, no shortfall; I23 holds |
+| A majority certifies a false `ExchangeCredit` (H2, P3) | Refused above the caps; within them asks are bought; its debits are void in Token, no shortfall; I23 holds. The relayers fail `applied-differs` and pause; the debits are applied after the operators accept that difference and unpause (9.21) |
 | A relayer exits, applies again with a new record and rotates 16 times in each life (P1) | Bonds counts keys per bond record like Registry; every `Bind` binds; `slashUnbound` never applies |
 | 1,000 `toExchange(1)` in a minute (P2, R1) | Each pays at least 0.05 csUSDC to the fund; a wallet stops at 8 open credits; from 768 open credits only wallets with none open are served; at 1,024 `toExchange` answers `limit`, mints skip the conversion |
 | A stranger sends its own `Genesis` to a second-wave contract (H6) | Refused (`SET0_HASH`) |

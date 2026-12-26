@@ -331,7 +331,8 @@ func TestMissingClaimFileAfterARotation(t *testing.T) {
 // mintCopy is contracts.Mint under a name that leaves its method Mint free.
 type mintCopy = contracts.Mint
 
-// rotatedMint is Mint once it holds the signer set with wallet's new key.
+// rotatedMint is Mint once it holds the signer set with wallet's new key: the next set, as on chain members change
+// with the nonce.
 type rotatedMint struct {
 	mintCopy
 	wallet [32]byte
@@ -341,6 +342,9 @@ type rotatedMint struct {
 func (m rotatedMint) CopySet(ctx context.Context, nonce int64) (contracts.CopySet, error) {
 	set, err := m.mintCopy.CopySet(ctx, nonce)
 	set.Members = slices.Clone(set.Members)
+	if len(set.Members) > 0 {
+		set.Nonce++
+	}
 	for i := range set.Members {
 		if set.Members[i].NodeWallet == m.wallet {
 			set.Members[i].Signer = m.signer

@@ -453,6 +453,15 @@ func (e *Env) Ctl(ctx context.Context, i int, args ...string) ([]byte, error) {
 	return run(ctx, f.user, []string{"SSL_CERT_FILE=" + e.caPEM}, nil, argv...)
 }
 
+// AcceptIncident is relayer i's operator accepting the finding id of check: the id is typed, as ctl asks.
+func (e *Env) AcceptIncident(ctx context.Context, i int, check string, id uint64, reason string) error {
+	f := e.founders[i]
+	_, err := run(ctx, f.user, []string{"SSL_CERT_FILE=" + e.caPEM}, []byte(strconv.FormatUint(id, 10)+"\n"),
+		filepath.Join(e.opts.bin, "relayer"), "ctl", "-config", f.conf, "--json", "--yes", "accept-incident", check,
+		strconv.FormatUint(id, 10), "--reason", reason)
+	return err
+}
+
 func (e *Env) writeConfig(i int) error {
 	f := e.founders[i]
 	f.spec.Contracts = e.Contracts

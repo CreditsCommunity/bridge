@@ -335,13 +335,22 @@ func TestPartsNeverSeenAreSetAsideOnceTheyCannotArrive(t *testing.T) {
 	}
 	t.Log("reads of Rewards' ends before", tp.reads["Rewards.Channels"]-at)
 	// one reading of the ends and one again after the parts, no further tries
+	// set aside, and told of until the operator has seen how much: one reading of the ends and one again after the
+	// parts, no further tries
 	before := tp.reads["Rewards.Channels"]
 	deepen(c.W)
-	if run() {
-		t.Fatal("told again", e.L.Alarms)
+	if !run() {
+		t.Fatal("set aside and no more said")
 	}
 	if got := tp.reads["Rewards.Channels"] - before; got > 3 {
 		t.Fatal("still read again", got)
+	}
+	accept(t, e, "payouts-unverified", 1)
+	for range 2 {
+		deepen(c.W)
+		if run() {
+			t.Fatal("accepted and still said", e.L.Alarms)
+		}
 	}
 	f, err := cert.NewPayout(5, 0, []cert.Share{{Wallet: user(9), Ppb: 1_000_000_000}})
 	must(t, err)
@@ -362,4 +371,118 @@ func TestOrderNeverIssuedIsNamed(t *testing.T) {
 	}
 	c.wantDiffers(t, e)
 	named(t, e, 1, "77")
+}
+
+// A run with no clock of the epochs neither judges parts never seen nor stores anything about them.
+func TestPartsNeverSeenWithoutAClock(t *testing.T) {
+	t.Parallel()
+	c, e, tp := paidEpoch(t)
+	tp.unseen = true
+	// long past the four epochs
+	advanceTo(t, c.W, 6, time.Hour)
+	c.jump(t, 20*time.Second)
+	must(t, e.L.Refresh(ctx))
+	e.L.View.Genesis = nil
+	if found, _ := loops.RunWatchdog(ctx, e.L); len(found) != 0 || !e.alarm(loops.AlarmPayoutsUnverified) {
+		t.Fatal(found, e.L.Alarms)
+	}
+	for range 2 {
+		e.L.Alarms = nil
+		deepen(c.W)
+		if !c.payoutRun(t, e) {
+			t.Fatal("set aside from a run without a clock")
+		}
+	}
+	if _, err := loops.FindIncident(e.L, "payouts-unverified", 1); err == nil {
+		t.Fatal("set aside")
+	}
+}
+
+// A part this relayer signed a certificate for is known from its store, though Rewards no longer shows it.
+func TestSignedPartIsKnownFromTheStore(t *testing.T) {
+	t.Parallel()
+	c, e, tp := paidEpoch(t)
+	e.twice(t, loops.PayoutStep)
+	if _, ok := e.signedKey(t, cert.Payout, "0:0"); !ok {
+		t.Fatal("this relayer signed no part", e.L.Alarms)
+	}
+	tp.unseen = true
+	e.L.Alarms = nil
+	deepen(c.W)
+	if c.payoutRun(t, e) {
+		t.Fatal("unverified", e.L.Alarms)
+	}
+}
+
+// blocked says why the finding of channel cannot be accepted yet.
+func blocked(t *testing.T, e *env, channel uint64) string {
+	t.Helper()
+	i, err := loops.FindIncident(e.L, "applied-differs", channel)
+	must(t, err)
+	return i.Blocked
+}
+
+// One reading of a difference, then runs that cannot read: nothing fails, however deep the first sight gets; read
+// again, it fails. A difference that has failed stays failed while it cannot be read.
+func TestOnlyADifferenceSeenAgainIsConfirmed(t *testing.T) {
+	t.Parallel()
+	c, e, tp := tapped(t)
+	c.falseOrder(t)
+	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+		t.Fatal(w.seen)
+	}
+	tp.broken = true
+	if w := c.honest(t, e, 8); w.seen[appliedFailure] || w.err == nil {
+		t.Fatal("confirmed unread", w.seen, w.err)
+	}
+	tp.broken = false
+	if w := c.honest(t, e, 3); !w.seen[appliedFailure] {
+		t.Fatal(w.seen, w.err)
+	}
+	tp.broken = true
+	if w := c.honest(t, e, 3); !w.seen[appliedFailure] {
+		t.Fatal("a failure lapsed", w.seen, w.err)
+	}
+}
+
+// A difference that changes starts its wait again.
+func TestAnotherDifferenceWaitsItsOwnDepth(t *testing.T) {
+	t.Parallel()
+	c, e, _ := tapped(t)
+	c.falseOrder(t)
+	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+		t.Fatal(w.seen)
+	}
+	deepen(c.W)
+	c.falseOrder(t)
+	if w := c.honest(t, e, 1); w.seen[appliedFailure] {
+		t.Fatal("confirmed on the wait of another difference", w.seen)
+	}
+	if w := c.honest(t, e, 4); !w.seen[appliedFailure] {
+		t.Fatal(w.seen, w.err)
+	}
+}
+
+// An id found now is not confirmed on the wait of older ones.
+func TestALaterIDWaitsItsOwnDepth(t *testing.T) {
+	t.Parallel()
+	c, e, _ := tapped(t)
+	c.falseOrder(t)
+	if w := c.honest(t, e, 6); !w.seen[appliedFailure] {
+		t.Fatal(w.seen, w.err)
+	}
+	if got := blocked(t, e, 1); got != "" {
+		t.Fatal(got)
+	}
+	c.falseOrder(t)
+	if w := c.honest(t, e, 1); !w.seen[appliedFailure] {
+		t.Fatal("the first no longer fails", w.seen)
+	}
+	if blocked(t, e, 1) == "" {
+		t.Fatal("the later id confirmed at once")
+	}
+	c.honest(t, e, 4)
+	if got := blocked(t, e, 1); got != "" {
+		t.Fatal(got)
+	}
 }

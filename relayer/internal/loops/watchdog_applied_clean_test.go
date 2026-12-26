@@ -2,6 +2,7 @@ package loops_test
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math/big"
 	"slices"
@@ -39,6 +40,8 @@ type tap struct {
 	forged     string
 	gone       map[uint64]bool
 	goneCredit map[uint64]bool
+	// broken fails every reading of Token's ends.
+	broken bool
 }
 
 // hashes is a getApplied answer as the tap gives it.
@@ -101,6 +104,9 @@ type tapToken struct {
 
 func (x tapToken) Channels(ctx context.Context) ([]contracts.ChannelEnd, error) {
 	x.t.read("Token.Channels")
+	if x.t.broken {
+		return nil, errors.New("the node does not answer")
+	}
 	out, err := x.Token.Channels(ctx)
 	if x.t.forged == "mintOrders" && err == nil {
 		return x.t.forge(out, x.t.w.Mint(0).Channels, ctx)

@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -85,6 +86,10 @@ type Env struct {
 	ca        *ecdsa.PrivateKey
 	caCert    *x509.Certificate
 	contracts map[string]string // address by contract name
+	// the machine's load since began, and the arguments of the harness node for the relayers' own executors
+	sampler *sampler
+	began   time.Time
+	readers []string
 }
 
 // options come from the environment (run.sh).
@@ -228,6 +233,14 @@ func Setup(ctx context.Context, work, mode string, relayers int, suite string) (
 			return e, err
 		}
 	}
+	abort, _ := ctx.Value(abortKey{}).(context.CancelCauseFunc)
+	if os.Getenv("E2E_READERS") != "1" {
+		abort = nil
+	}
+	e.began = time.Now()
+	if e.sampler, err = startSampler(filepath.Join(work, "logs", "machine.jsonl"), e.lateVerdicts, abort); err != nil {
+		return e, err
+	}
 	type setupStep = struct {
 		name string
 		f    func(context.Context) error
@@ -274,6 +287,9 @@ func (e *Env) Close() {
 	}
 	if e.Anvil != nil {
 		e.Anvil.Close()
+	}
+	if e.sampler != nil {
+		e.sampler.Stop()
 	}
 }
 
@@ -329,6 +345,21 @@ func (e *Env) startNode(ctx context.Context) error {
 		}
 		e.founders = append(e.founders, f)
 		argv = append(argv, "--trusted", f.node.B58())
+	}
+	var wallets []string
+	for _, f := range e.founders {
+		wallets = append(wallets, f.node.B58())
+	}
+	if e.readers, err = readerArgs(os.Getenv("E2E_READERS"), os.Getenv("E2E_READER_HEAP"), wallets); err != nil {
+		return err
+	}
+	if len(e.readers) > 0 {
+		heap, _ := strconv.Atoi(e.readers[len(e.readers)-1])
+		_, available, _ := memory()
+		if err := preflight(len(e.Relayers), heap, available); err != nil {
+			return err
+		}
+		argv = append(argv, e.readers...)
 	}
 	log := filepath.Join(e.Work, "logs", "node.log")
 	if e.node, err = start("", []string{"PYTHONUNBUFFERED=1"}, log, "listening on", argv...); err != nil {
@@ -689,7 +720,7 @@ func (e *Env) StartRelayer(i int, faults, binary string) error {
 		f.binary = binary
 	}
 	env := []string{"SSL_CERT_FILE=" + e.caPEM, "RELAYER_FAULTS=" + faults,
-		"RELAYER_METER=" + os.Getenv("E2E_METER"),
+		"RELAYER_METER=" + cmp.Or(os.Getenv("E2E_METER"), os.Getenv("E2E_RELAYER_METER")),
 		"RELAYER_CLOCK_OFFSET_FILE=" + filepath.Join(e.Work, relayerClock)}
 	p, err := start(f.user, env, filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)), "relayer running",
 		filepath.Join(e.opts.bin, f.binary), "run", "-config", f.conf)

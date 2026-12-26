@@ -10,8 +10,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
+import server  # noqa: E402,I001  (first: it puts the contracts' tools on the path)
 import readers  # noqa: E402
-import server  # noqa: E402
 from test_server import (ALICE, BOB, CS, JAR, JDK, MASTER, FakeEngine, call, fund, getter, make_contract,  # noqa: E402
                          vs)
 

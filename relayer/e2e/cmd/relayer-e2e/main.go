@@ -52,6 +52,10 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 			env.Close()
 		}
 	}()
+	// a run with readers that runs short of memory is ended by the harness (harness/machine.go)
+	ctx, abort := context.WithCancelCause(ctx)
+	defer abort(nil)
+	ctx = harness.WithAbort(ctx, abort)
 	setup := scenarios.Scenario{Name: "setup", Run: func(ctx context.Context) (string, error) {
 		var err error
 		env, err = harness.Setup(ctx, *work, *mode, *relayers, *suite)
@@ -69,7 +73,12 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 		rest := scenarios.Run(ctx, *suite, list)
 		r.Passed, r.Scenarios = rest.Passed, append(r.Scenarios, rest.Scenarios...)
 	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		r.Passed = false
+		r.Scenarios = append(r.Scenarios, scenarios.Result{Name: "machine", Details: cause.Error()})
+	}
 	if env != nil {
+		env.Conclude()
 		r.Facts = env.Facts
 	}
 	data, err := json.MarshalIndent(r, "", "  ")

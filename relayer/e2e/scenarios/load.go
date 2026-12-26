@@ -49,6 +49,8 @@ type loadReport struct {
 	// Other are the relayers' other transactions of the same time.
 	Other        int `json:"other"`
 	OtherRefused int `json:"otherRefused"`
+	// Run are the hops, the calls, the CS spent and the machine's load (measure.go).
+	Run runFigures `json:"run"`
 }
 
 func load(e *harness.Env) []Scenario {
@@ -96,6 +98,11 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 	if err := e.WaitFinalized(ctx); err != nil {
 		return "", err
 	}
+	wave, err := openWindow(ctx, e, fmt.Sprintf("== load: %d deposits", loadDeposits))
+	if err != nil {
+		return "", err
+	}
+	wave.start = startCold
 	if err := e.StartAll(); err != nil {
 		return "", err
 	}
@@ -114,6 +121,13 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 	}
 	report, err := measure(ctx, e, logPath, info.Size())
 	if err != nil {
+		return "", err
+	}
+	var items hopItems
+	for i, id := range ids {
+		items.deposits = append(items.deposits, item{id: id, startMs: wave.from.UnixMilli(), wallet: users[i].Public()})
+	}
+	if report.Run, err = figures(ctx, e, wave, items); err != nil {
 		return "", err
 	}
 	data, err := json.Marshal(report)

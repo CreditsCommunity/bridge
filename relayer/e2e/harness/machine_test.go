@@ -73,6 +73,9 @@ func TestProcessesAreGroupedByWhatTheyAre(t *testing.T) {
 		{[]string{"python3", "/r/relayer/e2e/harnessnode/server.py", "--port", "1"}, "harness", "node"},
 		{[]string{"anvil", "--port", "1"}, "harness", "anvil"},
 		{[]string{"/b/relayer-e2e", "-suite", "load"}, "other", "harness"},
+		{[]string{"/w/node/build/client/node", "--db-path", "x"}, "other", "node"},
+		{[]string{"/j/bin/java", "-Dcs.testnet.node=n2", "-jar", "e.jar"}, "node", "nodeExecutors"},
+		{[]string{"/usr/bin/node", "claimpage.mjs"}, "harness", "other"},
 		{[]string{"bash"}, "other", "other"},
 	} {
 		if got := groupOf(c.argv, c.parent); got != c.want {

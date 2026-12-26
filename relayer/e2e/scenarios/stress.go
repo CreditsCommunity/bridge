@@ -283,6 +283,10 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 		go func() { during <- o.during(bctx) }()
 	}
 	sampled := s.sample(bctx, fact)
+	measured, err := openWindow(ctx, e, "== "+name)
+	if err != nil {
+		return "", err
+	}
 
 	first, err := s.e.Credits.Node.Sync(ctx)
 	if err != nil {
@@ -300,6 +304,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 			return "", err
 		}
 		from = e.Now()
+		measured.from, measured.start = from, startCold
 		if err := e.StartAll(); err != nil {
 			return "", err
 		}
@@ -322,6 +327,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	if served != nil {
 		stop()
 		<-sampled
+		s.figures(ctx, fact, measured, waveItems(from, fresh, leaving))
 		return "", errors.Join(fmt.Errorf("%s: %w", name, served), <-during)
 	}
 	if err := <-during; err != nil {
@@ -337,6 +343,7 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 		return "", err
 	}
 	fact["relayersPaidCs"] = (before - after).String()
+	s.figures(ctx, fact, measured, waveItems(from, fresh, leaving))
 	if err := s.claim(ctx, leaving, fact); err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
@@ -347,6 +354,36 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	fact["usage"] = s.usage(ctx)
 	return fmt.Sprintf("%s: %d deposits, %d withdrawals and %d purchases served in %s", name, o.n, len(leaving),
 		len(leaving), stop2.Round(time.Second)), nil
+}
+
+// figures puts the wave's figures in fact. That they cannot be taken is written there and fails nothing.
+func (s *stress) figures(ctx context.Context, fact map[string]any, w window, items hopItems) {
+	got, err := figures(ctx, s.e, w, items)
+	if err != nil {
+		s.e.Logf("stress: %s: the figures: %v", w.name, err)
+		fact["figuresError"] = err.Error()
+		return
+	}
+	fact["figures"] = got
+}
+
+// waveItems are the wave's deposits, burns and purchases, each from the user's own request, or from `from` in a cold
+// wave.
+func waveItems(from time.Time, fresh, leaving []*customer) (out hopItems) {
+	start := func(own time.Time) int64 {
+		if !from.IsZero() {
+			return from.UnixMilli()
+		}
+		return own.UnixMilli()
+	}
+	for _, c := range fresh {
+		out.deposits = append(out.deposits, item{c.deposit.ID, start(c.deposited), c.wallet.Public()})
+	}
+	for _, c := range leaving {
+		out.burns = append(out.burns, item{id: c.burn, startMs: start(c.burntAt)})
+		out.purchases = append(out.purchases, item{c.credit, start(c.paidIn), c.wallet.Public()})
+	}
+	return out
 }
 
 // offer has a new seller ask at the band's reference for more CS than the wave buys.

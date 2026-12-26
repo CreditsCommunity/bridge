@@ -47,12 +47,15 @@ func TestEveryHopIsFromTheStartOfTheUsersRequest(t *testing.T) {
 	ex = append(ex, credits.ContractTx{Kind: credits.KindTransfer, Source: exchange, Target: buyer, TimeMs: 500},
 		credits.ContractTx{Kind: credits.KindTransfer, Source: exchange, Target: buyer, TimeMs: 61_000},
 		credits.ContractTx{Kind: credits.KindTransfer, Source: exchange, Target: buyer, TimeMs: 90_000})
-	got := hopReport(hopRows{mint: mintRows, token: token, custody: custody, exchange: ex, exchangeKey: exchange},
+	got, err := hopReport(hopRows{mint: mintRows, token: token, custody: custody, exchange: ex, exchangeKey: exchange},
 		hopItems{
 			deposits:  []item{{id: 7, startMs: 1000, wallet: [32]byte{4}}},
 			burns:     []item{{id: 2, startMs: 5000}, {id: 99, startMs: 5000}},
 			purchases: []item{{id: 3, startMs: 2000, wallet: buyer}},
 		})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, want := range map[string]float64{"deposit.minted": 10, "deposit.credited": 12, "withdrawal.recorded": 20,
 		"purchase.inExchange": 20, "purchase.settled": 48, "purchase.csDelivered": 59} {
 		if s := got[name]; s.N != 1 || s.Median != want || s.Max != want {

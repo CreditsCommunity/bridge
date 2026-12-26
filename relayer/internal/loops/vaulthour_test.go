@@ -243,3 +243,50 @@ func TestHourIsNotKeptFromDisagreeingSources(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// refusesOnce is a source one of whose backends has not the state yet, or no longer: the next read finds it.
+type refusesOnce struct {
+	evm.VaultReader
+	refused *bool
+}
+
+func (v refusesOnce) Values(ctx context.Context, block uint64) (cert.VaultValues, error) {
+	if !*v.refused {
+		*v.refused = true
+		return cert.VaultValues{}, fmt.Errorf("%w: call: %w", evm.ErrUnavailable, evm.ErrNoState)
+	}
+	return v.VaultReader.Values(ctx, block)
+}
+
+// A read refused as the hour begins is made again.
+func TestRefusedReadIsMadeAgainEarlyInTheHour(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	hour := c.atOffset(t, 30*time.Second)
+	e.L.Vault = refusesOnce{e.W.VaultReader(), new(bool)}
+	e.hourStep(t)
+	e.hourStep(t)
+	if k := e.keptHoursOf(t)[strconv.FormatUint(hour, 10)]; k == nil || k["unread"] != nil {
+		t.Fatal(k)
+	}
+}
+
+// An hour kept from below the deploy block, the configuration having changed, is judged as a direct read.
+func TestKeptHourBeforeTheDeployBlock(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 5)
+	e := c.Envs[0]
+	hour := c.atOffset(t, 30*time.Second)
+	e.hourStep(t)
+	k, ok := e.keptHoursOf(t)[strconv.FormatUint(hour, 10)]
+	if !ok {
+		t.Fatal("not kept")
+	}
+	c.atOffset(t, time.Minute)
+	e.L.Cfg.Polygon.VaultDeployBlock = uint64(k["block"].(float64)) + 1
+	e.digest(t)
+	if _, ok, err := e.Pub.GetDigest(hour); err != nil || ok {
+		t.Fatal("a digest of an hour before the vault", ok, err)
+	}
+}

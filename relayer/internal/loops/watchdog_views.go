@@ -9,10 +9,9 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
-	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 )
 
-// heldViewHours is how old a held view may be before a state the source no longer serves is left unsaid.
+// heldViewHours is how many hours before the running one the vault read at their start is kept for.
 const heldViewHours = 3
 
 const heldViewsReport = "watchdog/held-views"
@@ -26,7 +25,7 @@ type heldDiffers struct {
 // checkHeldViews compares the VaultView Token, Mint and Bonds hold with the own vault at that view's hour. They decide
 // on it, and T relayers can certify any: a difference is said, critically, and kept. It pauses nothing and is no
 // failure. A view or a vault that cannot be read is no difference, but the check does not end as good: lasting, it is
-// blind. Only an old state the source no longer serves is left out, as relay-lag says that no newer view arrives.
+// blind. A state the source no longer serves of an hour that was not kept is left out: vaultAt has said it.
 func (r *wdRun) checkHeldViews(ctx context.Context) ([]Failure, error) {
 	e := r.e
 	if e.Vault == nil || e.Finalized == nil {
@@ -50,7 +49,6 @@ func (r *wdRun) checkHeldViews(ctx context.Context) ([]Failure, error) {
 		if !ok {
 			var err error
 			v, err = e.vaultAt(ctx, held.Hour)
-			cur := period.Hour(e.View.NowMs)
 			switch {
 			case errors.Is(err, errNoVaultYet):
 				// no vault to have shown it, and no honest relayer signs a view of that hour
@@ -58,7 +56,7 @@ func (r *wdRun) checkHeldViews(ctx context.Context) ([]Failure, error) {
 			case errors.Is(err, evm.ErrNotFinal):
 				notYet = fmt.Errorf("%w: own vault at hour %d: %w", errNotYet, held.Hour, err)
 				return false, false
-			case errors.Is(err, evm.ErrNoState) && cur > held.Hour+heldViewHours:
+			case errors.Is(err, errVaultStateGone):
 				return false, false
 			case err != nil:
 				errs = append(errs, fmt.Errorf("own vault at hour %d: %w", held.Hour, err))

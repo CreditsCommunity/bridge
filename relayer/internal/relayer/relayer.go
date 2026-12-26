@@ -557,6 +557,8 @@ func (r *Relayer) wire() {
 	signs("Band", loops.BandStep)
 	signs("Withdrawal", loops.WithdrawalStep)
 	signs("MigrationClaims", loops.MigrationClaimsStep)
+	// read whether or not a view is signed of it: the digest and the watchdog need it later
+	plain("VaultHour", loops.VaultHourStep)
 	signs("VaultView", loops.VaultViewStep)
 	signs("Status", loops.StatusStep)
 	signs("Flags", loops.FlagStep).every = flagsEvery

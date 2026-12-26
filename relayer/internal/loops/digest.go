@@ -123,7 +123,8 @@ func DigestStep(ctx context.Context, e *Env) error {
 	}
 	if !ok {
 		file, err = e.buildDigest(ctx, p)
-		if errors.Is(err, evm.ErrNotFinal) || errors.Is(err, errNoVaultYet) {
+		if errors.Is(err, evm.ErrNotFinal) || errors.Is(err, errNoVaultYet) ||
+			errors.Is(err, errVaultStateGone) {
 			return nil
 		}
 		if err != nil {

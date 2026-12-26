@@ -223,6 +223,23 @@ are not compared. Errors name the provider's host, never the URL (it may carry a
 redirects are not followed, so configure the final URL. Each provider must report block headers whose hash matches
 their fields.
 
+**What a provider must keep.** The headers and the vault's logs from `polygon.vault_deploy_block` on, and the state of
+the recent blocks: some minutes are enough. The hourly work needs no older state. The vault view, the digest and the
+watchdog's check of the held views read the vault at the start of an hour; the relayer reads it when that hour begins
+and keeps it, with the block's number and hash, for that hour and the three before. A kept hour whose block is no
+longer the chain's is read again, with the alarm `vault-hour-changed`.
+
+**What is lost with providers that drop older states** (every provider must have them, as all must answer):
+
+- an hour the relayer did not see begin, because it was down or started more than some minutes after it: no vault view
+  is signed for it, no digest of it is published by this relayer, and a held view of it is not checked. The alarm
+  `vault-hour-unread` says it once for that hour; the next hour is unaffected;
+- after a stop or on a first start, the judging of older vault claims, which reads the vault's signers and the traces
+  at the claim's block;
+- in the end of life of a blocked vault, the early bond release, which reads the vault hour by hour since the block.
+
+A provider that keeps older states makes these work.
+
 ## Block watch
 
 `credits.Watch` (`internal/credits/blockwatch.go`) decides whether a fact read from Credits may be signed (spec
@@ -1343,6 +1360,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
+| `vault-hour-unread` | The vault at the start of an hour was not kept and a Polygon RPC no longer has it. Nothing to do for the next hours; to recover that one, use providers with older states ([Polygon sources](#polygon-sources)). |
+| `vault-hour-changed` | Critical: a finalized Polygon block has another hash than when the vault was read in it. Check the Polygon RPCs. |
 | `cert-conflict` | Two different facts for one key, or something of yours elsewhere differs: that subject is not signed. Check that only one relayer uses these keys, that the store is the newest, and your node. |
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `bond-withdrawable` | Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once. If you were expelled (you did not leave yourself), run `relayer ctl leave` then `relayer ctl withdraw-bond`, one right after the other; Registry refuses its half of the leave, Bonds takes its own, so go on. A leaver needs only `withdraw-bond`. An expelled member can run `leave` at once, before the BondClear. |

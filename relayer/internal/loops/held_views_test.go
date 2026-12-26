@@ -138,7 +138,9 @@ func TestHeldViewCompared(t *testing.T) {
 		{name: "old, agrees", age: old},
 		{name: "old, differs", age: old, more: true, differs: true},
 		{name: "old state gone", age: old, more: true, vault: gone},
-		{name: "recent state gone", more: true, vault: gone, unreadable: true},
+		// said once as vault-hour-unread, not every cycle
+		{name: "recent state gone", more: true, vault: gone},
+		{name: "recent, other failure", more: true, vault: errors.New("unreachable"), unreadable: true},
 		{name: "old, other failure", age: old, vault: errors.New("unreachable"), unreadable: true},
 		{name: "not final", vault: evm.ErrNotFinal},
 		// no honest relayer signs a view of such an hour: whatever it holds was certified falsely
@@ -176,6 +178,8 @@ func TestHeldViewCompared(t *testing.T) {
 				h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
 				must(t, err)
 				e.L.Vault = vaultFailsAt{vault, h.Number.Uint64(), x.vault}
+				// as a relayer that did not keep the hour
+				must(t, e.Store.DeleteReport("vault-hours"))
 			}
 			if x.preDeploy {
 				h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
@@ -186,7 +190,7 @@ func TestHeldViewCompared(t *testing.T) {
 				t.Helper()
 				c.judged(t, e)
 				if e.alarm(loops.AlarmHeldViewDiffers) != differs || e.alarm(loops.AlarmWatchdogUnreadable) != unreadable ||
-					!e.L.WatchdogOK || c.pauseKind() != 0 {
+					e.alarm(loops.AlarmVaultHourUnread) || !e.L.WatchdogOK || c.pauseKind() != 0 {
 					t.Fatal(e.L.Alarms, checksOf(t, e))
 				}
 			}

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -201,14 +202,17 @@ func TestReplacedBlockReadsTheIDsAgain(t *testing.T) {
 			c, e, tp := tapped(t)
 			ids := c.deposited(3)
 			orders := c.mintAll(t, c.mintSigned(ids, 0, 1), ids)
-			for _, id := range ids {
+			for _, id := range ids[:2] {
 				c.relayOrders(t, []contracts.OrderRecord{orders[id]}, 0, 1)
 			}
+			// past the first mark of this relayer
 			for range 6 {
 				c.quietRun(t, e)
 			}
+			c.relayOrders(t, []contracts.OrderRecord{orders[ids[2]]}, 0, 1)
+			c.quietRun(t, e)
 			if changed {
-				tp.altered = map[uint64]bool{ids[1]: true}
+				tp.altered = map[uint64]bool{ids[2]: true}
 			}
 			before := tp.reads["Token.Applied"]
 			c.quietRun(t, e)
@@ -230,7 +234,7 @@ func TestReplacedBlockReadsTheIDsAgain(t *testing.T) {
 			must(t, e.L.Refresh(ctx))
 			_, _ = loops.RunWatchdog(ctx, e.L)
 			c.wantDiffers(t, e)
-			named(t, e, 1, dec(ids[1]))
+			named(t, e, 1, dec(ids[2]))
 		})
 	}
 }
@@ -292,4 +296,44 @@ func TestAppliedCreditWhoseSourceIsGone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Parts a relayer never saw are unverified while Exchange may still receive them; four epochs after, none of them can
+// be any more: what the ends differ by then is set aside, said once, and everything after it is judged.
+func TestPartsNeverSeenAreSetAsideOnceTheyCannotArrive(t *testing.T) {
+	t.Parallel()
+	c, e, tp := paidEpoch(t)
+	tp.unseen = true
+	run := func() (told bool) {
+		e.L.Alarms = nil
+		return c.payoutRun(t, e)
+	}
+	for range 2 {
+		if !run() {
+			t.Fatal("not told")
+		}
+		deepen(c.W)
+	}
+	advanceTo(t, c.W, 3, time.Hour)
+	if !run() {
+		t.Fatal("set aside while Exchange may still receive it")
+	}
+	advanceTo(t, c.W, 6, time.Hour)
+	if !run() {
+		t.Fatal("set aside without a word")
+	}
+	before := tp.reads["Rewards.Channels"]
+	deepen(c.W)
+	if run() {
+		t.Fatal("told again", e.L.Alarms)
+	}
+	if got := tp.reads["Rewards.Channels"] - before; got != 1 {
+		t.Fatal("still read again", got)
+	}
+	f, err := cert.NewPayout(5, 0, []cert.Share{{Wallet: user(9), Ppb: 1_000_000_000}})
+	must(t, err)
+	if _, err := c.W.Exchange(0).Relay(ctx, c.W.Sign(f, 0, 1)); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	c.wantDiffers(t, e)
 }

@@ -413,9 +413,15 @@ func (a *app) stateLine() string {
 	if briefly == "failing" {
 		briefly = "fail"
 	}
-	line := fmt.Sprintf("pause: %s | watchdog %s | alarms %d, critical %d", long, dog, len(s.Alarms), crit)
+	// the status gives no alarm's level: some are critical only in some cases, so the count is a least one, and
+	// none counted is not said to be none
+	most, few := "", ""
+	if crit > 0 {
+		most, few = fmt.Sprintf(", critical %d+", crit), fmt.Sprintf("|cr %d+", crit)
+	}
+	line := fmt.Sprintf("pause: %s | watchdog %s | alarms %d%s", long, dog, len(s.Alarms), most)
 	if ansi.StringWidth(line) > a.w {
-		line = fmt.Sprintf("P %s|wd %s|al %d|crit %d", short, briefly, len(s.Alarms), crit)
+		line = fmt.Sprintf("P %s|wd %s|al %d%s", short, briefly, len(s.Alarms), few)
 	}
 	if ansi.StringWidth(line) > a.w {
 		line = strings.TrimPrefix(line, "P ") // the narrowest: the label goes, never a number

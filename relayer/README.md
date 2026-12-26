@@ -1703,7 +1703,7 @@ It needs no unit of its own: it runs while you use it. Updating it does not touc
 
 ```
 Relayer: Home                                                  read 12:00:00 UTC
-pause: none | watchdog ok | alarms 1, critical 0
+pause: none | watchdog ok | alarms 1
 relayer 3: Active (active), founder false
   version v1 (admitted yes), running build v1 (admitted yes)
 watchdog ok, last cycle 2026-12-26 12:00 UTC
@@ -1728,9 +1728,9 @@ paid read of 12:00:00 UTC, 0s ago (R reads again, at most once in 10 minutes)
 [i] incidents  [a] all operations  [R] paid read  [?] help  [q] quit
 ```
 
-The second line is on every screen: the pauses, the watchdog, how many alarms and how many of them critical (the
-watchdog's failure and those the relayer always raises as critical; the status does not give an alarm's level, so one
-that is critical only in some cases is not counted). Alarms carry the same meanings as in the web console, critical
+The second line is on every screen: the pauses, the watchdog, how many alarms and, as `critical 2+`, how
+many of them are critical at least (the watchdog's failure and those the relayer always raises as critical; the status
+does not give an alarm's level, so one that is critical only in some cases is not in that count: read the alarms). Alarms carry the same meanings as in the web console, critical
 ones first; a balance is marked `LOW` while the relayer raises its alarm.
 
 ### Keys and screens

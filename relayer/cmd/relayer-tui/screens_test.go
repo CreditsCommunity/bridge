@@ -527,9 +527,9 @@ func TestEveryScreenSaysThePauseTheWatchdogAndTheAlarms(t *testing.T) {
 		for _, way := range [][]string{{}, {"v"}, {"p"}, {"m"}, {"c"}, {"i"}, {"a"}, {"?"}, {"a", "enter"}, {"ctrl+p"}} {
 			x.press(way...)
 			line := strings.Split(x.view(), "\n")[1]
-			want := []string{"Token full", "vault", "watchdog failing", "alarms 3", "critical 2"}
+			want := []string{"Token full", "vault", "watchdog failing", "alarms 3", "critical 2+"}
 			if size[0] < 60 {
-				want = []string{"full+vault", "wd fail", "al 3", "crit 2"}
+				want = []string{"full+vault", "wd fail", "al 3", "cr 2+"}
 			}
 			for _, w := range want {
 				if !strings.Contains(line, w) {
@@ -541,7 +541,8 @@ func TestEveryScreenSaysThePauseTheWatchdogAndTheAlarms(t *testing.T) {
 		}
 	}
 	quiet := start(t, newFake(), 80, 24)
-	quiet.has("pause: none", "watchdog ok", "alarms 1, critical 0")
+	quiet.has("pause: none", "watchdog ok", "alarms 1")
+	quiet.lacks("critical 0")
 }
 
 func TestCriticalAlarmsAreFirstOnHome(t *testing.T) {

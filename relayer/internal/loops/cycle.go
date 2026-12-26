@@ -3,6 +3,7 @@ package loops
 // What the process that runs the steps needs of them (package relayer).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -67,6 +68,40 @@ func (e *Env) Rehead(ctx context.Context, cycleHead int64) error {
 // AdoptHead takes the head that from read again, and nothing else.
 func (e *Env) AdoptHead(from *Env) { e.Health, e.headReadAt = from.Health, from.headReadAt }
 
+// leftToTheStep is for a claim signed from a block that now has another hash: nothing is signed here.
+// WithdrawalStep makes it from Custody's record, which it checks again, if it still comes to the id: one it has not
+// gone past, or one on its list of compacted ids. Where it cannot, there is an alarm.
+func (e *Env) leftToTheStep(ctx context.Context, id uint64, hash [32]byte) error {
+	if e.Ten.Custody == nil {
+		return nil
+	}
+	w, kept, err := e.Ten.Custody.Withdrawal(ctx, id)
+	if err != nil {
+		return fmt.Errorf("loops: withdrawal %d: %w", id, err)
+	}
+	next, err := e.Ten.Custody.NextWithdrawalID(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	cursor, err := e.Store.Cursor(store.CurNextWithdrawalToSign)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	old, err := e.oldList()
+	if err != nil {
+		return err
+	}
+	switch {
+	case kept && w.Hash != hash || !kept && id >= next:
+		e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", id,
+			"error", "signed from a replaced block, and Custody does not record that claim")
+	case id < cursor && !slices.Contains(old, id):
+		e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", id,
+			"error", "signed from a replaced block, and no step comes to it again")
+	}
+	return nil
+}
+
 // Republish writes again the claim file of a withdrawal this relayer signed, when it is gone (spec 7.9, restarts).
 // The claim is taken from the published withdrawal, else from Custody, else from Token's request, and must be the
 // one the store holds: nothing else is signed. It is only a file written again, under no rule of a first signature: after
@@ -128,6 +163,16 @@ func (e *Env) Republish(ctx context.Context, id uint64) error {
 	if !found {
 		e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", id, "error", "the signed claim is nowhere")
 		return nil
+	}
+	if !e.Health.SafeToSign(signed.Seq) {
+		return fmt.Errorf("loops: withdrawal %d: its block is not safe to sign from: %w", id, ErrRefused)
+	}
+	block, err := e.Chain.Block(ctx, signed.Seq)
+	if err != nil {
+		return fmt.Errorf("loops: block %d: %w", signed.Seq, err)
+	}
+	if !bytes.Equal(block.Hash, signed.BlockHash) {
+		return e.leftToTheStep(ctx, id, signed.ClaimHash)
 	}
 	return e.publishClaim(claim, signed.Seq, signed.BlockHash, true)
 }

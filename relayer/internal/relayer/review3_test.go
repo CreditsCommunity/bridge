@@ -1,6 +1,7 @@
 package relayer_test
 
 import (
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,8 +119,10 @@ func TestReviewLargeClaimAndANewerVerdictWithASinglePause(t *testing.T) {
 	t.Parallel()
 	l, id := largeClaim(t, func(l laneRig) {
 		must(t, l.g.W.Token(1).PauseCall(ctx, "test"))
+		// the call has its outcome some blocks later: a verdict made before that does not know of the pause
+		l.g.W.AdvanceCreditsBlocks(10)
 		must(t, l.x.r.GuardRun(ctx))
-		if k := l.g.W.PauseState().Kind; k != 1 || !l.x.r.Verdict() {
+		if k := l.g.W.PauseState().Kind; k != 1 || !l.x.r.Verdict() || !l.x.r.PausedOnce() {
 			t.Error("setup: pause", k, "verdict", l.x.r.Verdict())
 		}
 	})
@@ -144,6 +147,16 @@ func TestReviewRefusedCertificateOfAReplacedBlock(t *testing.T) {
 	must(t, l.x.st.SetUncertainSeq(s.LastBlock-12)) // what the watch notes when that block has another hash
 	l.x.restart(t)
 	_ = l.x.r.Recover(ctx)
+	l.g.jump(t, 10*time.Minute)
+	l.guard(t)
+	must(t, l.x.r.Locked(func() error {
+		e := l.x.r.ControlEnv()
+		n, err := e.Pipe.Resend(e.Bind(ctx), "burns", []string{fact.Key()})
+		if n != 0 || err != nil || l.has(t, cert.Burn, 50) {
+			t.Error("resend", n, err)
+		}
+		return nil
+	}))
 	for n := range 8 {
 		l.guard(t)
 		l.slow(t)
@@ -153,4 +166,52 @@ func TestReviewRefusedCertificateOfAReplacedBlock(t *testing.T) {
 		}
 		l.g.jump(t, 50*time.Second)
 	}
+}
+
+// A certificate recorded without a signature whose block became uncertain is left to its step, which reads the fact
+// again: the step signs it when the fact is there; Restore, requeue and resend alone never do.
+func TestAStepSignsAnUncertainRecordAgain(t *testing.T) {
+	t.Parallel()
+	l := newLaneOf(t, 3, nil)
+	l.funded(t)
+	id, err := l.g.W.BurnForEvm(user(1), 10_000_000, common.Address{19: 7})
+	must(t, err)
+	key := strconv.FormatUint(id, 10)
+	l.g.jump(t, 30*time.Second)
+	other := l.g.Nodes[1]
+	var rec store.CertRecord
+	for range 8 {
+		var ok bool
+		other.cycle(t)
+		rec, ok, err = other.st.Cert(cert.Burn, key)
+		must(t, err)
+		if ok {
+			break
+		}
+		l.g.W.Advance(61 * time.Second)
+	}
+	if rec.Key != key || rec.Seq <= 0 {
+		t.Fatal("setup: no record", other.r.Alarms())
+	}
+	rec.Sig = [65]byte{}
+	must(t, l.x.st.RecordFact(rec))
+	must(t, l.x.st.SetUncertainSeq(rec.Seq))
+	l.x.restart(t)
+	must(t, l.x.r.Recover(ctx))
+	l.g.jump(t, 10*time.Minute)
+	l.guard(t)
+	must(t, l.x.r.Recover(ctx))
+	if l.has(t, cert.Burn, id) {
+		t.Fatal("signed by the restart")
+	}
+	for range 6 {
+		l.guard(t)
+		l.slow(t)
+		l.lane(t)
+		if l.has(t, cert.Burn, id) {
+			return
+		}
+		l.g.jump(t, 31*time.Second)
+	}
+	t.Fatal("the step does not sign it", l.x.r.Alarms())
 }

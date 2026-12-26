@@ -51,3 +51,9 @@ func (r *Relayer) Settle() {
 
 // RevokeUnfinished is what the guard does when its watchdog did not finish.
 func (r *Relayer) RevokeUnfinished() { r.gate.revoke("the watchdog did not finish") }
+
+// PausedOnce says whether the verdict in force shows a single pause of Token.
+func (r *Relayer) PausedOnce() bool {
+	v, ok := r.gate.last()
+	return ok && v.env.SinglePause()
+}

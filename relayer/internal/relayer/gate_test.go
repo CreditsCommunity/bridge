@@ -44,6 +44,7 @@ var holdBack = map[string]func(*loops.Env){
 	"suspicion":     func(e *loops.Env) { e.NoVerdict(); e.WatchdogOK = true },
 	"full pause":    func(e *loops.Env) { e.View.TokenPause = contracts.PauseState{Kind: 2} },
 	"mint mismatch": func(e *loops.Env) { e.View.MintMismatch = &contracts.Mismatch{} },
+	"single pause":  func(e *loops.Env) { e.View.TokenPause = contracts.PauseState{Kind: 1} },
 }
 
 // A step may finish under the verdict it began with, after a newer one was published, only when all of these hold.
@@ -111,6 +112,28 @@ func TestAnEarlierVerdictIsSignedUnder(t *testing.T) {
 			}
 		})
 	}
+	// a claim that a single pause holds back asks for no pause in either verdict; a small one goes on
+	for name, c := range map[string]struct {
+		own, newer     func(*loops.Env)
+		delayed, small bool
+	}{
+		"a claim, no pause":                {nil, nil, true, true},
+		"a claim, newer with single pause": {nil, holdBack["single pause"], false, true},
+		"a claim, own with single pause":   {holdBack["single pause"], nil, false, true},
+		"a claim, newer with a full pause": {nil, holdBack["full pause"], false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBench()
+			own := b.publish(t, true, c.own)
+			b.publish(t, true, c.newer)
+			if got := b.signs(own, b.r.allows(loops.ForDelayedClaim)); got != c.delayed {
+				t.Error("delayed claim signed", got)
+			}
+			if got := b.signs(own, b.r.allows(loops.ForClaim)); got != c.small {
+				t.Error("small claim signed", got)
+			}
+		})
+	}
 	t.Run("its own at 61 s, the newer one published before that", func(t *testing.T) {
 		b := newBench()
 		own := b.publish(t, true, nil)
@@ -146,7 +169,7 @@ func TestWhatIsSignedUnderAFailedVerdict(t *testing.T) {
 	id := b.publish(t, false, nil)
 	for p, want := range map[loops.Purpose]bool{loops.ForNothing: false, loops.ForClaim: false,
 		loops.ForSignerSet: true, loops.ForLowering: true, loops.ForWitness: true, loops.ForOperator: true,
-		loops.ForBootstrap: false, loops.ForRelease: false} {
+		loops.ForBootstrap: false, loops.ForRelease: false, loops.ForDelayedClaim: false} {
 		if got := b.signs(id, b.r.allows(p)); got != want {
 			t.Errorf("purpose %d: %v, want %v", p, got, want)
 		}

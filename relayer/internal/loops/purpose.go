@@ -1,5 +1,7 @@
 package loops
 
+import "errors"
+
 // What a signature is for: the relayer's gate judges by it (spec 7.5, "The money lane and its gate"). A Signer that
 // is asked without one signs only under a watchdog that passed.
 
@@ -25,7 +27,14 @@ const (
 	// ForRelease is a raise of the vault's cap or a migration, which let USDC leave: the watchdog must have passed
 	// and no suspicion of a false signature be open.
 	ForRelease
+	// ForDelayedClaim is a claim that a single pause of Token holds back (delayedInAPause): what ForClaim asks, and no
+	// pause of Token.
+	ForDelayedClaim
 )
+
+// ErrRefused is a signature that may not be made now: by what the verdicts say, or the step's own values. What it was
+// for is tried again later.
+var ErrRefused = errors.New("relayer: no verdict allows this signature now")
 
 // PurposeSigner is a Signer that is told what a signature is for.
 type PurposeSigner interface {

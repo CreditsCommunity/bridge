@@ -48,3 +48,6 @@ func (r *Relayer) Settle() {
 		}
 	}
 }
+
+// RevokeUnfinished is what the guard does when its watchdog did not finish.
+func (r *Relayer) RevokeUnfinished() { r.gate.revoke("the watchdog did not finish") }

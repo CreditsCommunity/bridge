@@ -611,11 +611,15 @@ func (r *wdRun) comparedPayouts(ctx context.Context) (compared, error) {
 func (r *wdRun) payoutsWaiting(ctx context.Context) ([]string, error) {
 	e := r.e
 	due := r.l.PayoutsDue
-	// what a replaced block may have held is read again
-	for key, x := range due {
-		if x.Head <= r.h.LastUncertain {
-			delete(due, key)
+	// A term read in a block now replaced, or within a confirmation depth before it, may be of a part that was never
+	// issued: it is read again, or is gone. Older ones stay: they cannot be read again.
+	if u := r.h.LastUncertain; u > r.l.UncertainSeen {
+		for key, x := range due {
+			if x.Head+e.Cfg.Credits.Confirmations >= u {
+				delete(due, key)
+			}
 		}
+		r.l.UncertainSeen = u
 	}
 	if _, _, cur, ok := e.rewardsClock(); ok {
 		for back := uint64(1); back <= 2 && back <= cur; back++ {

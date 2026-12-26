@@ -719,3 +719,34 @@ func TestAppliedReads(t *testing.T) {
 	count()
 	t.Log("256 on their way, of the check:", count())
 }
+
+// A replaced block takes the terms read in it or just before it, which Rewards may not have issued after all, and
+// leaves the older ones: they cannot be read again.
+func TestReplacedBlockAndPayoutTerms(t *testing.T) {
+	t.Parallel()
+	for name, old := range map[string]bool{"just read": false, "read long before": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, tp := paidEpoch(t)
+			if c.payoutRun(t, e) {
+				t.Fatal("unverified")
+			}
+			if old {
+				deepen(c.W)
+				must(t, e.L.Refresh(ctx))
+			}
+			c.W.ReplaceCreditsBlock(e.L.Health.Head)
+			tp.unseen = true
+			// twice: what was dropped or kept once stays so
+			for range 2 {
+				deepen(c.W)
+				must(t, e.L.Refresh(ctx))
+				e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, e.W))}
+				_, _ = loops.RunWatchdog(ctx, e.L)
+				if e.L.Health.LastUncertain == 0 || e.alarm(loops.AlarmPayoutsUnverified) == old {
+					t.Fatal(e.L.Health.LastUncertain, e.L.Alarms)
+				}
+			}
+		})
+	}
+}

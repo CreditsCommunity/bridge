@@ -111,6 +111,8 @@ type wdLedger struct {
 	Applied    map[uint64]appliedBad `json:"applied,omitempty"`
 	Agreed     map[string]uint64     `json:"agreed,omitempty"`
 	PayoutsDue map[string]dueTerm    `json:"payoutsDue,omitempty"`
+	// UncertainSeen is the uncertain block the parts were last dropped for.
+	UncertainSeen int64 `json:"uncertainSeen,omitempty"`
 
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record

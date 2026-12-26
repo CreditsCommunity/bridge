@@ -570,3 +570,35 @@ func TestLaggingSourceWithTheListsFull(t *testing.T) {
 		run()
 	}
 }
+
+// Real unseen deposits fill the lists, then T signers mint invented ids above them: never clean, and the invented ones
+// fail.
+func TestInventedMintsAboveUnseenDepositsFail(t *testing.T) {
+	t.Parallel()
+	c, e := started(t)
+	m, err := evm.NewMulti([]evm.Source{c.W.Source(0), sourceBehind{c.W.Source(1), c.W.NowMs, 10 * time.Minute}})
+	must(t, err)
+	e.L.Polygon = m
+	ids := c.deposited(1040)
+	list := c.mintSigned(ids, 0, 1)
+	for id := uint64(1040); id < 1100; id++ {
+		f, err := cert.NewMint(id, user(9), 5*usd, 0, [32]byte{31: 1})
+		must(t, err)
+		list, ids = append(list, c.W.Sign(f, 0, 1)), append(ids, id)
+	}
+	orders := c.mintAll(t, list, ids)
+	e.L.Records = &orderHistory{orders: orders}
+	for _, id := range ids {
+		c.relayOrders(t, []contracts.OrderRecord{orders[id]}, 0, 1)
+	}
+	for range 90 {
+		w := c.honest(t, e, 1)
+		if e.L.WatchdogOK {
+			t.Fatal("clean:", w.seen)
+		}
+		if w.seen["FAILURE mint-beyond-deposits"] {
+			return
+		}
+	}
+	t.Fatal("the invented mints are never a failure")
+}

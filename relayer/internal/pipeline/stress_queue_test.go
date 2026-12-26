@@ -16,14 +16,13 @@ type anyMint = contracts.Mint
 // slowReads is Mint on a node that takes a while to say whether a certificate is there.
 type slowReads struct {
 	anyMint
-	each time.Duration
+	each  time.Duration
+	clock *stepTime
 }
 
 func (s slowReads) CertDone(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error) {
-	select {
-	case <-ctx.Done():
-		return contracts.CertDone{}, ctx.Err()
-	case <-time.After(s.each):
+	if err := s.clock.take(ctx, s.each); err != nil {
+		return contracts.CertDone{}, err
 	}
 	return s.anyMint.CertDone(ctx, t, key)
 }
@@ -43,17 +42,17 @@ func TestStressSubmitGetsOnWithALongQueue(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, 3, 0)
 			n := r.nodes[0]
+			var clock *stepTime
 			n.hook = func(ten contracts.Ten) contracts.Ten {
-				ten.Mint = slowReads{ten.Mint, 10 * time.Millisecond}
+				ten.Mint = slowReads{ten.Mint, 10 * time.Millisecond, clock}
 				return ten
 			}
 			n.build()
+			clock, step := n.stepTime()
 			r.sign(burnItem(r.burns(1)[0]), 0, 1, 2)
 			r.mints(60) // signs and collects; no other relayer sends
 			for range 10 {
-				short, cancel := context.WithTimeout(ctx, limit)
-				_ = n.p.SubmitStep(short)
-				cancel()
+				step(limit)
 			}
 			if b, m := r.relays(cert.Burn), r.relays(cert.Mint); b == 0 || m < 2 { // the rig made one mint itself
 				t.Fatalf("ten steps: %d of 1 withdrawal and %d of 60 mints relayed", b, m)
@@ -65,14 +64,13 @@ func TestStressSubmitGetsOnWithALongQueue(t *testing.T) {
 // slowBonds is Bonds on a node that takes a while to say whether a certificate is there.
 type slowBonds struct {
 	contracts.Bonds
-	each time.Duration
+	each  time.Duration
+	clock *stepTime
 }
 
 func (s slowBonds) CertDone(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error) {
-	select {
-	case <-ctx.Done():
-		return contracts.CertDone{}, ctx.Err()
-	case <-time.After(s.each):
+	if err := s.clock.take(ctx, s.each); err != nil {
+		return contracts.CertDone{}, err
 	}
 	return s.Bonds.CertDone(ctx, t, key)
 }
@@ -93,11 +91,13 @@ func longFront(t *testing.T, mints int) {
 	t.Helper()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
+	var clock *stepTime
 	n.hook = func(ten contracts.Ten) contracts.Ten {
-		ten.Bonds = slowBonds{ten.Bonds, 10 * time.Millisecond}
+		ten.Bonds = slowBonds{ten.Bonds, 10 * time.Millisecond, clock}
 		return ten
 	}
 	n.build()
+	clock, step := n.stepTime()
 	status := func(seq, relayer uint64) pipeline.Item {
 		f, err := cert.NewRelayerStatus(cert.StatusValues{Seq: seq, RelayerID: relayer, NodeWallet: r.w.Identities[2].NodeWallet,
 			Status: 2, CsReturn: r.w.Identities[2].CsReturn})
@@ -110,9 +110,7 @@ func longFront(t *testing.T, mints int) {
 	r.sign(status(100, 1), 0, 1, 2) // the last of the front, and of a line of its own
 	r.mints(mints)
 	for range 20 {
-		short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		_ = n.p.SubmitStep(short)
-		cancel()
+		step(300 * time.Millisecond)
 		r.w.Advance(61 * time.Second)
 	}
 	if r.relays(cert.Mint) < min(mints, 2) { // the rig made none itself

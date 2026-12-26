@@ -171,6 +171,12 @@ func raisedBar(f cert.Fact, target cert.Target) bool {
 
 func hourly(f cert.Fact) bool { return f.Type == cert.Decision && f.Fields[1] == kindBondRelease }
 
+// stepClock is time.Now and context.WithDeadline; a test's is its own, so that no step is cut by the machine's speed.
+type stepClock struct {
+	now          func() time.Time
+	withDeadline func(context.Context, time.Time) (context.Context, context.CancelFunc)
+}
+
 // submitReserve is the end of a SubmitStep's time in which nothing more is read or started: it is left to the relays
 // under way, whose outcome would else be unknown. Of a step shorter than three times that, a third.
 const submitReserve = 20 * time.Second
@@ -230,17 +236,17 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 	read, cancel := ctx, func() {}
 	var half time.Duration
 	if end, ok := ctx.Deadline(); ok {
-		left := time.Until(end)
-		read, cancel = context.WithDeadline(ctx, end.Add(-min(submitReserve, left/3)))
+		left := end.Sub(p.clock.now())
+		read, cancel = p.clock.withDeadline(ctx, end.Add(-min(submitReserve, left/3)))
 		readEnd, _ := read.Deadline()
-		half = time.Until(readEnd) / 2
+		half = readEnd.Sub(p.clock.now()) / 2
 	}
 	defer cancel()
 	part := func() (context.Context, context.CancelFunc) {
 		if _, ok := ctx.Deadline(); !ok {
 			return read, func() {}
 		}
-		return context.WithTimeout(read, half)
+		return p.clock.withDeadline(read, p.clock.now().Add(half))
 	}
 
 	run := &submitRun{p: p, ctx: ctx, parallel: p.d.MaxInFlight > 1, setGoes: map[cert.Target]bool{}}
@@ -248,6 +254,7 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 		run.places = make(chan struct{}, p.d.MaxInFlight)
 	}
 	p.rechecks = 0
+	run.read = read
 	p.reads = map[string]keptRead{}
 	defer func() { p.reads, p.ahead = nil, nil }()
 	// The front goes first, the first of each line with it; the rest is read and sent while those are in the air.
@@ -331,27 +338,79 @@ type submitRun struct {
 	parallel bool
 	places   chan struct{}
 	wg       sync.WaitGroup
-	out      []*outgoing // started and not yet recorded
-	before   units.CS    // the wallet before the first of out
+	read     context.Context // until when calls are started
+	out      [][]*outgoing   // started and not yet recorded
+	before   units.CS        // the wallet before the first of out
 	measured bool
 	setGoes  map[cert.Target]bool // the targets that get a signer set in this step, and nothing else
 	errs     []error
 }
 
-// pass reads queue once, until read ends, and sends what is chosen. Of what goes one at a time (lines) it sends the
-// first of each line and gives the others back as later. cut is where the reading was ended by its time, nil when it
-// reached the end.
-func (r *submitRun) pass(read context.Context, queue []pair, lines bool) (later []pair, started int, cut *pair) {
+// pass reads queue once, until read ends, and sends what is chosen: certificates that go several in a call are kept
+// until there is a call full of them, or the pass ends. Of what goes one at a time (lines) it sends the first of each
+// line, a batch of consecutive burns being one, and gives the others back as later. cut is where the reading was ended
+// by its time, nil when it reached the end.
+func (r *submitRun) pass(read context.Context, queue []pair, lines bool) ([]pair, int, *pair) {
+	var later []pair
+	started := 0
 	p := r.p
 	taken := map[string]bool{}
+	chosen := map[pair][]*outgoing{} // by type and target
+	var kinds []pair
+	full := false // the batch of burns: one Burn call is in flight at a time
+	// last is where the queue has the last certificate of a type and target: nothing behind it joins their call
+	last := map[pair]int{}
 	for i, x := range queue {
+		if batched(x.k.t, x.t) {
+			last[pair{id{t: x.k.t}, x.t}] = i
+		}
+	}
+	lost := len(queue) // the first that was chosen and could not be sent
+	flush := func(kind pair) bool {
+		list := chosen[kind]
+		delete(chosen, kind)
+		sent := true
+		for _, u := range cutBatches(list, batchChars) {
+			if r.send(u, true) {
+				started++
+				continue
+			}
+			sent = false
+			for _, o := range u {
+				lost = min(lost, o.at)
+			}
+		}
+		return sent
+	}
+	// end sends what is still kept; the next step reads from cut, or from what could not be sent
+	end := func(cut int) ([]pair, int, *pair) {
+		p.chain.on = false
+		for _, kind := range kinds {
+			flush(kind)
+		}
+		if cut = min(cut, lost); cut < len(queue) {
+			return later, started, &queue[cut]
+		}
+		return later, started, nil
+	}
+	for i, x := range queue {
+		for _, kind := range kinds {
+			if len(chosen[kind]) > 0 && last[kind] < i && !flush(kind) {
+				return end(i)
+			}
+		}
 		if read.Err() != nil {
-			return later, started, &queue[i]
+			return end(i)
 		}
 		if r.setGoes[x.t] {
 			continue
 		}
 		e := p.q[x.k]
+		burn := x.k.t == cert.Burn && x.t == cert.TargetCustody
+		if burn && full {
+			later = append(later, x)
+			continue
+		}
 		channel := ""
 		if l := line(e.Fact); r.parallel && lines && l != "" {
 			channel = l + " " + x.t.String()
@@ -360,11 +419,13 @@ func (r *submitRun) pass(read context.Context, queue []pair, lines bool) (later 
 				continue
 			}
 		}
+		kind := pair{id{t: x.k.t}, x.t}
 		p.ahead = queue[i:]
+		p.chain.on = burn && len(chosen[kind]) > 0
 		o, err := p.submit(read, x.k, e, x.t)
 		if err != nil {
 			if read.Err() != nil { // cut in a read: nothing is wrong with the certificate
-				return later, started, &queue[i]
+				return end(i)
 			}
 			r.errs = append(r.errs, relayError(x.k, x.t, err))
 		}
@@ -378,16 +439,31 @@ func (r *submitRun) pass(read context.Context, queue []pair, lines bool) (later 
 			}
 			continue
 		}
-		if !r.parallel {
-			if err := p.send(r.ctx, o); err != nil {
-				r.errs = append(r.errs, relayError(x.k, x.t, err))
+		if p.perCall > 1 && batched(x.k.t, x.t) {
+			alone := o.old.Answer == answerAlone || o.old.Alone
+			o.at = i
+			switch {
+			case burn && len(chosen[kind]) > 0 && (alone || !fits(chosen[kind], o, p.perCall)):
+				full = true
+				later = append(later, x)
+				continue
+			case !alone:
+				if _, ok := chosen[kind]; !ok && !slices.Contains(kinds, kind) {
+					kinds = append(kinds, kind)
+				}
+				// a call that is full goes; the last one waits for what may still join it
+				if !burn && len(chosen[kind]) > 0 && !fits(chosen[kind], o, p.perCall) && !flush(kind) {
+					return end(i)
+				}
+				chosen[kind] = append(chosen[kind], o)
+				if burn {
+					p.chain.next = idOf(x.k) + 1
+				}
+				continue
 			}
-			clear(p.reads)
-			started++
-			continue
 		}
-		if !r.start(read, o) {
-			return later, started, &queue[i]
+		if !r.send([]*outgoing{o}, false) {
+			return end(i)
 		}
 		started++
 		if channel != "" {
@@ -397,32 +473,47 @@ func (r *submitRun) pass(read context.Context, queue []pair, lines bool) (later 
 			r.setGoes[x.t] = true
 		}
 	}
-	return later, started, nil
+	return end(len(queue))
 }
 
-// start sends o beside those under way, once one of the MaxInFlight places is free. false: the time to start one
-// is over, or the operator holds the wallet.
-func (r *submitRun) start(read context.Context, o *outgoing) bool {
+// send makes the call of u, beside those under way when the step sends several at once. false: it is not started, the
+// time of the step being over or the operator holding the wallet. What was kept for a batch (kept) was chosen in the
+// step's reading time and is sent after it too, a call of one as a call of several.
+func (r *submitRun) send(u []*outgoing, kept bool) bool {
 	p := r.p
+	for _, o := range u {
+		o.batched = len(u) > 1
+	}
+	if !r.parallel {
+		if err := p.send(r.ctx, u); err != nil {
+			r.errs = append(r.errs, err)
+		}
+		clear(p.reads)
+		return true
+	}
+	start := r.read
+	if kept && start.Err() != nil {
+		start = r.ctx
+	}
 	select {
 	case r.places <- struct{}{}:
-	case <-read.Done():
+	case <-start.Done():
 		return false
 	}
-	if read.Err() != nil || p.held() {
+	if start.Err() != nil || p.held() {
 		<-r.places
 		return false
 	}
 	if len(r.out) == 0 {
 		r.before, r.measured = p.balance(r.ctx)
 	}
-	r.out = append(r.out, o)
+	r.out = append(r.out, u)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		defer func() { <-r.places }()
-		if o.err = p.start(o); o.err == nil {
-			p.call(r.ctx, o)
+		if p.startAll(u) {
+			p.call(r.ctx, u)
 		}
 	}()
 	return true
@@ -660,7 +751,11 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 		}
 	}
 	due, chosen := delays[t]
-	if !chosen {
+	switch {
+	case p.chain.on && k.t == cert.Burn && idOf(k)/turnRun == (p.chain.next-1)/turnRun:
+		due = now // it goes in the call of the burn before it, whose turn this is
+	case chosen:
+	default:
 		due = now + p.wait(set.Members, k, t, rec.Refusals+rec.Moves).Milliseconds()
 		delays[t] = due
 	}
@@ -693,7 +788,7 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 		signed.Sigs = append(signed.Sigs, s.sig)
 	}
 	delete(e.again, t)
-	return &outgoing{c: c, k: k, t: t, signed: signed, old: rec, signers: signers, nonce: set.Nonce}, nil
+	return &outgoing{c: c, k: k, t: t, signed: signed, old: rec, signers: signers, nonce: set.Nonce, need: need}, nil
 }
 
 // ready checks, before a paid call that would be refused, Mint's mismatch, the strict channels' next id, Token's window
@@ -708,14 +803,10 @@ func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool,
 	n, _ := strconv.ParseUint(f.Fields[0], 10, 64)
 	switch {
 	case f.Type == cert.Mint && ten.Mint != nil:
-		open, err := kept(p, "mismatch", func() (bool, error) {
-			_, open, err := ten.Mint.Mismatch(ctx) // a plain getter; Mint refuses every mint meanwhile
-			return open, err
-		})
-		return err == nil && !open, err
+		return p.mintTakes(ctx, ten.Mint, n)
 	case f.Type == cert.Burn && ten.Custody != nil:
 		next, err := kept(p, "withdrawal", func() (uint64, error) { return ten.Custody.NextWithdrawalID(ctx) })
-		return err == nil && next == n, err
+		return err == nil && (next == n || p.chain.on && n == p.chain.next && n > next), err
 	case f.Type == cert.ExchangeDebits && ten.Token != nil:
 		d, err := kept(p, "debits", func() (contracts.DebitsState, error) { return ten.Token.Debits(ctx) })
 		if err != nil || d.Next != n {
@@ -732,6 +823,40 @@ func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool,
 		return err == nil && pause.Kind == 0, err
 	}
 	return true, nil
+}
+
+// mintTakes reports that Mint takes a mint of id now: it is in no mismatch, the id is in its window and not one a
+// block keeps out. All are plain getters.
+func (p *Pipeline) mintTakes(ctx context.Context, m contracts.Mint, n uint64) (bool, error) {
+	open, err := kept(p, "mismatch", func() (bool, error) {
+		_, open, err := m.Mismatch(ctx) // Mint refuses every mint meanwhile
+		return open, err
+	})
+	if err != nil || open {
+		return false, err
+	}
+	below, err := kept(p, "mintedBelow", func() (uint64, error) { return m.MintedBelow(ctx) })
+	if err != nil || n >= below+mintWindow {
+		return false, err
+	}
+	next, err := kept(p, "vaultView", func() (uint64, error) {
+		v, _, err := m.VaultView(ctx)
+		if errors.Is(err, contracts.ErrNoRecord) { // before the first view Mint's nextDepositId is 0
+			err = nil
+		}
+		return v.NextDepositID, err
+	})
+	if err != nil || n >= next+mintWindow {
+		return false, err
+	}
+	state, err := kept(p, "mintState", func() (contracts.MintState, error) {
+		raw, err := m.StateRaw(ctx)
+		if err != nil {
+			return contracts.MintState{}, err
+		}
+		return contracts.ParseMintState(raw)
+	})
+	return err == nil && !(state.Blocked && state.BlockDepositLimit != nil && n >= *state.BlockDepositLimit), err
 }
 
 // readyFresh is how long a SubmitStep relies on a value it read for ready.
@@ -896,19 +1021,29 @@ func (p *Pipeline) balance(ctx context.Context) (units.CS, bool) {
 	return v, err == nil
 }
 
-// send makes one relay and records its outcome.
-func (p *Pipeline) send(ctx context.Context, o *outgoing) error {
-	if err := p.start(o); err != nil {
-		return err
+// send makes one call and records the outcome of each certificate it carries.
+func (p *Pipeline) send(ctx context.Context, u []*outgoing) error {
+	var before units.CS
+	measured := false
+	if p.startAll(u) {
+		before, measured = p.balance(ctx)
+		p.call(ctx, u)
 	}
-	before, measured := p.balance(ctx)
-	p.call(ctx, o)
-	if measured {
-		if after, ok := p.balance(ctx); ok && before > after {
-			o.rec.FeeCS = before - after
+	return errors.Join(p.record(ctx, [][]*outgoing{u}, before, measured)...)
+}
+
+// startAll stores the state of every certificate of a call before it is made. When one cannot be stored the call is not
+// made, and those stored are put back by record.
+func (p *Pipeline) startAll(u []*outgoing) bool {
+	for _, o := range u {
+		if err := p.start(o); err != nil {
+			for _, x := range u {
+				x.err = err
+			}
+			return false
 		}
 	}
-	return p.finish(ctx, o)
+	return true
 }
 
 // start stores the state before the call, with the back-off a refusal would give, so that a crash or an unknown
@@ -923,7 +1058,7 @@ func (p *Pipeline) start(o *outgoing) error {
 		wait = time.Hour
 	}
 	rec := store.RelayRec{State: store.RelaySent, Answer: o.old.Answer, AtMs: now, Refusals: o.old.Refusals,
-		RetryAtMs: now + wait.Milliseconds(), Signers: o.signers, CopyNonce: o.nonce, Moves: o.old.Moves}
+		RetryAtMs: now + wait.Milliseconds(), Signers: o.signers, CopyNonce: o.nonce, Moves: o.old.Moves, Alone: o.old.Alone}
 	if err := p.d.Store.SetRelayState(o.k.t, o.k.key, o.t, rec); err != nil {
 		return err
 	}
@@ -932,7 +1067,12 @@ func (p *Pipeline) start(o *outgoing) error {
 }
 
 // call makes the relay. Its subject keeps the certificate to one inner id while an earlier call may still land.
-func (p *Pipeline) call(ctx context.Context, o *outgoing) {
+func (p *Pipeline) call(ctx context.Context, u []*outgoing) {
+	if len(u) > 1 {
+		p.callMany(ctx, u)
+		return
+	}
+	o := u[0]
 	ctx = credits.WithSubject(ctx, o.k.t.Name()+"|"+o.k.key+"|"+o.t.String())
 	if m, ok := o.c.(contracts.Mint); ok && o.k.t == cert.Mint {
 		if o.err = m.Mint(ctx, o.signed.Fact, o.signed.Sigs); o.err == nil {
@@ -953,6 +1093,10 @@ func (p *Pipeline) finish(ctx context.Context, o *outgoing) error {
 		return p.d.Store.SetRelayState(k.t, k.key, t, rec)
 	}
 	switch {
+	case o.batched && err == nil:
+		return p.answered(ctx, o)
+	case o.batched && errors.Is(err, contracts.ErrRefused):
+		return p.failedAsAWhole(o)
 	case errors.Is(err, contracts.ErrRefused):
 		return p.refused(ctx, c, k, t, s.Fact, rec, err)
 	case outcomeUnknown(err):
@@ -977,6 +1121,9 @@ func (p *Pipeline) finish(ctx context.Context, o *outgoing) error {
 		rec.Refusals, rec.RetryAtMs = 0, 0
 		rec.Seq, rec.Unread = p.head(ctx), true
 		return set(store.RelayDone, result.Answer)
+	case batched(k.t, t) && result.Answer == "limit" && result.Detail == "":
+		rec.RetryAtMs = 0 // beyond the window: no refusal, it goes when ready finds it inside
+		return set(store.RelayPending, result.Answer)
 	}
 	// limit: a returned answer that paid and changed nothing to be relayed
 	rec.Refusals++
@@ -1029,6 +1176,7 @@ func (p *Pipeline) refused(ctx context.Context, c contracts.Common, k id, t cert
 		}
 	}
 	rec.Refusals++
+	rec.Alone = batched(k.t, t) // it was sent by itself
 	p.redraw(k, t)
 	if !raisedBar(f, t) {
 		rec.RetryAtMs = rec.AtMs + backOff(rec.Refusals).Milliseconds()

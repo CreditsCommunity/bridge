@@ -328,11 +328,12 @@ func (e *Env) scanMints(ctx context.Context, deepMs int64) error {
 	}
 	advancing := true
 	var errs []error
+	var reports []participation // sent together after the scan
 	records := e.mintPages()
 	for id := cursor; id < min(values.NextDepositID, cursor+reportScan); id++ {
 		done := listed(list, id) // the open list deals with it
 		if !done {
-			if done, err = e.reportMint(ctx, records, id, deepMs); err != nil {
+			if done, err = e.reportMint(ctx, records, id, deepMs, &reports); err != nil {
 				errs = append(errs, fmt.Errorf("loops: report of mint %d: %w", id, err))
 			}
 		}
@@ -342,11 +343,13 @@ func (e *Env) scanMints(ctx context.Context, deepMs int64) error {
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, e.participate(ctx, reports))...)
 }
 
-// reportMint handles one deposit id; done means the scan has nothing left to do for it.
-func (e *Env) reportMint(ctx context.Context, records *mintPages, id uint64, deepMs int64) (done bool, err error) {
+// reportMint handles one deposit id; done means the scan has nothing left to do for it. A report that is due is added
+// to reports.
+func (e *Env) reportMint(ctx context.Context, records *mintPages, id uint64, deepMs int64,
+	reports *[]participation) (done bool, err error) {
 	if _, _, final, ok, err := e.Store.Record("mints", id); err != nil || ok && final {
 		return err == nil, err
 	}
@@ -393,7 +396,7 @@ func (e *Env) reportMint(ctx context.Context, records *mintPages, id uint64, dee
 			f, sig, ok, err = e.witnessSig(id, own)
 		}
 		if err == nil && ok {
-			err = e.participate(ctx, rec, f, sig)
+			err = e.prepare(rec, f, sig, reports)
 		}
 		if err != nil {
 			return false, err
@@ -420,10 +423,17 @@ func (e *Env) dropSentNote(id uint64) error {
 	return nil
 }
 
-// participate sends reportMintSigs once for a mint of this relayer's data whose record lacks its bit. The mask is over
-// the signer copy at the time and Mint restarts it when the set changes, so it spares the fee only while the set is
-// the one of the mint.
-func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, f cert.Fact, sig [65]byte) error {
+// participation is one report due: the certificate with this relayer's signature, and the intent that keeps it to one
+// send.
+type participation struct {
+	name   string
+	signed cert.Signed
+}
+
+// prepare adds the report of a mint of this relayer's data whose record lacks its bit, once. The mask is over the
+// signer copy at the time and Mint restarts it when the set changes, so it spares the fee only while the set is the one
+// of the mint.
+func (e *Env) prepare(rec contracts.MintRecord, f cert.Fact, sig [65]byte, reports *[]participation) error {
 	i, member := e.Self.MemberIndex[cert.TargetMint]
 	sameSet := e.View.Copies[cert.TargetMint].AppliedAtMs < rec.TimeMs
 	if !member || sameSet && rec.Mask&(1<<i) != 0 {
@@ -456,12 +466,30 @@ func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, f cert.
 	if err := e.saveState(name, sent); err != nil {
 		return err
 	}
-	_, err = e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{sig})
-	if err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
-		return err // nothing was sent: again next cycle
+	*reports = append(*reports, participation{name, cert.Signed{Fact: f, Sigs: [][65]byte{sig}}})
+	return nil
+}
+
+// participate sends the reports due.
+func (e *Env) participate(ctx context.Context, reports []participation) error {
+	list := make([]cert.Signed, len(reports))
+	for i, r := range reports {
+		list[i] = r.signed
 	}
-	// a fee may have been paid: never twice
-	return errors.Join(err, e.Store.SetIntentState(name, store.IntentSent))
+	var errs []error
+	e.sendReports(ctx, list, func(i int, _ string, err error) {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("loops: report of mint %s: %w", list[i].Fact.Key(), err))
+			if !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
+				return // nothing was sent: again next cycle
+			}
+		}
+		// a fee may have been paid: never twice
+		if err := e.Store.SetIntentState(reports[i].name, store.IntentSent); err != nil {
+			errs = append(errs, err)
+		}
+	})
+	return errors.Join(errs...)
 }
 
 type sentReport struct {

@@ -117,11 +117,12 @@ class Handler:
         return api.TransactionFlowResult(**fields)
 
     def _flow(self, tx, code):
-        """One line for every transaction answered, refused ones included: the load suite counts them."""
+        """One line for every transaction answered, refused ones included: the load suite counts them. A call that
+        carries certificates of one type names it, as contracts.CallEntries reads it: relay:Type, relayMany:Type."""
         import base58
         sci = tx.smartContract
         method = "transfer" if sci is None else sci.method or "deploy"
-        if sci is not None and method == "relay" and sci.params and sci.params[0].v_string:
+        if sci is not None and method in ("relay", "relayMany") and sci.params and sci.params[0].v_string:
             method += ":" + sci.params[0].v_string
         print(f"flow {base58.b58encode(bytes(tx.source)).decode()} {method} {code} {tx.id}\n", end="", flush=True)  # one write: the calls come together
         if method in ("attest", "submitDigest", "reportMintSigs", "mint"):

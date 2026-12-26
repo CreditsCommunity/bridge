@@ -20,14 +20,20 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
-// reports counts the reportMintSigs calls in Mint's history by relayer i.
+// reports counts the reports in Mint's history by relayer i.
 func (c *cluster) reports(t *testing.T, i int) (n int) {
 	t.Helper()
 	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetMint), 0, 100)
 	must(t, err)
 	for _, r := range rows {
-		if r.Method == "reportMintSigs" && r.Source == c.W.Identities[i].NodeWallet {
-			n++
+		if r.Source != c.W.Identities[i].NodeWallet {
+			continue
+		}
+		// every report, one that went alone and one of a reportMany
+		for _, x := range contracts.CallEntries(cert.TargetMint, r, "") {
+			if x.Report {
+				n++
+			}
 		}
 	}
 	return n

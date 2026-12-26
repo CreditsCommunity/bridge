@@ -21,12 +21,13 @@ import (
 func (c *cluster) allReports(t *testing.T) (n int) {
 	t.Helper()
 	for i := range c.Envs {
-		n += c.reports(t, i)
+		n += c.calls("reportMintSigs", i) + c.calls("reportMany", i)
 	}
 	return n
 }
 
-// Seven relayers and twenty mints: the signatures go with the mints, and nearly none is reported.
+// Seven relayers and twenty mints: the signatures go with the mints as far as a call has room, and the rest is reported
+// in at most one transaction a relayer.
 func TestFewReportsWhenMintsCarryAllSignatures(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 7)

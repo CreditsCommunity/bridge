@@ -722,3 +722,12 @@ def test_meter_measures_getters_on_the_state_of_then_and_of_now(chain):
     assert w["states"] == {meter.short(address): 1} and w["lists"]["blocks"] == chain.head() + 1
     json.dumps(w)
     assert m.window(chain, 60)["gets"] == 0
+
+
+def test_flow_names_the_type_of_a_batch(chain, capsys):
+    h = server.Handler(chain)
+    for method, params in (("relayMany", [vs("MintOrder"), vs("0|x#s")]), ("mintMany", [vs("0|x#s")])):
+        t = transaction(MASTER.pk, BOB.pk, 1, sci=invocation(method, params))
+        h._flow(t, 0)
+    lines = [l.split() for l in capsys.readouterr().out.splitlines() if l.startswith("flow ")]
+    assert [l[2] for l in lines] == ["relayMany:MintOrder", "mintMany"]

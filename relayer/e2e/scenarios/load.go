@@ -98,6 +98,10 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 	if err := e.WaitFinalized(ctx); err != nil {
 		return "", err
 	}
+	// the relayers say each second where their time went (internal/meter, the faults build)
+	if err := os.Setenv("E2E_METER", "1"); err != nil {
+		return "", err
+	}
 	if err := e.StartAll(); err != nil {
 		return "", err
 	}

@@ -13,7 +13,7 @@ The state at the bounds ("max"):
   unfounded approvals); the episode is then ended unfounded: 63 bans and 63 flags waiting for room;
 - seven channel ends and two snapshots;
 - one parked bucket (256 rows of 0.01, then the table refilled), and at "max" 256 more rows of 0.01, so every `relay`
-  and `relayMany` timed there also parks (not --small: the park needs 256 rows).
+  `relayMany` and `unpark` timed there also parks (not --small: the park needs 256 rows).
 Not reachable through public calls: 8,192 roots and 4 lists (harness/token/test_parking.py splices them), 16 pending decisions of 1,280 characters, 256 decision subjects and 64 voided
 ids need a shortfall, which needs a bug (spec §5.5.2): they are in the synthetic StateBudgetTest worst case and in the
 harness builds that inject the bug, not here. The reachable pending decisions (a raise of each param) are left pending.
@@ -281,7 +281,7 @@ def calls(env):
                     (env.S("MintOrder"), env.S(f"{o.fields}#{o.sigs}")), Answer("applied")))
     if full:
         index, path = proof(env, holder(1000))
-        out.append(Call("unpark", RELAYER, "unpark", (env.S(cm.b58(holder(1000))), env.L(0), env.I(index),
+        out.append(Call("unpark, parking 256 rows first", RELAYER, "unpark", (env.S(cm.b58(holder(1000))), env.L(0), env.I(index),
                                                       env.D("0.01"), env.S(path), env.S("")), Answer(0)))              # void: the executor answers 0
     for g, a in getters:
         out.append(Call(g, None, g, a, Answer(env.get(g, *a))))

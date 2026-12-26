@@ -21,5 +21,6 @@ final class ManyTest {
         Check.throwsPrefix("limit", () -> x.getCertsDone("MintOrder", hundred + ",0"));
         Check.throwsPrefix("limit", () -> x.getCertsDone("MintOrder", hundred + ","));
         Check.throwsPrefix("limit", () -> x.getCertsDone("MintOrder", ",".repeat(5000)));
+        Check.throwsPrefix("limit", () -> x.getCertsDone("MintOrder", ""));
     }
 }

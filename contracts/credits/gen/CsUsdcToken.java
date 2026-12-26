@@ -98,8 +98,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     }
 
     /**
-     * begin, then one parking (§5.5.2 "Parking"), once linked, charged as one lazy update. For relay, relayMany and
-     * register only: a user's own call never parks, so it never fails because its own balance was just parked.
+     * begin, then one parking (§5.5.2 "Parking"), once linked, charged as one lazy update. For relay, relayMany,
+     * register and unpark, which open rows past the cap. No other call parks, so a user's own call never fails because
+     * its balance was just parked (unpark pays into a row whether one is there or not).
      */
     private long beginParking(int row) {
         Budget b = core.budget();
@@ -416,10 +417,11 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /**
      * unpark(owner, bucket, index, amount, path, to) (A; spec §5.5.2: every state once linked): gives back the balance
      * parked as leaf `index` of `bucket`, proved by path (0x + 512 hex, the 8 siblings, bottom first; `proof`). to
-     * empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`).
+     * empty means the owner; the owner alone may name another recipient, under the rules of transfer (`address`). It
+     * opens rows, so it parks first; old roots do not change, so the caller's proof stays good.
      */
     public void unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to) {
-        begin(0);
+        beginParking(0);
         long u = Ledger.units(amount);
         byte[] k = Enc.key(owner);
         byte[] t = k;
@@ -762,7 +764,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getCertsDone(String type, String keys) {
         String[] k = keys.split(",", 101);
-        if (k.length > 100) {
+        if (keys.isEmpty() || k.length > 100) {
             throw Err.err("limit", "keys");
         }
         StringBuilder b = new StringBuilder(getCertDone(type, k[0]));

@@ -23,15 +23,14 @@ const (
 	lateSpread = time.Minute
 )
 
-// turnRun is how many consecutive ids of a strict channel share their turns (spec 7.10, revision 9.17). Such a
-// channel takes one id a transaction, each only after the one before it: with a start of its own for every id, the
-// relayer whose turn came learnt in its next cycle that the id before was applied, and the channel moved one id a
-// cycle. With runs, the one that sent an id is the first for the next and sends it at once.
+// turnRun is how many consecutive ids share their turns (spec 7.10): those a call takes together. On a strict channel
+// (revision 9.17) a start of its own for every id moved the channel one id a cycle; with runs, the one that sent an id
+// is the first for the next and sends it at once.
 const turnRun = 16
 
-// turnKey is what gives a certificate its place in the turns: its key, or the run of its id on a strict channel.
+// turnKey is what gives a certificate its place in the turns: its key, or the group of its id (grouped).
 func turnKey(t cert.Type, key string) string {
-	if t == cert.Burn || t == cert.ExchangeDebits {
+	if grouped(t) {
 		if n, err := strconv.ParseUint(key, 10, 64); err == nil {
 			return "run " + strconv.FormatUint(n/turnRun, 10)
 		}

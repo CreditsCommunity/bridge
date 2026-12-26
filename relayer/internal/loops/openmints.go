@@ -126,9 +126,10 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 		e.alarm(AlarmHistoryIncomplete)
 	}
 	records := e.mintPages()
+	var due []dueReport // sent together after the entries are read
 	for i := 0; i < len(list); {
 		before := list[i]
-		closed, err := e.openMint(ctx, records, list, i, deepMs, history, recent)
+		closed, err := e.openMint(ctx, records, list, i, deepMs, history, recent, &due)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("loops: report of differing mint %d: %w", before.DepositID, err))
 		}
@@ -144,6 +145,44 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 			}
 		}
 	}
+	return errors.Join(append(errs, e.reportDue(ctx, list, due))...)
+}
+
+// dueReport is one entry's report to send: before is the entry as it was, for a send that never left.
+type dueReport struct {
+	before OpenMint
+	nonce  uint64
+	signed cert.Signed
+}
+
+// reportDue sends the reports of the entries that are due and keeps what Mint answered in the list.
+func (e *Env) reportDue(ctx context.Context, list []OpenMint, due []dueReport) error {
+	sends := make([]cert.Signed, len(due))
+	for i, d := range due {
+		sends[i] = d.signed
+	}
+	var errs []error
+	e.sendReports(ctx, sends, func(i int, answer string, err error) {
+		d := due[i]
+		j := slices.IndexFunc(list, func(m OpenMint) bool { return m.DepositID == d.before.DepositID })
+		m := &list[j]
+		before := *m
+		switch {
+		case err == nil && contracts.TookEffect(true, answer):
+			m.Accepted, m.AcceptedNonce, m.AcceptedSeq = true, d.nonce, e.Health.Head
+		case err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err):
+			*m = d.before // nothing was sent: again next cycle
+		}
+		// a refusal or an unknown outcome: again after the back-off
+		if err != nil {
+			errs = append(errs, fmt.Errorf("loops: report of differing mint %d: %w", d.before.DepositID, err))
+		}
+		if *m != before {
+			if err := e.saveMintList(list); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	})
 	return errors.Join(errs...)
 }
 
@@ -152,7 +191,7 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 // mask or an accepted answer never closes it: they only keep it from being sent again under the same signer set.
 func (e *Env) openMint(ctx context.Context, records *mintPages, list []OpenMint, i int, deepMs int64,
 	history mintHistory,
-	recent map[uint64]bool) (closed bool, err error) {
+	recent map[uint64]bool, due *[]dueReport) (closed bool, err error) {
 	m := &list[i]
 	rec, err := records.record(ctx, m.DepositID)
 	if err != nil {
@@ -253,16 +292,8 @@ func (e *Env) openMint(ctx context.Context, records *mintPages, list []OpenMint,
 	if err := e.saveMintList(list); err != nil {
 		return false, err
 	}
-	answer, err := e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{sig})
-	switch {
-	case err == nil && (answer == "mismatch" || strings.HasPrefix(answer, "ok")):
-		m.Accepted, m.AcceptedNonce, m.AcceptedSeq = true, nonce, e.Health.Head
-	case err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err):
-		*m = before // nothing was sent: again next cycle
-		return false, errors.Join(err, e.saveMintList(list))
-	}
-	// a refusal or an unknown outcome: again after the back-off
-	return false, err
+	*due = append(*due, dueReport{before, nonce, cert.Signed{Fact: f, Sigs: [][65]byte{sig}}})
+	return false, nil
 }
 
 // newestEnd is the latest block at which a conflict of another id than id ended; 0 for none.

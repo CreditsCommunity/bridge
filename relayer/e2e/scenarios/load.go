@@ -49,6 +49,8 @@ type loadReport struct {
 	// Other are the relayers' other transactions of the same time.
 	Other        int `json:"other"`
 	OtherRefused int `json:"otherRefused"`
+	// Calls is the time line of the run: every call to Mint, Token and Exchange from the first Mint call on.
+	Calls []string `json:"calls"`
 	// Run are the hops, the calls, the CS spent and the machine's load (measure.go).
 	Run runFigures `json:"run"`
 }
@@ -96,6 +98,10 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 		ids = append(ids, id)
 	}
 	if err := e.WaitFinalized(ctx); err != nil {
+		return "", err
+	}
+	// the relayers say each second where their time went (internal/meter, the faults build)
+	if err := os.Setenv("E2E_METER", "1"); err != nil {
 		return "", err
 	}
 	wave, err := openWindow(ctx, e, fmt.Sprintf("== load: %d deposits", loadDeposits))
@@ -181,6 +187,7 @@ func measure(ctx context.Context, e *harness.Env, logPath string, from int64) (l
 			start = times.first
 		}
 		*line.into = loadLine{loadSent: calls[line.ty.Name()]}
+		out.Calls = append(out.Calls, timeline(rows, start)...)
 		// the conversions are not waited for: there may be none yet
 		if times.certificates > 0 {
 			line.into.Seconds, line.into.Blocks = float64(times.last.ms-start.ms)/1000, times.last.seq-start.seq
@@ -191,6 +198,36 @@ func measure(ctx context.Context, e *harness.Env, logPath string, from int64) (l
 		return out, fmt.Errorf("%d mints and %d orders were applied", out.Mint.Certificates, out.MintOrder.Certificates)
 	}
 	return out, nil
+}
+
+// timeline tells each call of a contract's history from the start on: the block and second it was made and took
+// effect, counted from the start, who sent it, and how many certificates it carried and applied.
+func timeline(rows []credits.ContractTx, start at) []string {
+	states := map[credits.TxID]credits.ContractTx{}
+	for _, t := range rows {
+		if t.Kind == credits.KindState {
+			states[t.ID] = t
+		}
+	}
+	var out []string
+	for _, t := range rows {
+		if t.Kind != credits.KindCall || t.ID.Seq < start.seq {
+			continue
+		}
+		line := fmt.Sprintf("block %d %.1fs %s %s", t.ID.Seq-start.seq, float64(t.TimeMs-start.ms)/1000,
+			base58.Encode(t.Source[:])[:4], t.Method)
+		if state, ok := states[t.StateTx]; ok {
+			carried, applied := hopsOf(t, "", false), hopsOf(t, state.Return, true)
+			kind := ""
+			if len(carried) > 0 {
+				kind = " " + carried[0].kind
+			}
+			line += fmt.Sprintf("%s %d applied %d, state at block %d %.1fs", kind, len(carried), len(applied),
+				state.ID.Seq-start.seq, float64(state.TimeMs-start.ms)/1000)
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 // loadCalls counts the relayers' transactions in the node's log, by the certificate type they carried: a batch is one.

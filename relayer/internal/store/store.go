@@ -1046,6 +1046,8 @@ type RelayRec struct {
 	Deep   bool
 	// Moves counts the relays read as done and then found lost: each moves the start of the turns on.
 	Moves int `json:",omitempty"`
+	// Alone: the target refused it when it was sent by itself, so it goes in no batch, whose others it would fail.
+	Alone bool `json:",omitempty"`
 }
 
 type fee struct {

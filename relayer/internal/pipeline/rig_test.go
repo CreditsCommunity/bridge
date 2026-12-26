@@ -80,8 +80,10 @@ type node struct {
 	// inFlight and turn are Deps.MaxInFlight and Deps.Turn (0: the turns are not waited for); wallet, when not nil, is Deps.Wallet.
 	inFlight int
 	turn     time.Duration
-	wallet   pipeline.Wallet
-	logs     bytes.Buffer
+	// single has every certificate go in its own call.
+	single bool
+	wallet pipeline.Wallet
+	logs   bytes.Buffer
 }
 
 func url(i int) string { return "http://r" + strconv.Itoa(i) }
@@ -153,6 +155,9 @@ func (n *node) build() {
 		MaxInFlight: n.inFlight, Turn: n.turn, Wallet: n.wallet,
 		FormerKey: func(t []cert.Target) bool { return n.formerKey != nil && n.formerKey(t) },
 	})
+	if n.single {
+		pipeline.Single(n.p)
+	}
 }
 
 type countingSigner struct {

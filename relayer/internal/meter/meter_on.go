@@ -116,3 +116,56 @@ func Read(ctx context.Context, contract [32]byte, method string, began time.Time
 	}
 	all.add(kind, who, took)
 }
+
+// events are the moments, written as they happen: unlike the sums they say when.
+var events struct {
+	mu   sync.Mutex
+	out  io.Writer // os.Stderr when nil
+	seen map[[2]string]bool
+}
+
+func write(name, id string, at int64) {
+	line, err := json.Marshal(struct {
+		Time string `json:"time"`
+		Msg  string `json:"msg"`
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+		ID   string `json:"id"`
+		At   int64  `json:"at"`
+	}{time.Now().UTC().Format(time.RFC3339Nano), "meter", "event", name, id, at})
+	if err != nil {
+		return
+	}
+	var out io.Writer = os.Stderr
+	if events.out != nil {
+		out = events.out
+	}
+	_, _ = out.Write(append(line, '\n'))
+}
+
+// Event writes that name happened now to id, with a number of it (a block).
+func Event(name, id string, at int64) {
+	if !on {
+		return
+	}
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	write(name, id, at)
+}
+
+// First is Event, only the first time for name and id in the process's life.
+func First(name, id string, at int64) {
+	if !on {
+		return
+	}
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	if events.seen[[2]string{name, id}] {
+		return
+	}
+	if events.seen == nil {
+		events.seen = map[[2]string]bool{}
+	}
+	events.seen[[2]string{name, id}] = true
+	write(name, id, at)
+}

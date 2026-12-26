@@ -51,6 +51,8 @@ type loadReport struct {
 	OtherRefused int `json:"otherRefused"`
 	// Calls is the time line of the run: every call to Mint, Token and Exchange from the first Mint call on.
 	Calls []string `json:"calls"`
+	// Orders is each mint order on each relayer (orders.go).
+	Orders []orderLine `json:"orders"`
 	// Run are the hops, the calls, the CS spent and the machine's load (measure.go).
 	Run runFigures `json:"run"`
 }
@@ -136,6 +138,14 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 	if report.Run, err = figures(ctx, e, wave, items); err != nil {
 		return "", err
 	}
+	rows, err := contractRows(ctx, e, e.Contracts.Mint)
+	if err != nil {
+		return "", err
+	}
+	if report.Orders, err = loadOrders(ctx, e, loadTimes(rows, cert.Mint).first.ms, ids); err != nil {
+		return "", err
+	}
+	e.Summarise(orderTable(report.Orders))
 	data, err := json.Marshal(report)
 	if err != nil {
 		return "", err

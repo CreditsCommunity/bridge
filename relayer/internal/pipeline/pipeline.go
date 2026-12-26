@@ -31,6 +31,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -419,6 +420,10 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		}
 		if err := p.d.Store.SetCertSig(f.Type, k.key, hash, sig); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
+		}
+		// the time line of the load suite (faults build only): at is the block that had to be deep
+		if f.Type == cert.MintOrder {
+			meter.First("signed", k.key, it.Seq)
 		}
 	} else if a, err := recovered(digest, sig); err == nil && a != p.self && p.d.FormerKey != nil &&
 		p.d.FormerKey(it.Targets) {

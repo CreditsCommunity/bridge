@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 
@@ -681,6 +682,9 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 	if len(sigs) < need {
 		return nil, nil
 	}
+	if k.t == cert.MintOrder { // when a pass first sees T signatures
+		meter.First("quorum", k.key, e.Seq)
+	}
 	signers := mask(sigs)
 	// A waiting Payout is relayed only when a claim slot is free, so that nobody pays to ask; when that cannot be
 	// read, hourly.
@@ -1063,6 +1067,9 @@ func (p *Pipeline) start(o *outgoing) error {
 		return err
 	}
 	o.rec, o.begun = rec, true
+	if o.k.t == cert.MintOrder {
+		meter.Event("sent", o.k.key, int64(len(o.signed.Sigs)))
+	}
 	return nil
 }
 

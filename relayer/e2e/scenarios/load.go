@@ -1,5 +1,5 @@
 // The load suite (plan Task 38c): deposits whose Mint is ready together, and how long and how many calls the relayers
-// take to mint them all and to apply their mint orders.
+// take to mint them all, to apply their mint orders and to convert them.
 
 package scenarios
 
@@ -25,19 +25,27 @@ import (
 // loadDeposits is how many deposits are ready together.
 const loadDeposits = 20
 
-// loadLine is what the calls of one kind took: from the first call of the suite to the last that succeeded.
+// loadLine is what the certificates of one type took: from the first Mint call of the suite to the last call that
+// applied one of the type.
 type loadLine struct {
 	Seconds float64 `json:"seconds"`
 	Blocks  int64   `json:"blocks"`
-	// Sent and Refused count what the node answered to the relayers, refusals the chain never saw included.
+	// Certificates are those applied, alone or in a batch.
+	Certificates int `json:"certificates"`
+	loadSent
+}
+
+// loadSent counts the transactions, as the node answered them to the relayers, refusals the chain never saw included.
+type loadSent struct {
 	Sent    int `json:"sent"`
 	Refused int `json:"refused"`
 }
 
 type loadReport struct {
-	Deposits  int      `json:"deposits"`
-	Mint      loadLine `json:"mint"`
-	MintOrder loadLine `json:"mintOrder"`
+	Deposits       int      `json:"deposits"`
+	Mint           loadLine `json:"mint"`
+	MintOrder      loadLine `json:"mintOrder"`
+	ExchangeCredit loadLine `json:"exchangeCredit"`
 	// Other are the relayers' other transactions of the same time.
 	Other        int `json:"other"`
 	OtherRefused int `json:"otherRefused"`
@@ -121,18 +129,6 @@ func mintLoad(ctx context.Context, e *harness.Env) (string, error) {
 // measure reads the chain for the times and the node's log for the calls.
 func measure(ctx context.Context, e *harness.Env, logPath string, from int64) (loadReport, error) {
 	out := loadReport{Deposits: loadDeposits}
-	first, mint, err := callTimes(ctx, e, e.Contracts.Mint, func(t credits.ContractTx) bool { return carries(t, cert.Mint) })
-	if err != nil {
-		return out, err
-	}
-	_, order, err := callTimes(ctx, e, e.Contracts.Token,
-		func(t credits.ContractTx) bool { return carries(t, cert.MintOrder) })
-	if err != nil {
-		return out, err
-	}
-	out.Mint.Seconds, out.Mint.Blocks = float64(mint.ms-first.ms)/1000, mint.seq-first.seq
-	out.MintOrder.Seconds, out.MintOrder.Blocks = float64(order.ms-first.ms)/1000, order.seq-first.seq
-
 	relayers := map[string]bool{}
 	for i := range e.Relayers {
 		w := e.NodeWallet(i)
@@ -146,76 +142,138 @@ func measure(ctx context.Context, e *harness.Env, logPath string, from int64) (l
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return out, err
 	}
-	lines := bufio.NewScanner(f)
+	calls, other, err := loadCalls(f, relayers)
+	if err != nil {
+		return out, err
+	}
+	out.Other, out.OtherRefused = other.Sent, other.Refused
+	// every time is from the first Mint call
+	var start at
+	for _, line := range []struct {
+		ty       cert.Type
+		contract string
+		into     *loadLine
+	}{
+		{cert.Mint, e.Contracts.Mint, &out.Mint},
+		{cert.MintOrder, e.Contracts.Token, &out.MintOrder},
+		{cert.ExchangeCredit, e.Contracts.Exchange, &out.ExchangeCredit},
+	} {
+		rows, err := contractRows(ctx, e, line.contract)
+		if err != nil {
+			return out, err
+		}
+		times := loadTimes(rows, line.ty)
+		if line.ty == cert.Mint {
+			start = times.first
+		}
+		*line.into = loadLine{loadSent: calls[line.ty.Name()]}
+		// the conversions are not waited for: there may be none yet
+		if times.certificates > 0 {
+			line.into.Seconds, line.into.Blocks = float64(times.last.ms-start.ms)/1000, times.last.seq-start.seq
+			line.into.Certificates = times.certificates
+		}
+	}
+	if out.Mint.Certificates < loadDeposits || out.MintOrder.Certificates < loadDeposits {
+		return out, fmt.Errorf("%d mints and %d orders were applied", out.Mint.Certificates, out.MintOrder.Certificates)
+	}
+	return out, nil
+}
+
+// loadCalls counts the relayers' transactions in the node's log, by the certificate type they carried: a batch is one.
+// Those that carried none, witness reports among them, are other.
+func loadCalls(log io.Reader, relayers map[string]bool) (map[string]loadSent, loadSent, error) {
+	out, other := map[string]loadSent{}, loadSent{}
+	lines := bufio.NewScanner(log)
 	lines.Buffer(nil, 1<<20)
 	for lines.Scan() {
 		p := strings.Fields(lines.Text())
 		if len(p) != 5 || p[0] != "flow" || !relayers[p[1]] {
 			continue
 		}
-		sent, refused := &out.Other, &out.OtherRefused
-		switch p[2] {
-		case "mint":
-			sent, refused = &out.Mint.Sent, &out.Mint.Refused
-		case "relay:MintOrder":
-			sent, refused = &out.MintOrder.Sent, &out.MintOrder.Refused
+		method, kind, _ := strings.Cut(p[2], ":")
+		switch method {
+		case "mint", "mintMany":
+			kind = cert.Mint.Name()
+		case "relay", "relayMany":
+			if kind != cert.MintOrder.Name() && kind != cert.ExchangeCredit.Name() {
+				kind = ""
+			}
+		default:
+			kind = ""
 		}
-		*sent++
+		c := other
+		if kind != "" {
+			c = out[kind]
+		}
+		c.Sent++
 		if p[3] != "0" {
-			*refused++
+			c.Refused++
+		}
+		if kind != "" {
+			out[kind] = c
+		} else {
+			other = c
 		}
 	}
-	if out.Mint.Sent < loadDeposits || out.MintOrder.Sent < loadDeposits {
-		return out, fmt.Errorf("the node's log holds %d mints and %d orders", out.Mint.Sent, out.MintOrder.Sent)
-	}
-	return out, lines.Err()
-}
-
-// carries reports that call t was sent with certificates of type ty, alone or in a batch.
-func carries(t credits.ContractTx, ty cert.Type) bool {
-	h := hopsOf(t, "", false)
-	return len(h) > 0 && h[0].kind == ty.Name()
+	return out, other, lines.Err()
 }
 
 type at struct{ seq, ms int64 }
 
-// callTimes are the first call of contract that match keeps and the state of the last one that succeeded.
-func callTimes(ctx context.Context, e *harness.Env, contract string, match func(credits.ContractTx) bool) (first,
-	last at, err error) {
+// times are the first call that carried a certificate of a type, whatever became of it, the state of the last one that
+// applied one, and how many were applied.
+type times struct {
+	first, last  at
+	certificates int
+}
+
+// loadTimes reads them from a contract's history, a batch's entries by their answers (contracts.AppliedEntries).
+func loadTimes(rows []credits.ContractTx, ty cert.Type) (out times) {
+	states, answers := map[credits.TxID]at{}, map[credits.TxID]string{}
+	for _, t := range rows {
+		if t.Kind == credits.KindState {
+			states[t.ID], answers[t.StartTx] = at{t.ID.Seq, t.TimeMs}, t.Return
+		}
+	}
+	applied := map[string]bool{}
+	for _, t := range rows {
+		if t.Kind != credits.KindCall {
+			continue
+		}
+		if h := hopsOf(t, "", false); len(h) > 0 && h[0].kind == ty.Name() {
+			if out.first.seq == 0 || t.ID.Seq < out.first.seq {
+				out.first = at{t.ID.Seq, t.TimeMs}
+			}
+		}
+		for _, h := range hopsOf(t, answers[t.ID], true) {
+			if h.kind != ty.Name() {
+				continue
+			}
+			applied[h.key] = true
+			if s, ok := states[t.StateTx]; ok && s.seq > out.last.seq {
+				out.last = s
+			}
+		}
+	}
+	out.certificates = len(applied)
+	return out
+}
+
+// contractRows is the whole history of a contract.
+func contractRows(ctx context.Context, e *harness.Env, contract string) ([]credits.ContractTx, error) {
 	key, err := harness.Key(contract)
 	if err != nil {
-		return first, last, err
+		return nil, err
 	}
 	var rows []credits.ContractTx
 	for offset := int64(0); ; offset += 100 {
 		page, err := e.Credits.Node.ContractTxs(ctx, key, offset, 100)
 		if err != nil {
-			return first, last, err
+			return nil, err
 		}
 		rows = append(rows, page...)
 		if len(page) < 100 {
-			break
+			return rows, nil
 		}
 	}
-	states := map[credits.TxID]at{}
-	for _, t := range rows {
-		if t.Kind == credits.KindState {
-			states[t.ID] = at{t.ID.Seq, t.TimeMs}
-		}
-	}
-	for _, t := range rows {
-		if t.Kind != credits.KindCall || !match(t) {
-			continue
-		}
-		if first.seq == 0 || t.ID.Seq < first.seq {
-			first = at{t.ID.Seq, t.TimeMs}
-		}
-		if s, ok := states[t.StateTx]; ok && t.Succeeded() && s.seq > last.seq {
-			last = s
-		}
-	}
-	if first.seq == 0 || last.seq == 0 {
-		return first, last, fmt.Errorf("no successful call found in the history of %s", contract)
-	}
-	return first, last, nil
 }

@@ -576,8 +576,8 @@ func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving
 			return b > 0, err
 		}},
 		{"recorded", leaving, func(c *customer) (bool, error) {
-			_, ok, err := e.Ten.Custody.Withdrawal(ctx, c.burn)
-			return ok, err
+			_, _, recorded, err := s.withdrawn(ctx, c.burn)
+			return recorded, err
 		}},
 		{"settled", leaving, func(c *customer) (bool, error) {
 			r, ok, err := e.Ten.Token.Credit(ctx, c.credit)
@@ -878,11 +878,15 @@ func (s *stress) settled(ctx context.Context, fresh, leaving []*customer) error 
 		c.net = held
 	}
 	for _, c := range leaving {
-		w, ok, err := e.Ten.Custody.Withdrawal(ctx, c.burn)
-		if err != nil || !ok {
+		w, kept, recorded, err := s.withdrawn(ctx, c.burn)
+		if err != nil || !recorded {
 			return fmt.Errorf("Custody has no withdrawal %d: %v", c.burn, err)
 		}
-		if w.To != c.polygon.Address || w.Amount <= 0 || w.Amount > c.burnt {
+		if !kept {
+			if err := s.paidWithoutRecord(ctx, c); err != nil {
+				return err
+			}
+		} else if w.To != c.polygon.Address || w.Amount <= 0 || w.Amount > c.burnt {
 			return fmt.Errorf("withdrawal %d: %s to %s, the user burnt %s for %s", c.burn, w.Amount, w.To, c.burnt,
 				c.polygon.Address)
 		}
@@ -890,12 +894,12 @@ func (s *stress) settled(ctx context.Context, fresh, leaving []*customer) error 
 		if err != nil {
 			return err
 		}
-		if got != uint64(w.Amount) && got != 0 {
+		if kept && got != uint64(w.Amount) && got != 0 {
 			return fmt.Errorf("withdrawal %d of %s paid %d units", c.burn, w.Amount, got)
 		}
-		if got == 0 && c.outcome == "queued" {
+		if kept && got == 0 && c.outcome == "queued" {
 			s.owed += w.Amount
-		} else if got == 0 {
+		} else if kept && got == 0 {
 			if err := e.WaitPaid(ctx, c.burn); err != nil {
 				return err
 			}

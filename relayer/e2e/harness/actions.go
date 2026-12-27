@@ -112,14 +112,14 @@ func (e *Env) ToExchange(ctx context.Context, user Wallet, amount, maxPrice stri
 
 // PageClaim is what the claim page saw of a withdrawal when it sent the claim.
 type PageClaim struct {
-	Outcome    string `json:"outcome"`    // what it said the vault would do: "paid" or "queued"
+	Outcome    string `json:"outcome"`    // what the vault did: "paid" or "queued"
 	Signatures int    `json:"signatures"` // the members' signatures it sent
 	Need       int    `json:"need"`       // the vault's threshold
 	Answered   int    `json:"answered"`   // the relayers whose files it read
 }
 
 // ClaimViaPage looks withdrawal id up with the claim page's own code (claimpage/claim.js, run by node) from the files of
-// relayer i and those it names, and sends the claim from the account from. It returns what the page said the vault
+// relayer i and those it names, and sends the claim from the account from. It returns what the vault
 // did: "paid" or "queued".
 func (e *Env) ClaimViaPage(ctx context.Context, i int, id uint64, from PolygonUser) (string, error) {
 	c, err := e.PageClaim(ctx, i, id, from)

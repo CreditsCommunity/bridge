@@ -411,11 +411,12 @@ cursor where it is.
 ## Withdrawals
 
 `WithdrawalStep` signs the vault `Claim` of Custody's records by id and publishes `claims/<id>.json` with
-`withdrawals/<id>.json`. It signs only a record that equals Token's burn request (read from Token, else the final
-archived one) and whose hash is that of the claim, after writing it to the store. A mismatch stops at its id with a
+`withdrawals/<id>.json`. It signs only a record that equals Token's burn request (as `getBurnsFrom` shows it, else the
+final archived one, else `getBurn`) and whose hash is that of the claim, after writing it to the store. A mismatch stops at its id with a
 critical alarm (`burn-record-differs`, `stored-hash`, `cert-conflict`). An id the vault shows claimed at the
 finalized block is skipped. The records Custody keeps in full are signed from its first kept id on, whatever holds
-the compacted ones below; the cursor stays on the lowest id not done with. Nothing is signed while the
+the compacted ones below; the cursor stays on the lowest id not done with. A step signs the compacted ones, the
+oldest, first with at most half of its time and the kept ones with the rest, at least one of each. Nothing is signed while the
 node is not in sync or saw an uncertain block lately, the watchdog fails, Token is in full pause or Mint in mismatch;
 during a single pause only kind 0 below 1,000 USDC, the rest after it.
 

@@ -146,7 +146,7 @@ func (r *wdRun) idsOf(channel string) idSource {
 				if id >= issuedTo {
 					return [32]byte{}, false, nil
 				}
-				c, ok, err := records.get(ctx, id)
+				c, ok, err := e.shownCredit(ctx, records, id)
 				if err != nil {
 					return [32]byte{}, false, err
 				}

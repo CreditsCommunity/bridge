@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	backlogged      = 600
+	backlogged  = 600
 	evicted     = backlogged - 512 // Token keeps the last 512 requests
-	oldIDs   = 256          // Custody keeps from the second bucket on
+	oldIDs      = 256              // Custody keeps from the second bucket on
 	readTime    = 350 * time.Millisecond
 	outageBurns = 5*usd + 50_000
 )
@@ -28,11 +28,12 @@ type owClock struct {
 	clock.Clock
 	extra   atomic.Int64
 	singles map[uint64]int
+	each    time.Duration // one read
 }
 
 func (s *owClock) Now() time.Time { return s.Clock.Now().Add(time.Duration(s.extra.Load())) }
 
-func (s *owClock) read() { s.extra.Add(int64(readTime)) }
+func (s *owClock) read() { s.extra.Add(int64(s.each)) }
 
 type owToken struct {
 	contracts.Token
@@ -76,7 +77,7 @@ func (t owChain) Block(c context.Context, seq int64) (credits.Block, error) {
 }
 
 func (e *env) slow() *owClock {
-	s := &owClock{Clock: e.L.Clock, singles: map[uint64]int{}}
+	s := &owClock{Clock: e.L.Clock, singles: map[uint64]int{}, each: readTime}
 	e.L.Clock = s
 	e.L.Ten.Token = owToken{e.L.Ten.Token, s}
 	e.L.Ten.Custody = owCustody{e.L.Ten.Custody, s}
@@ -84,20 +85,29 @@ func (e *env) slow() *owClock {
 	return s
 }
 
-// backlog is a world with backlogged withdrawals recorded in Custody, all of them archived.
+// backlog is a world with that many withdrawals recorded in Custody, all of them archived.
 func backlog(t *testing.T) *wcluster {
+	t.Helper()
+	c := burnt(t, true)
+	if _, ok := c.W.Record(0); ok {
+		t.Fatal("record 0 is still kept")
+	}
+	return c
+}
+
+// burnt is a world with that many burns, archived, recorded in Custody or not.
+func burnt(t *testing.T, recorded bool) *wcluster {
 	t.Helper()
 	c := newWithdrawals(t, 3, 4000*usd)
 	for i := range backlogged {
-		c.record(t, c.burn(t, outageBurns))
+		if id := c.burn(t, outageBurns); recorded {
+			c.record(t, id)
+		}
 		if i%100 == 99 {
 			c.deep(t)
 		}
 	}
 	c.deep(t)
-	if _, ok := c.W.Record(0); ok {
-		t.Fatal("record 0 is still kept")
-	}
 	return c
 }
 
@@ -127,7 +137,8 @@ func TestOldWithdrawalsSignedWhileReadsAreSlow(t *testing.T) {
 	s := e.slow()
 	c.steps(t, e, 3)
 	old, kept := e.signedIn(t, 0, oldIDs), e.signedIn(t, oldIDs, backlogged)
-	if !e.claimed(t, 0) || old == 0 || kept == 0 {
+	// each side has its half of the budget, not one claim a step
+	if !e.claimed(t, 0) || old < 10 || kept < 10 {
 		t.Fatalf("after 3 steps: %d old, %d kept, claim 0 %v; getBurn %d", old, kept, e.claimed(t, 0), len(s.singles))
 	}
 	c.steps(t, e, 2)
@@ -179,7 +190,17 @@ func TestArchivedRecordThatDiffersIsNotSigned(t *testing.T) {
 // The watchdog reads the evicted requests from the archive, not one getBurn each.
 func TestWatchdogReadsEvictedRequestsFromTheArchive(t *testing.T) {
 	t.Parallel()
-	c := backlog(t)
+	// recorded: the watchdog compares Custody's records; waiting: I1 adds up the requests Custody has not recorded
+	for name, recorded := range map[string]bool{"recorded": true, "waiting": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			watchdogReadsTheArchive(t, burnt(t, recorded))
+		})
+	}
+}
+
+func watchdogReadsTheArchive(t *testing.T, c *wcluster) {
+	t.Helper()
 	e := c.Envs[0]
 	s := e.slow()
 	for range 3 {
@@ -189,6 +210,22 @@ func TestWatchdogReadsEvictedRequestsFromTheArchive(t *testing.T) {
 	for id := range s.singles {
 		if id < evicted {
 			t.Fatalf("getBurn of %d archived ids, as %d", len(s.singles), id)
+		}
+	}
+}
+
+// However long a read takes, a step signs on both sides.
+func TestBothSidesSignOnEveryStepHoweverSlow(t *testing.T) {
+	t.Parallel()
+	c := backlog(t)
+	e := c.Envs[0]
+	e.slow().each = 20 * time.Second // more than the whole budget
+	c.steps(t, e, 2)
+	for range 3 {
+		old, kept := e.signedIn(t, 0, oldIDs), e.signedIn(t, oldIDs, backlogged)
+		c.steps(t, e, 1)
+		if o, k := e.signedIn(t, 0, oldIDs), e.signedIn(t, oldIDs, backlogged); o <= old || k <= kept {
+			t.Fatalf("old %d to %d, kept %d to %d", old, o, kept, k)
 		}
 	}
 }

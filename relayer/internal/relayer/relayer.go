@@ -296,6 +296,11 @@ func (x records) ParkedRows(ctx context.Context, buckets []uint64) (map[uint64][
 // AwaitsSnapshot implements loops.SnapshotWaiter.
 func (x records) AwaitsSnapshot(src archive.Source) bool { return x.a.AwaitsSnapshot(src) }
 
+// Final gives what the archive holds as final: it reads the store alone, so it waits for nothing.
+func (x records) Final(src archive.Source, id uint64) (archive.Record, bool, error) {
+	return x.a.Final(src, id)
+}
+
 func (x records) Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error) {
 	select {
 	case x.busy <- struct{}{}:

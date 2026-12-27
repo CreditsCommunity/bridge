@@ -291,7 +291,7 @@ func TestLaggingPolygonSourceVaultCopyDoesNotPause(t *testing.T) {
 	c := funded(t, 3)
 	e := c.Envs[0]
 	stuck := c.lag(t, e)
-	set := c.W.SignerSetFact(1, []int{0, 1, 2}, false)
+	set := c.rotatedMember(t, 2)
 	signed := c.W.Sign(set, 0, 1, 2)
 	for _, target := range cert.Targets(set) { // every copy but the vault's
 		if _, err := c.W.Ten(0).Target(target).Relay(ctx, signed); err != nil {

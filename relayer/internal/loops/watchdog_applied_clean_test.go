@@ -386,7 +386,7 @@ func newHonestWork(t *testing.T) (*honestWork, *env) {
 		w.apply(w.credits[i])
 		w.credits = slices.Delete(w.credits, i, i+1)
 	}
-	w.set = c.W.Sign(c.W.SignerSetFact(1, []int{0, 1, 2}, false), 0, 1)
+	w.set = c.W.Sign(c.rotatedMember(t, 2), 0, 1)
 	x := c.W.Ten(0)
 	w.copies = []contracts.Common{x.Token, x.Mint, x.Custody, x.Bonds, x.Exchange, x.Attest, x.Tally, x.Rewards,
 		x.Gov}

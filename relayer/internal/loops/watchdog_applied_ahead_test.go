@@ -328,7 +328,13 @@ func TestRegistryShowsNoSet(t *testing.T) {
 // rotated rotates member 1's key once more and returns the set Registry records for it.
 func (c *cluster) rotated(t *testing.T) cert.Fact {
 	t.Helper()
-	c.rotate(t, 1, newKey(t))
+	return c.rotatedMember(t, 1)
+}
+
+// rotatedMember is rotated for member i, whose old key still signs for the copies that have not the new set.
+func (c *cluster) rotatedMember(t *testing.T, i int) cert.Fact {
+	t.Helper()
+	c.rotate(t, i, newKey(t))
 	rec, ok, err := c.W.Registry(0).SignerSetRecord(ctx, -1)
 	must(t, err)
 	if !ok {

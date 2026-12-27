@@ -1,7 +1,7 @@
 package loops_test
 
 // Room in Exchange's claims table (spec 7.6): a new claim of a buy or a conversion is taken only below 768, so from
-// 512 claims up the relayers deliver claims younger than 30 days too.
+// 128 claims up the relayers deliver claims younger than 30 days too.
 
 import (
 	"encoding/json"
@@ -97,7 +97,7 @@ func newPressure(t *testing.T, n int) *pressure {
 }
 
 // TestFullClaimTableMakesRoomForConversions: with 768 claims of buyers a conversion buys nothing; the relayers deliver
-// until the table is below 512, and the next conversion gets its CS.
+// until the table is below 128, and the next conversion gets its CS.
 func TestFullClaimTableMakesRoomForConversions(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
@@ -108,10 +108,10 @@ func TestFullClaimTableMakesRoomForConversions(t *testing.T) {
 	for range 40 {
 		x.step(t, 61*time.Second, 0, 1, 2)
 	}
-	if n := x.claimCount(t); n != 511 {
+	if n := x.claimCount(t); n != 127 {
 		t.Fatal("claims", n)
 	}
-	if n := total(x.delivered(t)); n != 257 {
+	if n := total(x.delivered(t)); n != 641 {
 		t.Fatal("delivered", n)
 	}
 	if _, got := x.convert(t, wallet(9001)); got == 0 {
@@ -119,11 +119,11 @@ func TestFullClaimTableMakesRoomForConversions(t *testing.T) {
 	}
 }
 
-// TestBelow512ClaimsNothingChanges: 511 claims of a day are left alone; with one more, the oldest alone goes out.
-func TestBelow512ClaimsNothingChanges(t *testing.T) {
+// TestBelow128ClaimsNothingChanges: 127 claims of a day are left alone; with one more, the oldest alone goes out.
+func TestBelow128ClaimsNothingChanges(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
-	ws := x.fill(t, 2000, 511, time.Second)
+	ws := x.fill(t, 2000, 127, time.Second)
 	x.jump(t, dayDur)
 	for range 4 {
 		x.step(t, 61*time.Second, 0, 1, 2)
@@ -144,13 +144,13 @@ func TestBelow512ClaimsNothingChanges(t *testing.T) {
 	}
 }
 
-// TestPressureLeavesAClaimTenMinutes: below 700 claims a claim younger than 10 minutes is its owner's to collect.
+// TestPressureLeavesAClaimTenMinutes: below 256 claims a claim younger than 10 minutes is its owner's to collect.
 func TestPressureLeavesAClaimTenMinutes(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
 	old := x.fill(t, 2000, 3, 0)
 	x.W.Advance(5 * time.Minute)
-	x.fill(t, 2100, 696, 0) // 699 claims
+	x.fill(t, 2100, 252, 0) // 255 claims
 	for range 3 {
 		x.step(t, 61*time.Second, 0)
 	}
@@ -166,11 +166,11 @@ func TestPressureLeavesAClaimTenMinutes(t *testing.T) {
 	}
 }
 
-// TestFrom700ClaimsNoMinimumAge: from 700 claims up the youngest go out too.
-func TestFrom700ClaimsNoMinimumAge(t *testing.T) {
+// TestFrom256ClaimsNoMinimumAge: from 256 claims up the youngest go out too.
+func TestFrom256ClaimsNoMinimumAge(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
-	x.fill(t, 2000, 700, 0)
+	x.fill(t, 2000, 256, 0)
 	x.step(t, 61*time.Second, 0)
 	x.step(t, 0, 0)
 	if n := total(x.delivered(t)); n != 16 {
@@ -223,7 +223,7 @@ func TestUndeliverableClaimsHoldNoPlaceUnderPressure(t *testing.T) {
 func TestPressureTurnIsTheSameForEveryRelayer(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 7)
-	x.fill(t, 2000, 520, 0)
+	x.fill(t, 2000, 136, 0)
 	x.jump(t, time.Hour)
 	for i := range 7 {
 		x.deliver(t, i)
@@ -254,14 +254,14 @@ func TestPressureTurnIsTheSameForEveryRelayer(t *testing.T) {
 func TestTurnIsForgottenWhenThePressureEnds(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
-	ws := x.fill(t, 2000, 515, time.Second)
+	ws := x.fill(t, 2000, 131, time.Second)
 	x.jump(t, time.Hour)
 	x.step(t, time.Minute, 0) // draws
 	if n := len(x.swept(t, 0)); n != 4 {
 		t.Fatal("turns drawn", n)
 	}
 	// the owners of the youngest collect theirs
-	for _, w := range ws[511:] {
+	for _, w := range ws[127:] {
 		must(t, x.W.Exchange(1).DeliverCs(ctx, w))
 	}
 	x.step(t, 0, 0)
@@ -270,13 +270,13 @@ func TestTurnIsForgottenWhenThePressureEnds(t *testing.T) {
 	}
 }
 
-// TestSevenRelayersPayOnceForEachSweptClaim: 300 claims of 30 days among 768; seven relayers in turn pay 300 calls.
+// TestSevenRelayersPayOnceForEachSweptClaim: 300 claims of 30 days and 127 younger ones; seven relayers in turn pay 300 calls.
 func TestSevenRelayersPayOnceForEachSweptClaim(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 7)
 	old := x.fill(t, 2000, 300, 0)
 	x.W.Advance(31 * dayDur)
-	x.fill(t, 3000, 468, 0)
+	x.fill(t, 3000, 127, 0)
 	x.jump(t, time.Hour)
 	for range 80 {
 		x.step(t, testTurn, 0, 1, 2, 3, 4, 5, 6)
@@ -287,12 +287,12 @@ func TestSevenRelayersPayOnceForEachSweptClaim(t *testing.T) {
 			t.Fatal("calls for a claim", m[w])
 		}
 	}
-	if total(m) != 300 || x.claimCount(t) != 468 {
+	if total(m) != 300 || x.claimCount(t) != 127 {
 		t.Fatal(total(m), x.claimCount(t))
 	}
 }
 
-// TestDepositorIsNotSweptBeforeItsTurn: a queued depositor's claim is the depositor path's, also from 700 claims up
+// TestDepositorIsNotSweptBeforeItsTurn: a queued depositor's claim is the depositor path's, also from 256 claims up
 // where the youngest are swept.
 func TestDepositorIsNotSweptBeforeItsTurn(t *testing.T) {
 	t.Parallel()
@@ -304,7 +304,7 @@ func TestDepositorIsNotSweptBeforeItsTurn(t *testing.T) {
 		t.Fatal("no claim")
 	}
 	x.W.Advance(time.Minute)
-	x.fill(t, 2000, 699, 0)
+	x.fill(t, 2000, 255, 0)
 	must(t, x.Envs[0].Store.PutReport("deliveries",
 		[]byte(`{"Depositors":{"`+base58.Encode(depositor[:])+`":{"Credit":`+strconv.FormatUint(credit, 10)+`}}}`)))
 	x.jump(t, time.Hour)
@@ -320,12 +320,12 @@ func TestDepositorIsNotSweptBeforeItsTurn(t *testing.T) {
 	}
 }
 
-// TestDepositorsDeliveryCountsForTheRoom: at 512 claims the depositor's delivery brings the table below, and no other
+// TestDepositorsDeliveryCountsForTheRoom: at 128 claims the depositor's delivery brings the table below, and no other
 // claim goes.
 func TestDepositorsDeliveryCountsForTheRoom(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
-	x.fill(t, 2000, 511, 0)
+	x.fill(t, 2000, 127, 0)
 	depositor := wallet(9000)
 	credit, got := x.convert(t, depositor)
 	if got == 0 {

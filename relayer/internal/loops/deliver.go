@@ -29,9 +29,10 @@ const (
 	sweepAfterMs = 30 * 24 * 3_600_000
 	// Exchange takes a new claim of a buy or conversion only below 768 claims. From pressureFrom up, claims are
 	// delivered without waiting 30 days until the table is below it again; one younger than pressureAgeMs is left to
-	// its owner, up to urgentFrom claims (spec 7.6).
-	pressureFrom  = 512
-	urgentFrom    = 700
+	// its owner, up to urgentFrom claims (spec 7.6). Both are low enough that a table at rest and a wave of 600 new
+	// claims stay below 768.
+	pressureFrom  = 128
+	urgentFrom    = 256
 	pressureAgeMs = 10 * 60 * 1000
 	// deliveriesPerStep bounds the deliverCs calls of one DeliverStep.
 	deliveriesPerStep = 16
@@ -181,7 +182,7 @@ func (e *Env) storeDeliveries(r *deliverRun) error {
 }
 
 // DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have no
-// CS of their own, then for the claims untouched for 30 days, and from 512 claims up for younger ones, the oldest first
+// CS of their own, then for the claims untouched for 30 days, and from 128 claims up for younger ones, the oldest first
 // (spec 7.3 step 6, 7.6). A refused delivery backs off and leaves its place to the next one.
 func DeliverStep(ctx context.Context, e *Env) error {
 	if e.Ten.Exchange == nil || e.View.NowMs == 0 {

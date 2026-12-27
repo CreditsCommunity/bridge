@@ -481,24 +481,29 @@ func (f *faulty) unadmitted(ctx context.Context) (string, error) {
 	}
 	var period uint64
 	err := f.e.Wait(ctx, 8*time.Minute, "R1's digest to be refused and the others' taken", func() (bool, error) {
-		m := refusedDigest.FindSubmatch(f.e.RelayerLog(0)[since:])
-		if m == nil {
-			return false, fmt.Errorf("R1 has had no digest refused")
+		// the clock's jump of two hours may leave a digest too old for everybody: the one looked for was taken from others
+		refused := map[uint64]bool{}
+		for _, m := range refusedDigest.FindAllSubmatch(f.e.RelayerLog(0)[since:], -1) {
+			p, err := strconv.ParseUint(string(m[1]), 10, 64)
+			if err != nil {
+				return false, err
+			}
+			refused[p] = true
 		}
-		var err error
-		if period, err = strconv.ParseUint(string(m[1]), 10, 64); err != nil {
-			return false, err
+		if len(refused) == 0 {
+			return false, fmt.Errorf("R1 has had no digest refused")
 		}
 		d, err := f.e.Ten.Tally.Digests(ctx)
 		if err != nil {
 			return false, err
 		}
 		for _, p := range d.Periods {
-			if p.Period == period {
-				return p.HasAccepted, fmt.Errorf("digest %d is not accepted", period)
+			if refused[p.Period] && p.HasAccepted {
+				period = p.Period
+				return true, nil
 			}
 		}
-		return false, fmt.Errorf("Tally holds no digest %d", period)
+		return false, fmt.Errorf("no digest refused to R1 (%v) is accepted by Tally", refused)
 	})
 	if err != nil {
 		return "", err

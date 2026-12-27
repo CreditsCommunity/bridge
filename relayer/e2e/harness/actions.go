@@ -120,7 +120,7 @@ type PageClaim struct {
 
 // ClaimViaPage looks withdrawal id up with the claim page's own code (claimpage/claim.js, run by node) from the files of
 // relayer i and those it names, and sends the claim from the account from. It returns what the page said the vault
-// would do: "paid" or "queued".
+// did: "paid" or "queued".
 func (e *Env) ClaimViaPage(ctx context.Context, i int, id uint64, from PolygonUser) (string, error) {
 	c, err := e.PageClaim(ctx, i, id, from)
 	return c.Outcome, err

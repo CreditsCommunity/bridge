@@ -52,6 +52,8 @@ for (;;) {
   if (Date.now() > until) throw new Error(`no receipt of ${hash}`);
   await new Promise((done) => setTimeout(done, 500));
 }
+// what the vault did, not what the page foresaw: another claim may have used the day's limit in between
+const index = await page.queuedIndexOf({ config, id: BigInt(id), hash, request });
 console.log(JSON.stringify({
-  outcome: got.outcome, signatures: got.sigs.length, need: got.need, answered: got.answered,
+  outcome: index === null ? 'paid' : 'queued', signatures: got.sigs.length, need: got.need, answered: got.answered,
 }));

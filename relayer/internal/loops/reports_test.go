@@ -130,6 +130,26 @@ func TestReportSubmittedNextDayAndRetried(t *testing.T) {
 	}
 }
 
+// TestReportSoonAfterMidnight: right after midnight the deep blocks are still yesterday's. The report goes as soon as
+// they are not, and does not wait an hour as after a failure.
+func TestReportSoonAfterMidnight(t *testing.T) {
+	c := attestCluster(t, 4)
+	c.atDayTime(t, 0)
+	e := c.Envs[0]
+	yesterday := c.today() - 1
+	e.reports(t, 1)
+	if p, _ := c.attestCalls(t, 0, "participation"); slices.Contains(p, yesterday) {
+		t.Fatal("reported before the day was over in deep blocks")
+	}
+	e.reports(t, int(e.L.Cfg.Credits.Confirmations)+5)
+	if c.W.NowMs()%dayMs > 30*time.Minute.Milliseconds() {
+		t.Fatal("the test itself took longer than half an hour of the day")
+	}
+	if p, _ := c.attestCalls(t, 0, "participation"); !slices.Contains(p, yesterday) {
+		t.Fatalf("no report of day %d: %v", yesterday, p)
+	}
+}
+
 func TestReportsCoverLast30Days(t *testing.T) {
 	c := attestCluster(t, 4)
 	c.atDayTime(t, 10*time.Minute)

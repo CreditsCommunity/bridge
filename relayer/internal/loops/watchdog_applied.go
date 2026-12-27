@@ -13,6 +13,7 @@ package loops
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,6 +67,8 @@ type appliedBad struct {
 	// difference of zero, an acceptance or, before it has stood, a replaced block ends them.
 	Since int64 `json:"since,omitempty"`
 	Stood bool  `json:"stood,omitempty"`
+	// Nonce is that of a copy's set, for the operator.
+	Nonce uint64 `json:"nonce,omitempty"`
 	// Cleared is the difference the operator accepted.
 	Cleared [32]byte `json:"cleared"`
 	// Records names the mismatches of ids (idsSeen.digest).
@@ -115,6 +118,7 @@ func appliedFindings(l *wdLedger) map[uint64]finding {
 		}
 		if n > setNumbers {
 			f.values["channel"] = "sets " + cert.Target(n-setNumbers).String()
+			f.values["nonce"] = dec(x.Nonce)
 		}
 		if !x.Confirmed {
 			f.blocked = "the difference is only suspected: it is not at depth"
@@ -204,8 +208,10 @@ type compared struct {
 	// that failed, which may succeed next.
 	unjudgeable bool
 	// set says that it is a copy of the signer set that was compared, applied saying how it differs.
-	set  bool
-	diff [32]byte
+	set bool
+	// nonce is that of the copy's set.
+	nonce uint64
+	diff  [32]byte
 	// count is the target's; applied lists the ids applied from about the count of the last agreement on.
 	count, issued uint64
 	applied       string
@@ -290,7 +296,7 @@ func (r *wdRun) weigh(name string, n uint64, got compared, ids *idsSeen, kept in
 	x := r.l.Applied[n]
 	if got.judged {
 		if got.diff != x.Diff {
-			x.Diff, x.Head, x.Deep = got.diff, r.h.Head, false
+			x.Diff, x.Nonce, x.Head, x.Deep = got.diff, got.nonce, r.h.Head, false
 		}
 		if x.Diff == ([32]byte{}) {
 			x.Head, x.Deep, x.Cleared = 0, false, [32]byte{}
@@ -403,6 +409,7 @@ type copyMembers struct {
 	of      cert.Target
 	nonce   uint64
 	members string
+	list    []cert.Member
 }
 
 func membersOf(t cert.Target, set contracts.CopySet) copyMembers {
@@ -412,16 +419,26 @@ func membersOf(t cert.Target, set contracts.CopySet) copyMembers {
 	}
 	slices.Sort(rows)
 	// compared whole: a shortened hash could be made to match by whoever chooses a key in both sets
-	return copyMembers{t, set.Nonce, strings.Join(rows, ",")}
+	return copyMembers{t, set.Nonce, strings.Join(rows, ","), set.Members}
 }
 
-// difference is what names a copy whose set Registry never made.
-func (c copyMembers) difference() [32]byte { return [32]byte(crypto.Keccak256([]byte(c.members))) }
+// difference is what names a copy whose set Registry never made: the copy's nonce and members, neither of which
+// Registry's moving on changes.
+func (c copyMembers) difference() [32]byte {
+	return [32]byte(crypto.Keccak256(binary.BigEndian.AppendUint64(nil, c.nonce), []byte(c.members)))
+}
 
-func (c copyMembers) hash() string { return fmt.Sprintf("%x", c.difference()) }
+func (c copyMembers) hash() string { return fmt.Sprintf("%x", crypto.Keccak256([]byte(c.members))) }
 
-// madeHash is the hash Registry gives set nonce of members.
-func madeHash(uint64, []cert.Member, [32]byte) ([32]byte, bool) { return [32]byte{}, false }
+// madeHash is the hash Registry gives set nonce of members (spec 5.3): the founders are frozen from set 1 on and no
+// founder is added. ok is false for members no set can hold.
+func madeHash(nonce uint64, members []cert.Member, bridge [32]byte) (hash [32]byte, ok bool) {
+	f, err := cert.NewSignerSet(nonce, members, nonce > 0)
+	if err != nil {
+		return hash, false
+	}
+	return f.StructHash(bridge), true
+}
 
 // comparedSets compares every copy of the signer set, whole, with the set Registry, the source of them all, made at the
 // copy's nonce: a nonce above its latest is a set it never made. Registry is read after every copy, and anew, so that a
@@ -458,37 +475,41 @@ func (r *wdRun) comparedSets(ctx context.Context) (judged map[cert.Target]compar
 		}
 	}
 	judged = map[cert.Target]compared{}
-	older := map[uint64]contracts.CopySet{}
+	older := map[uint64]madeSet{}
 	for _, c := range copies {
-		made, verdict := latest, known
-		if known && c.nonce < latest.Nonce {
+		if !known {
+			break
+		}
+		same := false
+		switch {
+		case c.nonce == latest.Nonce:
+			same = c.members == membersOf(cert.TargetRegistry, latest).members
+		case c.nonce < latest.Nonce:
 			set, ok := older[c.nonce]
 			if !ok {
-				set, err = registry.CopySet(ctx, int64(c.nonce))
-				switch {
-				case errors.Is(err, contracts.ErrNoRecord):
-					set = contracts.CopySet{}
-				case err != nil:
+				rec, held, err := r.e.Ten.Registry.SignerSetRecord(ctx, int64(c.nonce))
+				if err != nil {
 					errs = append(errs, fmt.Errorf("sets: %s: set %d: %w", cert.TargetRegistry, c.nonce, err))
-					verdict = false
+					continue
 				}
-				if verdict {
-					older[c.nonce] = set
-				}
+				set = madeSet{rec, held}
+				older[c.nonce] = set
 			}
-			made = set
-			// Registry keeps so many past sets only
-			if verdict && len(made.Members) == 0 {
+			switch {
+			// Registry keeps so many past sets, and so many hashes of those before them
+			case !set.held:
 				r.e.alarm(AlarmAppliedUnverified, "channel", "sets "+c.of.String(), "nonce", c.nonce)
-				judged[c.of], verdict = compared{unjudgeable: true}, false
+				judged[c.of] = compared{unjudgeable: true}
+				continue
+			case set.rec.Kept:
+				same = c.members == membersOf(cert.TargetRegistry, contracts.CopySet{Members: set.rec.Members}).members
+			default:
+				hash, ok := madeHash(c.nonce, c.list, r.e.bridge())
+				same = ok && hash == set.rec.Hash
 			}
 		}
-		if !verdict {
-			continue
-		}
-		got := compared{judged: true}
-		if c.nonce > latest.Nonce || c.members != membersOf(cert.TargetRegistry, made).members {
-			// the difference names the copy's members only: it stays the same while Registry moves on
+		got := compared{judged: true, nonce: c.nonce}
+		if !same {
 			got.diff = c.difference()
 			got.applied = fmt.Sprintf("a set Registry never made: number %d, nonce %d, Registry's latest %d: members %s",
 				setNumbers+uint64(c.of), c.nonce, latest.Nonce, c.hash())
@@ -496,6 +517,12 @@ func (r *wdRun) comparedSets(ctx context.Context) (judged map[cert.Target]compar
 		judged[c.of] = got
 	}
 	return judged, copies, errors.Join(errs...)
+}
+
+// madeSet is what Registry holds of an older set: nothing when held is false, else its members or their hash.
+type madeSet struct {
+	rec  contracts.SetRecord
+	held bool
 }
 
 // unalike says which copies hold other members than one another at the same nonce; nil when none. One holding the set

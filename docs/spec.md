@@ -3072,10 +3072,12 @@ first), so a restart never repeats an action with different data.
   copy is compared with it; behind it with `getSignerSet(nonce)`, one read per distinct nonce, none while every copy is
   at the latest. Registry is read after all the copies, so that a rotation between the reads leaves a copy behind it and
   never ahead. A copy that is only behind, holding a set Registry made, is `copy-lag` and nothing here. What differs
-  stands until that copy holds a set Registry made, or the operator accepts it: the difference is named by the copy and
-  its members, so it does not start again when Registry moves on; another false set fails again. Registry keeps a
-  bounded number of past sets: a copy at one it no longer keeps is the alarm `applied-unverified`, which clears nothing
-  already suspected or failed. If Registry cannot be read, or shows no set while a copy is past the first, the run is
+  stands until that copy holds a set Registry made, or the operator accepts it: the difference is named by the copy,
+  its nonce and its members, none of which changes when Registry moves on; another false set, or the same members at
+  another nonce, fails again. Registry keeps the last 64 sets in full and the hashes of the 256 before them (§5.3): of
+  those the `SignerSet` hash is rebuilt from the copy's nonce and members (`freezeFounders` from nonce 1, no founder to
+  add) and compared. Only a copy at a nonce of which Registry keeps neither is the alarm `applied-unverified`, which
+  clears nothing already suspected or failed. If Registry cannot be read, or shows no set while a copy is past the first, the run is
   not complete. Copies at the same nonce are also compared with one another, which is what remains when Registry cannot
   say; an accepted copy is left out of that. **A channel, or the
   copies, fail once they have differed, by whatever amounts or words, for one confirmation depth** from the first sight

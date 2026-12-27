@@ -146,7 +146,7 @@ def calls(env):
     band = [today, 1, 1, 2]
     nxt = [m for m in MEMBERS]
     part, wallets = _s["payout"]
-    getters = [("getState", ()), ("getBounds", ()), ("getAccounts", ()), ("getParams", ()), ("getMarket", ()),
+    getters = [("getState", ()), ("getBounds", ()), ("getAccounts", ()), ("getParams", ()), ("getMarket", ()), ("getBand", ()),
                ("getCreditWindow", ()), ("getSnapshot", ()), ("getChannels", ()), ("getGenesis", ()),
                ("getNextDebitId", ()), ("getEpoch", ()), ("getAsks", (env.I(100),)), ("getAsk", (env.L(500),)),
                ("getClaims", (env.I(924), env.I(100))), ("getCsClaimable", (env.S(cm.b58(claim(7))),)),

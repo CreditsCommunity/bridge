@@ -584,6 +584,20 @@ public class CsUsdcExchange extends SmartContract {
         return band.text(today());
     }
 
+    /**
+     * day|ref|floor|ceil of the held band, in getMarket's units and formats, without the block time: a free getter
+     * on a real node (spec §5.7.3, revision 9.25). day is the UTC day (ms / 86,400,000) of the last applied
+     * BandDay, or of the genesis. Nothing in the contract rolls, widens or expires a band when a day passes (a
+     * trade only moves the accumulators): floor and ceil are the range of a new ask and of the matching now, also
+     * when day is before the caller's today, until a newer BandDay is applied. An earlier day therefore does not
+     * say the range is out of force, nor whether a BandDay is about to change it. Before the genesis the values
+     * held are -1 and zeros, and no ask is accepted.
+     */
+    @Getter
+    public String getBand() {
+        return band.held();
+    }
+
     @Getter
     public String getBandDay(long day) {
         return band.dayText(day, today());

@@ -294,6 +294,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcMint`** (pruned; `mintMany`, `reportMany`, `getMintsFrom`, `getCertsDone`; +2,655) | speed C2 | **85,908** | 32 | **87,989** (88,067 / 87,989) |
 | **`CsUsdcToken`** (pruned; the record hashes of the last 256 applied mint orders, `getApplied`; +492 on the build of the commit before) | applied ring | **92,771** | 26 | **94,712** (94,790 / 94,712) |
 | **`CsUsdcExchange`** (pruned; the record hashes of the last 256 applied credits, `getApplied`; +479) | applied ring | **75,953** | 23 | **77,795** (77,873 / 77,795) |
+| **`CsUsdcExchange`** (pruned; the free getter `getBand`, revision 9.25; +237) | free band getter | **76,190** | 23 | **78,032** (78,110 / 78,032) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -1377,6 +1378,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getAsks(int count)` | `String` | The open asks, lowest price then oldest: id\|owner\|price\|remaining\|at lines, at most count (≤ 100). |
 | `getAsk(long id)` | `String` | One ask `id\|owner\|price\|remaining\|at`, "" for none. |
 | `getMarket()` | `String` | ref\|floor\|ceil\|day\|lastPrice\|vwap7. |
+| `getBand()` | `String` | day\|ref\|floor\|ceil of the held band, in `getMarket`'s formats; reads no block time, so a free getter. `day` is that of the last applied `BandDay` (or of the genesis): an earlier day than today's does not put the range out of force, it holds until a newer `BandDay` is applied ([§5.7.3](../../docs/spec.md#573-asks-and-band)). -1 and zeros before the genesis. |
 | `getBandDay(long day)` | `String` | `day\|cs10\|usdc10\|n10\|last10\|cs100\|...\|last10000` for a day in [today - 2, today] (the accumulators and the last qualifying day per threshold, -1 for none), "" outside it; a pure function of the fills up to that day's end. |
 | `getCsClaimable(String wallet)` | `BigDecimal` | The CS claim of a wallet, 6 decimals (a decimal, not text). |
 | `getClaims(int from, int count)` | `String` | `wallet\|cs\|untouchedSince` lines of claims `from` to `from + count - 1` in key order (count at most 100). |

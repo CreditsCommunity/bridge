@@ -302,6 +302,11 @@ func TestBandDayRatchet(t *testing.T) {
 	if m.Ref != 2*ref || m.Day != int64(day) || w.TimedReads(0) != 1 {
 		t.Fatalf("market %+v", m)
 	}
+	held, err := x.HeldBand(ctx) // the free getter: the same held values, no timed read
+	must(t, err)
+	if held != (contracts.HeldBand{Day: m.Day, Ref: m.Ref, Floor: m.Floor, Ceil: m.Ceil}) || w.TimedReads(0) != 1 {
+		t.Fatalf("held %+v", held)
+	}
 	cd, err := x.CertDone(ctx, cert.BandDay, itoa(day))
 	must(t, err)
 	if cd.State != "applied" || w.TimedReads(0) != 1 {

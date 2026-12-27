@@ -111,7 +111,7 @@ func twoDays(ctx context.Context, e *harness.Env) (string, error) {
 			return "", err
 		}
 		if stop == first {
-			if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs)); err != nil {
+			if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs), 5*time.Minute); err != nil {
 				return "", err
 			}
 		}
@@ -122,16 +122,17 @@ func twoDays(ctx context.Context, e *harness.Env) (string, error) {
 	return "two midnights lived: a day's conditions and a day's band applied", nil
 }
 
-// conditionsRead waits until a majority of the relayers has attested the conditions of day. They are read in the first
-// hour of the day only, in the slow loop, and the cycles that Live waits for are those of the guard: the clock must not
-// leave the hour before.
-func conditionsRead(ctx context.Context, e *harness.Env, day uint64) error {
-	return e.Wait(ctx, 8*time.Minute, fmt.Sprintf("the conditions of day %d to be attested", day), func() (bool, error) {
+// conditionsRead waits until every relayer has attested the conditions of day, at most within; without a majority of
+// them it is an error. They are read in the first hour of the day only, in the slow loop, and the cycles that Live
+// waits for are those of the guard: the clock must not leave the hour before.
+func conditionsRead(ctx context.Context, e *harness.Env, day uint64, within time.Duration) error {
+	var by map[[32]byte]bool
+	err := e.Wait(ctx, within, fmt.Sprintf("the conditions of day %d to be attested", day), func() (bool, error) {
 		rows, err := contractRows(ctx, e, e.Contracts.Attest)
 		if err != nil {
 			return false, err
 		}
-		by := map[[32]byte]bool{}
+		by = map[[32]byte]bool{}
 		for _, r := range rows {
 			if r.Method != "attest" || !r.Succeeded() || len(r.Params) < 2 || r.Params[1].VString == nil ||
 				*r.Params[1].VString != "conditions" || r.Params[0].VLong == nil || *r.Params[0].VLong != int64(day) {
@@ -139,8 +140,13 @@ func conditionsRead(ctx context.Context, e *harness.Env, day uint64) error {
 			}
 			by[r.Source] = true
 		}
-		return len(by) > len(e.Relayers)/2, fmt.Errorf("%d of %d relayers", len(by), len(e.Relayers))
+		return len(by) >= len(e.Relayers), fmt.Errorf("%d of %d relayers", len(by), len(e.Relayers))
 	})
+	if err != nil && ctx.Err() == nil && len(by) > len(e.Relayers)/2 {
+		e.Logf("going on: %v", err)
+		return nil
+	}
+	return err
 }
 
 // buyAndClaim has the user of the smoke buy CS with csUSDC, and claim it: it holds CS, so nobody delivers it.
@@ -320,12 +326,21 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	if err := jumpTo(ctx, e, before); err != nil {
 		return "", err
 	}
+	if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs), 5*time.Minute); err != nil {
+		return "", err
+	}
 	var sources uint8
 	// upTo jumps to target, stopping where a day has something to do, and logs what Rewards holds of the epoch
 	upTo := func(target int64) error {
 		for at() < target {
 			if err := jumpTo(ctx, e, min(nextStop(e), target)); err != nil {
 				return err
+			}
+			// a member is paid only with 80 % of its duties done, and these are among them
+			if now := e.Now().UnixMilli(); now%dayMs >= 5*60_000 && now%dayMs < 45*60_000 {
+				if err := conditionsRead(ctx, e, uint64(now/dayMs), 5*time.Minute); err != nil {
+					return err
+				}
 			}
 			a, err := e.Ten.Rewards.Accounting(ctx, ep)
 			e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-start)/3_600_000, ep, a, err)

@@ -3,6 +3,7 @@ package loops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -207,6 +208,10 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 						return err
 					}
 					return fmt.Errorf("loops: %w", ctx.Err())
+				}
+				if errors.Is(err, attest.ErrNotOver) { // right after midnight: the next step looks again
+					computed--
+					continue
 				}
 				// that day only: the others are computed
 				e.log().Warn("attest: day not computed", "day", d, "error", err)

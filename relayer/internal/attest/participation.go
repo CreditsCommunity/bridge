@@ -2,6 +2,7 @@ package attest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -38,6 +39,9 @@ func FirstBlockAtOrAfter(ctx context.Context, c credits.Chain, ms, head int64) (
 	return low, nil
 }
 
+// ErrNotOver: the day is not over at the head given.
+var ErrNotOver = errors.New("attest: the day is not over")
+
 // DayScan is how far the blocks of a UTC day have been read, from its last block down: what a caller keeps to go on
 // with, after its time is up or a restart. The zero value is a scan not begun.
 type DayScan struct {
@@ -60,7 +64,7 @@ func (s *DayScan) Read(ctx context.Context, c credits.Chain, day uint32, head in
 			return Report{}, err
 		}
 		if end > head {
-			return Report{}, fmt.Errorf("attest: day %d is not over at block %d", day, head)
+			return Report{}, fmt.Errorf("%w: day %d at block %d", ErrNotOver, day, head)
 		}
 		s.First, s.Next = first, end-1
 	}

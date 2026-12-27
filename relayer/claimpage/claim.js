@@ -473,11 +473,24 @@ export async function loadClaim({ config, id, request, root, fetch, timeoutMs })
   return out;
 }
 
+// tx with its gas limit: the estimate, a fifth of it and 30,000 more, as the relayers send theirs. What a call needs may
+// grow before it lands: the first claim of an hour opens a new bucket of the vault's daily sum. Unused gas is not
+// paid. Without an estimate the wallet makes its own.
+async function withGas(request, tx) {
+  try {
+    const gas = BigInt(await request({ method: 'eth_estimateGas', params: [tx] }));
+    return { ...tx, gas: '0x' + (gas + gas / 5n + 30_000n).toString(16) };
+  } catch {
+    return tx;
+  }
+}
+
 // Simulates data from the user's account, then asks the wallet to send it.
 async function send(config, request, data) {
   const [from] = await request({ method: 'eth_requestAccounts' });
-  const tx = { from, to: config.vault, data };
+  let tx = { from, to: config.vault, data };
   await simulate(request, tx);
+  tx = await withGas(request, tx);
   await checkVault(request, config); // the account prompt takes time: the network may have changed
   return request({ method: 'eth_sendTransaction', params: [tx] });
 }
@@ -579,8 +592,9 @@ export async function sendQueued({ config, queued, request }) {
   const [from] = await request({ method: 'eth_requestAccounts' });
   const { data, pays } = await simulatePay(request, config, queued.index, from);
   if (!pays) throw new Error('The vault would not pay this claim now. Look the withdrawal up again.');
+  const tx = await withGas(request, { from, to: config.vault, data });
   await checkVault(request, config); // the account prompt takes time: the network may have changed
-  return request({ method: 'eth_sendTransaction', params: [{ from, to: config.vault, data }] });
+  return request({ method: 'eth_sendTransaction', params: [tx] });
 }
 
 const utc = (seconds) => new Date(Number(seconds) * 1000).toUTCString();

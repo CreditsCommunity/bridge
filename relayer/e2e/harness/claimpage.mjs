@@ -42,7 +42,11 @@ const hash = await page.sendClaim({ config, loaded: got, request });
 for (;;) {
   const receipt = await request({ method: 'eth_getTransactionReceipt', params: [hash] });
   if (receipt) {
-    if (receipt.status !== '0x1') throw new Error(`the claim ${hash} failed`);
+    if (receipt.status !== '0x1') {
+      const tx = await request({ method: 'eth_getTransactionByHash', params: [hash] });
+      throw new Error(`the claim ${hash} failed: block ${Number(receipt.blockNumber)}, used ${Number(receipt.gasUsed)} `
+        + `of ${Number(tx.gas)} gas`);
+    }
     break;
   }
   if (Date.now() > until) throw new Error(`no receipt of ${hash}`);

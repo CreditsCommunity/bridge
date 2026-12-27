@@ -88,6 +88,7 @@ func (e *Env) releaseNow() bool {
 		return false
 	}
 	x := *e
+	x.lines = nil // no cycle of the log's ends here
 	x.Adopt(current)
 	return x.ReleaseAllowed()
 }

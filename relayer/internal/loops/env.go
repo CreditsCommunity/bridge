@@ -28,6 +28,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/logbound"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -300,6 +301,11 @@ type Env struct {
 	noVaultHour uint64
 	// signedPerRun is signedPerRun unless a test lowers it.
 	signedPerRun int
+	// lines bounds the log lines of each alarm in a cycle.
+	// A copy of an Env writes within the same bound.
+	lines *logbound.Alarms
+	// gapped are the buckets of this run of ProverStep whose records the archive cannot give, with its error.
+	gapped map[uint64]error
 }
 
 func (e *Env) log() *slog.Logger {
@@ -309,15 +315,30 @@ func (e *Env) log() *slog.Logger {
 	return e.Log
 }
 
-// alarm raises name for this cycle.
+// alarm raises name for this cycle. Its lines in the log are bounded; a "critical", true among args is still written
+// when the bound is past.
 func (e *Env) alarm(name string, args ...any) {
 	if e.stopped() {
 		return
 	}
-	e.log().Error("alarm "+name, args...)
+	if e.lines == nil {
+		e.lines = &logbound.Alarms{}
+	}
+	if e.lines.Take(name, critical(args)) {
+		e.log().Error("alarm "+name, args...)
+	}
 	if !slices.Contains(e.Alarms, name) {
 		e.Alarms = append(e.Alarms, name)
 	}
+}
+
+func critical(args []any) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "critical" && args[i+1] == true {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Env) stopped() bool { return e.Stopped != nil && e.Stopped() }
@@ -332,6 +353,7 @@ func (e *Env) evmError(err error) error {
 
 // Refresh reads the values of a cycle. It empties them first, so that after an error none looks fresh.
 func (e *Env) Refresh(ctx context.Context) error {
+	e.lines.Next(e.log())
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
 	e.Waits = nil
 	e.Invariant, e.Self.MemberIndex, e.openSuspicion = InvariantUnknown, nil, false

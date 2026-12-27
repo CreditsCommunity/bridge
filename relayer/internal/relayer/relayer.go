@@ -39,6 +39,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
+	"github.com/CreditsCommunity/bridge/relayer/internal/logbound"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
@@ -229,8 +230,10 @@ type Relayer struct {
 	members map[common.Address]string
 	depth   credits.Health
 	// keyBehind are the copies that hold this relayer with another key than the running one (under mu)
-	keyBehind   map[cert.Target]bool
-	pipeAlarms  []string
+	keyBehind  map[cert.Target]bool
+	pipeAlarms []string
+	// lines bounds the log lines of the alarms raised outside a step, the archive's among them.
+	lines       logbound.Alarms
 	progress    []archive.ReplayProgress
 	raised      map[string]time.Time
 	alarms      []string
@@ -359,6 +362,7 @@ func New(d Deps) (*Relayer, error) {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	log = slog.New(logbound.Handler(log.Handler()))
 	r := &Relayer{d: d, log: log, members: map[common.Address]string{}, raised: map[string]time.Time{},
 		away: map[string]time.Time{}, firstWave: isFirstWave(d.Cfg.Contracts)}
 	r.started = d.Clock.Now()
@@ -741,7 +745,9 @@ func (r *Relayer) Locked(f func() error) error {
 func (r *Relayer) Raise(name string) { r.raise(name, false, "") }
 
 func (r *Relayer) raise(name string, critical bool, details string) {
-	r.log.Error("alarm "+name, "critical", critical, "details", details)
+	if r.lines.Take(name, critical) {
+		r.log.Error("alarm "+name, "critical", critical, "details", details)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.raised[name] = r.d.Clock.Now()
@@ -1086,6 +1092,7 @@ type values struct {
 
 // guard is one run of the guard: the values, the watchdog, the verdict and the pause.
 func (r *Relayer) guard(ctx context.Context) guarded {
+	r.lines.Next(r.log) // a cycle of the alarms raised outside a step
 	v := guarded{watchdog: "unknown"}
 	began := r.gate.now()
 	// a revocation by another loop from here on voids this run, also one made while the values are read

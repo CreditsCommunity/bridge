@@ -4,6 +4,7 @@ package loops_test
 // cannot finish, gives each of its parts a share, and keeps what it has learnt (spec 7.6).
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"strconv"
@@ -30,9 +31,11 @@ type timedStep struct {
 	x     *pressure
 	began time.Time
 	sends int
-	// read are the credits whose state was read in this run; failAt makes that read of it fail, as a cut would
-	read          []string
+	// read are the wallets whose claim was read in this run; failAt makes that read of it fail, as a cut would
+	read          [][32]byte
 	failAt, reads int
+	// claims is what one page of the claims takes, slowRead if none is set
+	claims time.Duration
 }
 
 func (s *timedStep) take(d time.Duration) error {
@@ -44,27 +47,34 @@ func (s *timedStep) take(d time.Duration) error {
 }
 
 func (s *timedStep) Claims(ctx context.Context, from, count int) ([]contracts.Claim, error) {
-	if err := s.take(slowRead); err != nil {
+	if err := s.take(cmp.Or(s.claims, slowRead)); err != nil {
 		return nil, err
 	}
 	return s.Exchange.Claims(ctx, from, count)
 }
 
 func (s *timedStep) CertDone(ctx context.Context, ty cert.Type, key string) (contracts.CertDone, error) {
-	if s.reads++; s.failAt > 0 && s.reads >= s.failAt {
-		return contracts.CertDone{}, context.DeadlineExceeded
-	}
 	if err := s.take(slowRead); err != nil {
 		return contracts.CertDone{}, err
 	}
-	s.read = append(s.read, key)
 	return s.Exchange.CertDone(ctx, ty, key)
 }
 
+func (s *timedStep) CertsDone(ctx context.Context, ty cert.Type, keys []string) ([]contracts.CertDone, error) {
+	if err := s.take(slowRead); err != nil {
+		return nil, err
+	}
+	return s.Exchange.CertsDone(ctx, ty, keys)
+}
+
 func (s *timedStep) CsClaimable(ctx context.Context, w [32]byte) (units.CS, error) {
+	if s.reads++; s.failAt > 0 && s.reads >= s.failAt {
+		return 0, context.DeadlineExceeded
+	}
 	if err := s.take(slowRead); err != nil {
 		return 0, err
 	}
+	s.read = append(s.read, w)
 	return s.Exchange.CsClaimable(ctx, w)
 }
 
@@ -146,10 +156,18 @@ func (x *pressure) queue(t *testing.T, entries []string) {
 		raw += e
 	}
 	raw += `}}`
-	if !json.Valid([]byte(raw)) {
-		t.Fatal("entries")
+	book := map[string]json.RawMessage{}
+	if old, ok, err := x.Envs[0].Store.Report("deliveries"); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		must(t, json.Unmarshal(old, &book))
 	}
-	must(t, x.Envs[0].Store.PutReport("deliveries", []byte(raw)))
+	var add map[string]json.RawMessage
+	must(t, json.Unmarshal([]byte(raw), &add))
+	book["Depositors"] = add["Depositors"]
+	all, err := json.Marshal(book)
+	must(t, err)
+	must(t, x.Envs[0].Store.PutReport("deliveries", all))
 }
 
 func (x *pressure) withoutTurn(t *testing.T) (n int) {
@@ -173,8 +191,16 @@ func allDelivered(t *testing.T, n int) {
 		if runs > n*2/3 {
 			t.Fatal("claims left", x.claimCount(t), "queued", len(x.book(t, 0).Depositors), "runs", runs)
 		}
-		if sent := s.run(t); sent == 0 && runs > 0 && x.claimCount(t) > 0 {
+		x.Envs[0].refresh(t)
+		waiting := false
+		for _, d := range x.book(t, 0).Depositors {
+			waiting = waiting || d.NotBeforeMs != 0 && d.NotBeforeMs <= x.Envs[0].L.View.NowMs
+		}
+		if sent := s.run(t); sent == 0 && waiting {
 			t.Fatal("a run that sent nothing", runs, x.claimCount(t))
+		}
+		if runs == 0 && x.withoutTurn(t) != 0 {
+			t.Fatal("without turn after a run", x.withoutTurn(t))
 		}
 	}
 	t.Log(n, "depositors in", runs, "runs")
@@ -253,27 +279,28 @@ func TestUnappliedCreditsHoldNobodysTurn(t *testing.T) {
 	}
 }
 
-// TestACutRunIsNotReadAgain: what a run that was cut learnt is kept, and the next starts where it stopped.
+// TestACutRunIsNotReadAgain: what a run that was cut learnt is kept, and the next does not read it again.
 func TestACutRunIsNotReadAgain(t *testing.T) {
 	t.Parallel()
 	x := newPressure(t, 3)
 	entries := x.queued(t, 2000, 10, 0)
-	for i := range 30 {
-		entries = append(entries, entry(wallet(5000+i), uint64(1_000_000+i), 0))
+	for i := range 30 { // their claims are gone: applied credits of wallets with none
+		credit, _ := x.convert(t, wallet(5000+i))
+		x.deliverByAnother(t, wallet(5000+i))
+		entries = append(entries, entry(wallet(5000+i), credit, 1))
 	}
 	x.queue(t, entries)
 	x.jump(t, time.Minute)
 	s := x.slow(t)
 	s.failAt = 9
 	s.run(t)
-	first := map[string]bool{}
+	first := map[[32]byte]bool{}
 	for _, k := range s.read {
 		first[k] = true
 	}
-	if len(first) != 8 {
-		t.Fatal("read", len(first))
+	if len(first) != 8 || x.withoutTurn(t) != 0 {
+		t.Fatal("read", len(first), "without turn", x.withoutTurn(t))
 	}
-	s.failAt = 9
 	s.run(t)
 	for _, k := range s.read {
 		if first[k] {
@@ -283,4 +310,88 @@ func TestACutRunIsNotReadAgain(t *testing.T) {
 	if len(s.read) != 8 {
 		t.Fatal("read", len(s.read))
 	}
+}
+
+func (x *pressure) deliverByAnother(t *testing.T, w [32]byte) {
+	t.Helper()
+	must(t, x.W.Exchange(1).DeliverCs(ctx, w))
+}
+
+// TestASlowReadingOfTheClaimsStarvesNoPart: the claims alone take the shares of the depositors, and still each part
+// takes on one.
+func TestASlowReadingOfTheClaimsStarvesNoPart(t *testing.T) {
+	t.Parallel()
+	x := newPressure(t, 3)
+	old := x.fill(t, 3000, 3, 0)
+	x.W.Advance(31 * dayDur)
+	x.deliver(t, 0) // the turns of the old claims are drawn
+	x.jump(t, 3*time.Minute)
+	credit, _ := x.convert(t, wallet(2700))
+	x.deliverByAnother(t, wallet(2700))
+	entries := append(x.queued(t, 2100, 2, 1), x.queued(t, 2600, 2, 0)...)
+	x.queue(t, append(entries, entry(wallet(2700), credit, 1)))
+	x.jump(t, time.Minute)
+	s := x.slow(t)
+	s.claims = 13 * time.Second
+	before := x.delivered(t)
+	s.run(t)
+	m, swept := x.delivered(t), 0
+	for _, w := range old {
+		swept += m[w] - before[w]
+	}
+	// one of each: the two others without a turn are looked at next time
+	if due := m[wallet(2100)] + m[wallet(2101)]; due == 0 || x.withoutTurn(t) > 1 || swept == 0 {
+		t.Fatal("due sent", due, "without turn", x.withoutTurn(t), "swept sent", swept)
+	}
+	if _, ok := x.book(t, 0).Depositors[base58.Encode(walletBytes(2700))]; ok {
+		t.Fatal("the claim already taken is still queued")
+	}
+}
+
+// TestManyClaimsAlreadyTakenDoNotCutTheStep: 100 depositors whose claim another delivered, with a turn drawn or
+// not, are looked at over runs.
+func TestManyClaimsAlreadyTakenDoNotCutTheStep(t *testing.T) {
+	t.Parallel()
+	for name, turn := range map[string]int64{"a turn": 1, "no turn": 0} {
+		t.Run(name, func(t *testing.T) { alreadyTaken(t, turn) })
+	}
+}
+
+func alreadyTaken(t *testing.T, turn int64) {
+	t.Helper()
+	x := newPressure(t, 3)
+	var entries []string
+	for i := range 100 {
+		credit, _ := x.convert(t, wallet(5000+i))
+		x.deliverByAnother(t, wallet(5000+i))
+		entries = append(entries, entry(wallet(5000+i), credit, turn))
+	}
+	x.queue(t, entries)
+	x.jump(t, time.Minute)
+	s := x.slow(t)
+	for range 4 {
+		s.run(t)
+	}
+	if n := len(x.book(t, 0).Depositors); n != 0 {
+		t.Fatal("left", n)
+	}
+}
+
+// TestManyOldClaimsDoNotCutTheStep: the sweep takes on no send it has no time for.
+func TestManyOldClaimsDoNotCutTheStep(t *testing.T) {
+	t.Parallel()
+	x := newPressure(t, 3)
+	x.fill(t, 3000, 40, 0)
+	x.W.Advance(31 * dayDur)
+	x.deliver(t, 0) // the turns are drawn
+	x.jump(t, 5*time.Minute)
+	s := x.slow(t)
+	if sent := s.run(t); sent < 3 || sent > 6 {
+		t.Fatal("sent", sent)
+	}
+}
+
+func walletBytes(i int) []byte {
+	w := wallet(i)
+	return w[:]
 }

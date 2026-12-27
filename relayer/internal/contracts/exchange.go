@@ -25,6 +25,7 @@ const (
 	mDeliverCs     = "deliverCs"
 	mPot           = "getPot"
 	mMarket        = "getMarket"
+	mHeldBand      = "getBand"
 	mBandDay       = "getBandDay"
 )
 
@@ -82,6 +83,13 @@ type Market struct {
 	LastPrice, VWAP7 units.Price
 }
 
+// HeldBand is the band Exchange holds (getBand): Day is that of the last applied BandDay or of the genesis, -1 before
+// the genesis. No block time is read: the range stands, whatever the day, until a newer BandDay is applied.
+type HeldBand struct {
+	Day              int64
+	Ref, Floor, Ceil units.Price
+}
+
 // BandDaySums are the accumulators of a day at the four thresholds, with each one's last qualifying day (-1 none).
 type BandDaySums struct {
 	Day         uint64
@@ -117,6 +125,8 @@ type Exchange interface {
 	Register(ctx context.Context) error
 	Pot(ctx context.Context, epoch uint64) (Pot, error)
 	Market(ctx context.Context) (Market, error)
+	// HeldBand is Market's band without its display values, as a free getter (no block time).
+	HeldBand(ctx context.Context) (HeldBand, error)
 	// BandDay is ErrNoRecord for a day outside [today - 2, today].
 	BandDay(ctx context.Context, day uint64) (BandDaySums, error)
 }
@@ -268,6 +278,17 @@ func (e *exchange) Market(ctx context.Context) (Market, error) {
 		v.Ref, v.Floor, v.Ceil = r.usdc(), r.usdc(), r.usdc()
 		v.Day = r.i64()
 		v.LastPrice, v.VWAP7 = r.usdc(), r.usdc()
+	})
+}
+
+func (e *exchange) HeldBand(ctx context.Context) (HeldBand, error) {
+	s, err := e.text(ctx, mHeldBand)
+	if err != nil {
+		return HeldBand{}, err
+	}
+	return parseOne(s, 4, func(r *record, v *HeldBand) {
+		v.Day = r.i64()
+		v.Ref, v.Floor, v.Ceil = r.usdc(), r.usdc(), r.usdc()
 	})
 }
 

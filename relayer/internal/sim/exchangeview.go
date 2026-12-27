@@ -162,6 +162,16 @@ func (v *exchangeView) Market(context.Context) (contracts.Market, error) {
 		LastPrice: units.Price(b.lastPrice), VWAP7: units.Price(b.vwap7(v.w.headTimeMs() / dayMs))}, nil
 }
 
+// HeldBand is the free getter: no timed read.
+func (v *exchangeView) HeldBand(context.Context) (out contracts.HeldBand, err error) {
+	v.read(func(m *exchangeModel) {
+		b := &m.band
+		out = contracts.HeldBand{Day: b.day, Ref: units.Price(b.ref), Floor: units.Price(b.floor),
+			Ceil: units.Price(b.ceil)}
+	})
+	return out, nil
+}
+
 func (v *exchangeView) BandDay(_ context.Context, day uint64) (contracts.BandDaySums, error) {
 	if _, err := longArg(day); err != nil {
 		return contracts.BandDaySums{}, err

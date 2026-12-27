@@ -198,6 +198,11 @@
             return cs.signum() == 0 ? 0 : usdc.multiply(java.math.BigInteger.valueOf(1_000_000L)).divide(cs).longValue();
         }
 
+        /** getBand: day|ref|floor|ceil as held. */
+        String held() {
+            return day + "|" + Amt.dec(ref) + "|" + Amt.dec(floor) + "|" + Amt.dec(ceil);
+        }
+
         /** getMarket: ref|floor|ceil|day|lastPrice|vwap7. */
         String text(long today) {
             return Amt.dec(ref) + "|" + Amt.dec(floor) + "|" + Amt.dec(ceil) + "|" + day + "|" + Amt.dec(lastPrice) + "|"

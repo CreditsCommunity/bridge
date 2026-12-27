@@ -911,6 +911,13 @@ func (f flakyExchange) Genesis(a0 context.Context) (r0 [32]uint8, r1 bool, err e
 	return f.in.Genesis(a0)
 }
 
+func (f flakyExchange) HeldBand(a0 context.Context) (r0 contracts.HeldBand, err error) {
+	if err = f.p.call(f.class, "Exchange.HeldBand", ""); err != nil {
+		return r0, err
+	}
+	return f.in.HeldBand(a0)
+}
+
 func (f flakyExchange) Market(a0 context.Context) (r0 contracts.Market, err error) {
 	if err = f.p.call(f.class, "Exchange.Market", ""); err != nil {
 		return r0, err

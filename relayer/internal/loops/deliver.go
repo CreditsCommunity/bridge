@@ -41,6 +41,13 @@ const (
 	// depositorsKept bounds the queue of depositors; what it misses the 30-day sweep delivers.
 	depositorsKept = 256
 	deliveryReport = "deliveries"
+	// The parts of a DeliverStep, by the time from its start after which each takes on no further claim. While there is
+	// anything else to do the sends for the depositors end at dueSendsBy; the looks at the other depositors end at
+	// looksBy and the sweep at stepBudget, so that none takes another's time. What is under way has the rest of
+	// StepLimit. Each part takes on its first claim whatever the time: the reading of the claims alone, or a slow
+	// send before it, must not leave a part without any progress, step after step.
+	dueSendsBy = StepLimit / 2
+	looksBy    = StepLimit * 3 / 5
 )
 
 // Delivery is one claim to deliver: not before a time, and how often it was refused.
@@ -136,7 +143,11 @@ type deliverRun struct {
 	book    *deliveryBook
 	changes []func(*deliveryBook)
 	sent    map[string]bool
+	start   time.Time
 }
+
+// late says that the step is past by, from its start.
+func (e *Env) late(r *deliverRun, by time.Duration) bool { return e.Clock.Now().Sub(r.start) >= by }
 
 // change notes d for the key k, nil to delete it. An entry that CreditStep has meanwhile queued again, for a later
 // credit, is left as it is.
@@ -189,6 +200,7 @@ func DeliverStep(ctx context.Context, e *Env) error {
 	if e.Ten.Exchange == nil || e.View.NowMs == 0 {
 		return nil
 	}
+	start := e.Clock.Now()
 	claims, err := e.claims(ctx)
 	if err != nil {
 		return err
@@ -199,7 +211,7 @@ func DeliverStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	run := &deliverRun{book: book, sent: map[string]bool{}}
+	run := &deliverRun{book: book, sent: map[string]bool{}, start: start}
 	err = e.deliverDepositors(ctx, run, claims)
 	if err == nil {
 		err = e.sweep(ctx, run, claims)
@@ -224,67 +236,109 @@ func (e *Env) claims(ctx context.Context) (map[string]contracts.Claim, error) {
 	return out, nil
 }
 
+// deliverDepositors sends for the depositors whose turn has come, reading and sending one after the other, then looks
+// at those that have no turn yet and at those whose claim is gone. What it learns is stored also when the step is cut.
 func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
 	q := run.book.Depositors
-	keys := make([]string, 0, len(q))
-	for k := range q {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	var due []string
-	held := map[string]contracts.Claim{}
-	for _, k := range keys {
-		d := q[k]
-		cd, err := e.Ten.Exchange.CertDone(ctx, cert.ExchangeCredit, strconv.FormatUint(d.Credit, 10))
-		if err != nil {
-			return fmt.Errorf("loops: credit %d: %w", d.Credit, err)
-		}
-		if cd.State == "none" {
-			continue
-		}
+	var due, fresh, gone []string
+	for k, d := range q {
 		c, ok := claims[k]
-		var own units.CS
-		if ok {
-			if own, err = e.Chain.Balance(ctx, c.Wallet); err != nil {
-				return fmt.Errorf("loops: balance: %w", err)
-			}
-		}
-		if own > 0 || d.Refusals >= 3 {
+		switch {
+		case d.Refusals >= 3:
 			run.drop(false, k)
-			continue
-		}
-		if !ok || c.CS < minDelivery {
-			// the claims were read before the credit's state: it may have been applied in between (review night N-1)
-			wallet, err := base58.Decode(k)
-			if err != nil || len(wallet) != 32 {
-				return fmt.Errorf("loops: depositor %q", k)
-			}
-			held, err := e.Ten.Exchange.CsClaimable(ctx, [32]byte(wallet))
-			if err != nil {
-				return fmt.Errorf("loops: claim of %s: %w", k, err)
-			}
-			if held < minDelivery {
-				run.drop(false, k)
-			}
-			continue
-		}
-		if d.NotBeforeMs == 0 {
-			d.NotBeforeMs = e.turnAt(k, d.Credit)
-			run.set(false, k, d)
-		}
-		if e.View.NowMs >= d.NotBeforeMs {
-			due, held[k] = append(due, k), c
+		case d.NotBeforeMs == 0:
+			fresh = append(fresh, k)
+		case !ok || c.CS < minDelivery:
+			gone = append(gone, k)
+		case e.View.NowMs >= d.NotBeforeMs:
+			due = append(due, k)
 		}
 	}
+	slices.Sort(due)
+	slices.Sort(gone)
 	longestDue(due, q)
-	for _, k := range due {
-		if len(run.sent) >= deliveriesPerStep {
+	// by credit, so that one reading of getCertsDone serves many
+	slices.SortFunc(fresh, func(a, b string) int { return cmp.Or(cmp.Compare(q[a].Credit, q[b].Credit), cmp.Compare(a, b)) })
+
+	sendsBy := stepBudget
+	if len(fresh)+len(gone)+len(e.sweepDue(run, claims)) > 0 {
+		sendsBy = dueSendsBy
+	}
+	for i, k := range due {
+		if len(run.sent) >= deliveriesPerStep || i > 0 && e.late(run, sendsBy) {
 			break
 		}
-		if err := e.send(ctx, run, false, k, q[k], held[k]); err != nil {
+		if err := e.deliverDue(ctx, run, k, q[k], claims[k]); err != nil {
 			return err
 		}
 	}
+	done := donePagesOf(e.Ten.Exchange, cert.ExchangeCredit)
+	for i, k := range fresh {
+		if i > 0 && e.late(run, looksBy) {
+			break
+		}
+		if err := e.lookAt(ctx, run, done, k, claims); err != nil {
+			return err
+		}
+	}
+	for i, k := range gone {
+		if i > 0 && e.late(run, looksBy) {
+			break
+		}
+		if err := e.dropTaken(ctx, run, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deliverDue sends the claim of a depositor whose turn has come, unless it has CS of its own and collects it itself.
+func (e *Env) deliverDue(ctx context.Context, run *deliverRun, k string, d Delivery, c contracts.Claim) error {
+	own, err := e.Chain.Balance(ctx, c.Wallet)
+	if err != nil {
+		return fmt.Errorf("loops: balance: %w", err)
+	}
+	if own > 0 {
+		run.drop(false, k)
+		return nil
+	}
+	return e.send(ctx, run, false, k, d, c)
+}
+
+// dropTaken drops the depositor k if its wallet has no claim to deliver.
+func (e *Env) dropTaken(ctx context.Context, run *deliverRun, k string) error {
+	wallet, err := base58.Decode(k)
+	if err != nil || len(wallet) != 32 {
+		return fmt.Errorf("loops: depositor %q", k)
+	}
+	held, err := e.Ten.Exchange.CsClaimable(ctx, [32]byte(wallet))
+	if err != nil {
+		return fmt.Errorf("loops: claim of %s: %w", k, err)
+	}
+	if held < minDelivery {
+		run.drop(false, k)
+	}
+	return nil
+}
+
+// lookAt is the first look at a depositor: once its credit is applied it gets its turn, or is dropped. Whether it has
+// CS of its own is read when the turn comes.
+func (e *Env) lookAt(ctx context.Context, run *deliverRun, done *donePages, k string,
+	claims map[string]contracts.Claim) error {
+	d := run.book.Depositors[k]
+	cd, err := done.done(ctx, d.Credit)
+	if err != nil {
+		return fmt.Errorf("loops: credit %d: %w", d.Credit, err)
+	}
+	if cd.State == "none" {
+		return nil
+	}
+	if c, ok := claims[k]; !ok || c.CS < minDelivery {
+		// the claims were read before the credit's state: it may have been applied in between (review night N-1)
+		return e.dropTaken(ctx, run, k)
+	}
+	d.NotBeforeMs = e.turnAt(k, d.Credit)
+	run.set(false, k, d)
 	return nil
 }
 
@@ -295,14 +349,12 @@ func longestDue(keys []string, q Deliveries) {
 	slices.SortStableFunc(keys, func(a, b string) int { return cmp.Compare(q[a].NotBeforeMs, q[b].NotBeforeMs) })
 }
 
-// sweep delivers the claims nobody waits for: those untouched for 30 days and, while the table holds pressureFrom or
-// more, as many younger ones as are over that. A claim has a turn only while it is one of these, or backs off.
-func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
+// sweepDue are the claims the sweep may deliver now: those untouched for 30 days, and under pressure younger ones.
+func (e *Env) sweepDue(run *deliverRun, claims map[string]contracts.Claim) []string {
 	pressed, minAge := len(claims) >= pressureFrom, int64(pressureAgeMs)
 	if len(claims) >= urgentFrom {
 		minAge = 0
 	}
-	isOld := func(k string) bool { return claims[k].UntouchedSinceMs <= e.View.NowMs-sweepAfterMs }
 	var due []string
 	for k, c := range claims {
 		if c.CS < minDelivery {
@@ -310,10 +362,20 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 		}
 		// a queued depositor's claim goes by its own turn
 		_, queued := run.book.Depositors[k]
-		if isOld(k) || pressed && !queued && (minAge == 0 || c.UntouchedSinceMs <= e.View.NowMs-minAge) {
+		if c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs ||
+			pressed && !queued && (minAge == 0 || c.UntouchedSinceMs <= e.View.NowMs-minAge) {
 			due = append(due, k)
 		}
 	}
+	return due
+}
+
+// sweep delivers the claims nobody waits for: those untouched for 30 days and, while the table holds pressureFrom or
+// more, as many younger ones as are over that. A claim has a turn only while it is one of these, or backs off.
+func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
+	pressed := len(claims) >= pressureFrom
+	isOld := func(k string) bool { return claims[k].UntouchedSinceMs <= e.View.NowMs-sweepAfterMs }
+	due := e.sweepDue(run, claims)
 	q := run.book.Swept
 	refusals := func(k string) int {
 		if d := q[k]; pressed && d.UntouchedMs == claims[k].UntouchedSinceMs {
@@ -360,11 +422,13 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 	if pressed {
 		slices.SortStableFunc(front, func(a, b string) int { return cmp.Compare(refusals(a), refusals(b)) })
 	}
+	tried := false
 	for _, k := range front {
-		if len(run.sent) >= deliveriesPerStep {
+		if len(run.sent) >= deliveriesPerStep || tried && e.late(run, stepBudget) {
 			break
 		}
 		if d := q[k]; e.View.NowMs >= d.NotBeforeMs && !run.sent[k] {
+			tried = true
 			if err := e.send(ctx, run, true, k, d, claims[k]); err != nil {
 				return err
 			}

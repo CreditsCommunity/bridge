@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/merkle"
@@ -123,8 +124,15 @@ func (e *Env) judgeCompacted(ctx context.Context, id uint64, hash [32]byte) (jud
 		}
 		root, foldPath = roots[bucket%size], merkle.Path(roots, int(bucket%size))
 	}
+	// every claim of a bucket needs the same records: what the archive cannot give one it cannot give the next
+	if err := e.gapped[bucket]; err != nil {
+		return judged{}, err
+	}
 	records, err := e.bucketRecords(ctx, bucket, root, over)
 	if err != nil {
+		if e.gapped != nil && errors.Is(err, archive.ErrArchiveGap) {
+			e.gapped[bucket] = err
+		}
 		return wait(err)
 	}
 	leaves := make([][32]byte, len(records))
@@ -321,6 +329,8 @@ func ProverStep(ctx context.Context, e *Env) error {
 	if _, ok := e.deepSeq(); !ok {
 		return nil
 	}
+	e.gapped = map[uint64]error{}
+	defer func() { e.gapped = nil }()
 	history, err := e.signerHistory(ctx)
 	if err != nil {
 		return err

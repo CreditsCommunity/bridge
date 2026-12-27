@@ -1368,6 +1368,10 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 
 ### Alarms
 
+An alarm that repeats writes at most 20 lines in a cycle of a step (a critical one is still written once after them),
+and the next cycle says in one line how many were left out (`alarm lines left out`); the alarm itself stands as before.
+An error longer than 4 KB is cut in the log, with the number of errors left out.
+
 | Alarm | What to do |
 | --- | --- |
 | `watchdog-failure` | An invariant or a record does not hold and a pause was offered. Read `evidence/` and tell the other relayers. |

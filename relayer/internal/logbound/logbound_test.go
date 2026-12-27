@@ -25,6 +25,14 @@ func TestOnlyTheTextOfAnErrorIsCut(t *testing.T) {
 		!strings.Contains(s, `"step":"x"`) {
 		t.Fatal(len(s), s)
 	}
+	out.Reset()
+	log.With("error", err).Info("kept with the logger")
+	if out.Len() > TextBytes+512 {
+		t.Fatal("an attribute of the logger is not cut", out.Len())
+	}
+	out.Reset()
+	log.Error("step failed", "error", err)
+	s = out.String()
 	if !errors.Is(err, errWaited) || len(err.Error()) < 10_000 {
 		t.Fatal("the error changed")
 	}
@@ -40,7 +48,7 @@ func TestCut(t *testing.T) {
 			t.Fatal(len(s))
 		}
 	}
-	one := strings.Repeat("é", TextBytes)
+	one := "a" + strings.Repeat("é", TextBytes) // the bound falls inside a rune
 	got := Cut(one)
 	if len(got) > TextBytes+64 || !strings.Contains(got, "bytes left out") || strings.ContainsRune(got, '�') ||
 		!strings.HasPrefix(one, got[:strings.Index(got, " (")]) {

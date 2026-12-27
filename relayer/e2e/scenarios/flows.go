@@ -361,11 +361,14 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	// upTo jumps to target, stopping where a day has something to do, and logs what Rewards holds of the epoch
 	upTo := func(target int64) error {
 		for at() < target {
+			// one executor for the epoch's two weeks answers so slowly at its end that no relayer has a verdict
+			if _, err := e.FreshExecutor(ctx); err != nil {
+				return err
+			}
 			if err := jumpTo(ctx, e, min(nextStop(e), target)); err != nil {
 				return err
 			}
-			// a member is paid only with 80 % of its duties done, and these are among them; the shared executor
-			// answers slower the longer it runs, so that the last days take minutes
+			// a member is paid only with 80 % of its duties done, and these are among them
 			if now := e.Now().UnixMilli(); now%dayMs >= 5*60_000 && now%dayMs < 45*60_000 {
 				if err := dayDone(ctx, e, uint64(now/dayMs), 12*time.Minute); err != nil {
 					return err

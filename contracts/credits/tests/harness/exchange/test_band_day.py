@@ -207,3 +207,33 @@ def test_reference_band_day_matches_certs(deploy, clock):
     assert relay(x, v) == "applied"
     assert market(x) == tuple(v[1:]) + (g + 1,)
     x.i4()
+
+
+def band(x):
+    """getBand, the free getter, checked to have asked the node for no block time."""
+    calls = x.c.contract.ex.stub.calls
+    before = calls.count("GetDateTime")
+    out = x.c.get("getBand")
+    assert calls.count("GetDateTime") == before, "getBand read the block time"
+    return out
+
+
+def test_get_band_is_the_held_band_and_reads_no_time(deploy, clock):
+    x = setup(deploy, clock)
+    g = x.g
+    assert band(x) == f"{g}|0.050000|0.047500|0.060000"
+    # the control: the timed getter is seen by the same count
+    calls = x.c.contract.ex.stub.calls
+    before = calls.count("GetDateTime")
+    r, f, c, d = x.c.get("getMarket").split("|")[:4]
+    assert calls.count("GetDateTime") > before
+    assert band(x) == f"{d}|{r}|{f}|{c}"                            # same units and formatting
+    at_day(clock, g + 1)
+    assert relay(x, [g + 1, 60_000, 48_000, 120_000]) == "applied"
+    held = f"{g + 1}|0.060000|0.048000|0.120000"
+    assert band(x) == held
+    state = x.c.contract.state
+    clock.set((g + 6) * DAY + 1)                                    # a later day, nothing called since
+    assert band(x) == held                                          # not rolled, the day still the applied one
+    assert x.c.contract.state == state
+    x.i4()

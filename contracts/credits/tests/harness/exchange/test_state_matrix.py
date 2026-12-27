@@ -28,6 +28,7 @@ def test_unlinked_relay_genesis_only(deploy, clock):
     for getter, args in (("getState", ()), ("getBounds", ()), ("getAccounts", ()), ("getMarket", ()),
                          ("getCreditWindow", ()), ("getPot", (cm.L(0),)), ("getEpoch", ())):
         c.get(getter, *args)
+    assert c.get("getBand") == "-1|0.000000|0.000000|0.000000"      # before the first reference: what is held
     assert c.get("getState").startswith("0|-1|")
     assert c.relay(cm.key("x-relayer"), xenv.genesis_cert(signer, ms, h)) == "applied"
     assert c.get("getState").startswith("3|0|")         # Core.ST_NORMAL, copy nonce 0
@@ -36,6 +37,7 @@ def test_unlinked_relay_genesis_only(deploy, clock):
 def test_normal_every_method_open_no_pause_no_block(deploy, clock):
     x = xenv.audit(xenv.setup(deploy, clock))
     assert x.ask(S1, "100", "0.05") == "ask 1"
+    assert x.c.get("getBand") == f"{clock.now // DAY}|0.050000|0.047500|0.060000"
     assert x.credit(0, 0, BUYER, 1_000_000) == "applied"
     x.c.ok(BUYER, "claimCs")
     x.c.ok(S1, "cancelAsk", cm.L(1))                                # emitted to the maker, no claim

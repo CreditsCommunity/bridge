@@ -141,3 +141,28 @@ func TestClaimsOfARelayerThatIsDownAreSent(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedClaimsStayBehindUnderPressure: a claim never tried goes before the refused ones whose back-off ended
+// before its turn came.
+func TestRefusedClaimsStayBehindUnderPressure(t *testing.T) {
+	t.Parallel()
+	x := newPressure(t, 3)
+	for _, w := range x.fill(t, 2000, 300, 0) {
+		x.W.MarkContract(w)
+	}
+	x.jump(t, time.Hour)
+	// 19 steps of 16 try them all, 61 s apart: the first refused are due again
+	for range 21 {
+		x.step(t, 61*time.Second, 0)
+	}
+	honest := x.fill(t, 3000, 16, 0)
+	x.step(t, 61*time.Second, 0) // draws
+	x.step(t, 0, 0)
+	m, gone := x.delivered(t), 0
+	for _, w := range honest {
+		gone += m[w]
+	}
+	if gone != len(honest) {
+		t.Fatal("never tried, and waiting behind the refused", gone)
+	}
+}

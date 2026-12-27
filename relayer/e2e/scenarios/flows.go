@@ -132,6 +132,18 @@ func conditionsRead(ctx context.Context, e *harness.Env, day uint64, within time
 		})
 }
 
+// dayDone is conditionsRead and the wait for every relayer's report of the day before, the other duty of a day that
+// Attest charges: a relayer reports yesterday, and an older day only while nobody's report of it was accepted.
+func dayDone(ctx context.Context, e *harness.Env, day uint64, within time.Duration) error {
+	if err := conditionsRead(ctx, e, day, within); err != nil {
+		return err
+	}
+	return sentBy(ctx, e, within, fmt.Sprintf("the reports of day %d to be sent", day-1), e.Contracts.Attest, "attest",
+		day-1, func(r credits.ContractTx) bool {
+			return len(r.Params) > 1 && r.Params[1].VString != nil && *r.Params[1].VString == "participation"
+		})
+}
+
 // digestsSent waits until every relayer has sent its digest of hour (sentBy). Tally takes one until the next hour ends.
 func digestsSent(ctx context.Context, e *harness.Env, hour uint64, within time.Duration) error {
 	return sentBy(ctx, e, within, fmt.Sprintf("the digests of hour %d to be sent", hour), e.Contracts.Tally, "submitDigest",
@@ -342,7 +354,7 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	if err := jumpTo(ctx, e, before); err != nil {
 		return "", err
 	}
-	if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs), 12*time.Minute); err != nil {
+	if err := dayDone(ctx, e, uint64(e.Now().UnixMilli()/dayMs), 12*time.Minute); err != nil {
 		return "", err
 	}
 	var sources uint8
@@ -355,7 +367,7 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 			// a member is paid only with 80 % of its duties done, and these are among them; the shared executor
 			// answers slower the longer it runs, so that the last days take minutes
 			if now := e.Now().UnixMilli(); now%dayMs >= 5*60_000 && now%dayMs < 45*60_000 {
-				if err := conditionsRead(ctx, e, uint64(now/dayMs), 12*time.Minute); err != nil {
+				if err := dayDone(ctx, e, uint64(now/dayMs), 12*time.Minute); err != nil {
 					return err
 				}
 			}

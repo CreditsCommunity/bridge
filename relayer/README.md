@@ -395,9 +395,10 @@ which fills `Env.Records`.
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
 - **Delivery.** `deliverCs` at most 16 times a cycle: depositors with a claim and no CS, then claims of at least
   0.001 CS untouched for 30 days, and from 128 claims up younger ones until the table is below 128 (from 10 minutes
-  after their last change; at once from 256 up), the oldest first, each in turn among Exchange's members (as a certificate to
+  after their last change; at once from 256 up), each in turn among Exchange's members (as a certificate to
   Credits, by the wallet and the credit awaited, or the time the claim is untouched since; the step that first finds a
-  claim sends nothing) and after a fresh read of the claim. A depositor is queued before its credit is signed. A refused one waits 10 minutes, 1 hour, then a day,
+  claim sends nothing) and after a fresh read of the claim. Of those whose turn has come the longest due go first (the
+  read does not show a call not yet sealed, so relayers that went in one order would pay for the same claims). A depositor is queued before its credit is signed. A refused one waits 10 minutes, 1 hour, then a day,
   and under pressure goes after those never tried. A claim costs about 0.02 CS to deliver: from 128 claims up the relayers pay it
   for buyers' claims that nobody has collected.
 ## Burn relays

@@ -183,7 +183,8 @@ func (e *Env) storeDeliveries(r *deliverRun) error {
 
 // DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have no
 // CS of their own, then for the claims untouched for 30 days, and from 128 claims up for younger ones, the oldest first
-// (spec 7.3 step 6, 7.6). A refused delivery backs off and leaves its place to the next one.
+// (spec 7.3 step 6, 7.6). Of those whose turn here has come, the longest due go first. A refused delivery backs off and
+// leaves its place to the next one.
 func DeliverStep(ctx context.Context, e *Env) error {
 	if e.Ten.Exchange == nil || e.View.NowMs == 0 {
 		return nil
@@ -230,6 +231,8 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	var due []string
+	held := map[string]contracts.Claim{}
 	for _, k := range keys {
 		d := q[k]
 		cd, err := e.Ten.Exchange.CertDone(ctx, cert.ExchangeCredit, strconv.FormatUint(d.Credit, 10))
@@ -269,14 +272,27 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 			d.NotBeforeMs = e.turnAt(k, d.Credit)
 			run.set(false, k, d)
 		}
-		if e.View.NowMs < d.NotBeforeMs || len(run.sent) >= deliveriesPerStep {
-			continue
+		if e.View.NowMs >= d.NotBeforeMs {
+			due, held[k] = append(due, k), c
 		}
-		if err := e.send(ctx, run, false, k, d, c); err != nil {
+	}
+	longestDue(due, q)
+	for _, k := range due {
+		if len(run.sent) >= deliveriesPerStep {
+			break
+		}
+		if err := e.send(ctx, run, false, k, q[k], held[k]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// longestDue puts first the claims whose turn here came first: those this relayer is the first for, then those it is
+// the second for and so on, and before those the ones of a relayer that did not send them in time. A send is not to
+// be read before it is sealed, so relayers that went through the due claims in one order would pay for each other's.
+func longestDue(keys []string, q Deliveries) {
+	slices.SortStableFunc(keys, func(a, b string) int { return cmp.Compare(q[a].NotBeforeMs, q[b].NotBeforeMs) })
 }
 
 // sweep delivers the claims nobody waits for: those untouched for 30 days and, while the table holds pressureFrom or
@@ -339,6 +355,10 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 			run.set(true, k, Delivery{UntouchedMs: claims[k].UntouchedSinceMs,
 				NotBeforeMs: e.turnAt(k, uint64(claims[k].UntouchedSinceMs))})
 		}
+	}
+	longestDue(front, q)
+	if pressed {
+		slices.SortStableFunc(front, func(a, b string) int { return cmp.Compare(refusals(a), refusals(b)) })
 	}
 	for _, k := range front {
 		if len(run.sent) >= deliveriesPerStep {

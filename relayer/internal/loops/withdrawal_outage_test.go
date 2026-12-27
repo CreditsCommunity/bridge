@@ -5,6 +5,8 @@ package loops_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
 const (
@@ -227,5 +230,36 @@ func TestBothSidesSignOnEveryStepHoweverSlow(t *testing.T) {
 		if o, k := e.signedIn(t, 0, oldIDs), e.signedIn(t, oldIDs, backlogged); o <= old || k <= kept {
 			t.Fatalf("old %d to %d, kept %d to %d", old, o, kept, k)
 		}
+	}
+}
+
+// laterPageFails answers no page of kept records past the first.
+type laterPageFails struct{ contracts.Custody }
+
+func (f laterPageFails) WithdrawalsFrom(c context.Context, from uint64, n int) ([]contracts.Withdrawal, error) {
+	if from >= 64 {
+		return nil, errors.New("the node does not answer")
+	}
+	return f.Custody.WithdrawalsFrom(c, from, n)
+}
+
+// A page that cannot be read does not hold back the records read before it.
+func TestKeptRecordsBeforeAnUnreadablePageAreSigned(t *testing.T) {
+	t.Parallel()
+	c := newWithdrawals(t, 3, 1000*usd)
+	for range 70 {
+		c.record(t, c.burn(t, outageBurns))
+	}
+	e := c.Envs[0]
+	e.L.Ten.Custody = laterPageFails{e.L.Ten.Custody}
+	for range 2 {
+		e.refresh(t)
+		if err := loops.WithdrawalStep(ctx, e.L); err == nil || !strings.Contains(err.Error(), "does not answer") {
+			t.Fatal("the read error:", err)
+		}
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	if n := e.signedIn(t, 0, 70); n != 64 {
+		t.Fatal("signed", n)
 	}
 }

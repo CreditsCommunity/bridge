@@ -38,6 +38,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
@@ -310,6 +311,7 @@ type chaos struct {
 	// until is the round at which a relayer's trouble of a class ends; back that at which a stopped one starts.
 	until []map[string]int
 	back  []int
+	lost  []bool // its store was taken once
 	lives []int
 	round int
 
@@ -348,7 +350,7 @@ func newChaos(t *testing.T, seed int64, o options) *chaos {
 	if o.runSpares {
 		n += o.Spares
 	}
-	h := &chaos{storm: 0.2, seed: seed, rng: rand.New(rand.NewSource(seed)), procs: make([]*process, n), back: make([]int, n),
+	h := &chaos{storm: 0.2, seed: seed, rng: rand.New(rand.NewSource(seed)), procs: make([]*process, n), back: make([]int, n), lost: make([]bool, n),
 		lives: make([]int, n), cursor: make([]uint64, n), signed: map[string][32]byte{},
 		facts: map[string]map[[32]byte][]int{}, claims: map[string][32]byte{}, events: map[string]int{},
 		refusal: map[string]int{}, paid: map[uint64]bool{}, liars: map[int]bool{}, unsent: map[int]waitingSend{}}
@@ -499,8 +501,22 @@ func (h *chaos) trouble() {
 		h.event("network stood still")
 	}
 	if i := r.Intn(len(h.N)); r.Float64() < h.storm/20 {
-		h.lose(i, r.Intn(2) == 0)
+		if files := r.Intn(2) == 0; h.mayLose(i) {
+			h.lose(i, files)
+		}
 	}
+}
+
+// mayLose says that no relayer but i is still blind after losing its store. These chains have no replayer: once the
+// contracts keep the old records no more, a lost store is never rebuilt, and with three such members of six no fact
+// has its signatures (life run 52156627883). A real relayer replays them: the suite recovery.
+func (h *chaos) mayLose(i int) bool {
+	for j, x := range h.N {
+		if j != i && (x.alarm(archive.AlarmArchiveGap) || h.lost[j] && !(x.up && x.r.Verdict())) {
+			return false
+		}
+	}
+	return true
 }
 
 // lose takes the database of relayer i, with or without the files it published.
@@ -512,6 +528,7 @@ func (h *chaos) lose(i int, files bool) {
 		must(h.t, os.RemoveAll(filepath.Join(x.dir, "pub")))
 	}
 	h.cursor[i] = 0
+	h.lost[i] = true
 	h.back[i] = h.round + h.rng.Intn(5)
 	h.event("store lost")
 }

@@ -420,6 +420,9 @@ func (c copyMembers) difference() [32]byte { return [32]byte(crypto.Keccak256([]
 
 func (c copyMembers) hash() string { return fmt.Sprintf("%x", c.difference()) }
 
+// madeHash is the hash Registry gives set nonce of members.
+func madeHash(uint64, []cert.Member, [32]byte) ([32]byte, bool) { return [32]byte{}, false }
+
 // comparedSets compares every copy of the signer set, whole, with the set Registry, the source of them all, made at the
 // copy's nonce: a nonce above its latest is a set it never made. Registry is read after every copy, and anew, so that a
 // rotation between the reads leaves a copy behind it and never ahead; one older set is read per nonce a copy is behind

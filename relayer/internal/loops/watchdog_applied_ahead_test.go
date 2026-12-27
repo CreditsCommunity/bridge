@@ -3,7 +3,6 @@ package loops_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -20,9 +19,10 @@ type tapRegistry struct {
 	contracts.Registry
 	stale  *contracts.CopySet
 	broken bool
-	// evicted keeps no set by its nonce, deaf answers none by its nonce; asked are the nonces asked for in this run
-	evicted, deaf bool
-	asked         []int64
+	// by its nonce, hashOnly keeps a set's hash alone, gone not even that, deaf does not answer; asked are the nonces
+	// asked for in this run
+	hashOnly, gone, deaf bool
+	asked                []int64
 	// then is run after the answer to read number at of this run
 	reads, at int
 	then      func()
@@ -30,21 +30,30 @@ type tapRegistry struct {
 
 func (x *tapRegistry) CopySet(ctx context.Context, nonce int64) (contracts.CopySet, error) {
 	x.reads++
-	x.asked = append(x.asked, nonce)
 	if x.reads == x.at {
 		defer x.then()
 	}
 	switch {
-	case x.deaf && nonce != -1:
-		return contracts.CopySet{}, errors.New("the node does not answer")
-	case x.evicted && nonce != -1:
-		return contracts.CopySet{}, fmt.Errorf("%w: only the hash is kept", contracts.ErrNoRecord)
 	case x.broken:
 		return contracts.CopySet{}, errors.New("the node does not answer")
 	case x.stale != nil && nonce == -1:
 		return *x.stale, nil
 	}
 	return x.Registry.CopySet(ctx, nonce)
+}
+
+func (x *tapRegistry) SignerSetRecord(ctx context.Context, nonce int64) (contracts.SetRecord, bool, error) {
+	x.asked = append(x.asked, nonce)
+	rec, ok, err := x.Registry.SignerSetRecord(ctx, nonce)
+	switch {
+	case x.deaf:
+		return contracts.SetRecord{}, false, errors.New("the node does not answer")
+	case x.gone:
+		return contracts.SetRecord{}, false, nil
+	case x.hashOnly:
+		rec.Kept, rec.Members = false, nil
+	}
+	return rec, ok, err
 }
 
 // setWorld is a world of three members with a spare identity, relayer 2 watching with a tap on Registry and on the reads.
@@ -432,7 +441,7 @@ func TestSetEvictedFromRegistry(t *testing.T) {
 				c.alone(t, e)
 			}
 			c.rotated(t)
-			reg.evicted = true
+			reg.gone = true
 			for range 3 {
 				e.L.Alarms = nil
 				found, err := c.alone(t, e)
@@ -507,5 +516,51 @@ func TestSameMembersAheadOfRegistry(t *testing.T) {
 	t.Parallel()
 	c, e, _, _ := setWorld(t)
 	c.falseSet(t, 1, 0, 1, 2)
+	c.wantTokenFails(t, e)
+}
+
+// Of an older set Registry keeps the hash alone: it still tells a set it made from one it never did.
+func TestSetRegistryKeepsTheHashOf(t *testing.T) {
+	t.Parallel()
+	for name, honest := range map[string]bool{"honest": true, "false": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, reg, _ := setWorld(t)
+			first := c.rotated(t)
+			c.rotated(t)
+			if honest {
+				c.relayTo(t, first, cert.TargetToken)
+			} else {
+				c.falseSet(t, 1, 0, 2, 3)
+			}
+			reg.hashOnly = true
+			e.L.Alarms = nil
+			if !honest {
+				c.wantTokenFails(t, e)
+			} else {
+				c.wantSetsClean(t, e)
+			}
+			if e.alarm(loops.AlarmAppliedUnverified) {
+				t.Fatal("unverified")
+			}
+		})
+	}
+}
+
+// An accepted set is that of its nonce: the same members certified again at another fail anew.
+func TestAcceptedSetAtAnotherNonce(t *testing.T) {
+	t.Parallel()
+	c, e, _, _ := setWorld(t)
+	c.falseSet(t, 1, 0, 2, 3)
+	c.wantTokenFails(t, e)
+	i, err := loops.FindIncident(e.L, "applied-differs", tokenSet)
+	must(t, err)
+	if i.Values["nonce"] != "1" {
+		t.Fatal(i.Values)
+	}
+	accept(t, e, "applied-differs", tokenSet)
+	c.wantSetsClean(t, e)
+	c.falseSet(t, 2, 0, 2, 3)
+	c.alone(t, e)
 	c.wantTokenFails(t, e)
 }

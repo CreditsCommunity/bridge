@@ -110,11 +110,37 @@ func twoDays(ctx context.Context, e *harness.Env) (string, error) {
 		if err := jumpTo(ctx, e, stop); err != nil {
 			return "", err
 		}
+		if stop == first {
+			if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs)); err != nil {
+				return "", err
+			}
+		}
 	}
 	if err := waitApplied(ctx, e, 10*time.Minute, cert.ConditionsDay, cert.BandDay); err != nil {
 		return "", err
 	}
 	return "two midnights lived: a day's conditions and a day's band applied", nil
+}
+
+// conditionsRead waits until a majority of the relayers has attested the conditions of day. They are read in the first
+// hour of the day only, in the slow loop, and the cycles that Live waits for are those of the guard: the clock must not
+// leave the hour before.
+func conditionsRead(ctx context.Context, e *harness.Env, day uint64) error {
+	return e.Wait(ctx, 8*time.Minute, fmt.Sprintf("the conditions of day %d to be attested", day), func() (bool, error) {
+		rows, err := contractRows(ctx, e, e.Contracts.Attest)
+		if err != nil {
+			return false, err
+		}
+		by := map[[32]byte]bool{}
+		for _, r := range rows {
+			if r.Method != "attest" || !r.Succeeded() || len(r.Params) < 2 || r.Params[1].VString == nil ||
+				*r.Params[1].VString != "conditions" || r.Params[0].VLong == nil || *r.Params[0].VLong != int64(day) {
+				continue
+			}
+			by[r.Source] = true
+		}
+		return len(by) > len(e.Relayers)/2, fmt.Errorf("%d of %d relayers", len(by), len(e.Relayers))
+	})
 }
 
 // buyAndClaim has the user of the smoke buy CS with csUSDC, and claim it: it holds CS, so nobody delivers it.

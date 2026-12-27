@@ -150,8 +150,9 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 		}
 		errs = append(errs, e.compactedWithdrawals(ctx, cursor, kept, half))
 	}
-	if keptErr == nil {
-		keptErr = e.signDated(ctx, keptItems, seqs, kept == cursor, over)
+	// those read and dated are signed, whatever stopped the reading after them
+	if len(keptItems) > 0 {
+		errs = append(errs, e.signDated(ctx, keptItems, seqs, kept == cursor, over))
 	}
 	errs = append(errs, ignoreWait(keptErr))
 	errs = append(errs, e.oldWithdrawals(ctx, over), e.resignClaims(ctx, next, over))

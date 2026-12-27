@@ -79,8 +79,9 @@ type appliedBad struct {
 	Said string `json:"said,omitempty"`
 }
 
-// setsBad is a difference between copies of the signer set at one nonce, beside what each differs from Registry's: Since and Stood as in appliedBad, whatever its words
-// say, and the words of the last reading that saw one. Only a reading of every copy that shows none ends it.
+// setsBad is a difference between copies of the signer set at one nonce, beside what each differs from Registry's:
+// Since and Stood as in appliedBad, whatever its words say, and the words of the last reading that saw one. Only a
+// reading of every copy that shows none ends it.
 type setsBad struct {
 	Since int64             `json:"since,omitempty"`
 	Stood bool              `json:"stood,omitempty"`

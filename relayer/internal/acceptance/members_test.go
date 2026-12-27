@@ -5,6 +5,7 @@
 package acceptance_test
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
@@ -28,6 +29,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -83,11 +85,13 @@ func TestTwoRotationsNeitherBound(t *testing.T) {
 }
 
 // Spec §12.4 "Unbonded member in Bonds' copy": four colluders certify a set that adds a wallet with no bond. The honest
-// three find it and pause the vault and Token: not being critical, one pause a chain, not full, the others kept.
+// three find it, and that it is a set Registry never made (applied-differs, spec 9.24), which is critical: a second
+// relayer makes the pause of the vault and Token full, and the honest sign nothing.
 func TestUnbondedMember(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, options{})
 	c.run(2)
+	before := c.fund(user(1), 100*usdc)
 	stranger := c.newKey()
 	members := []cert.Member{{Signer: stranger.Address(), NodeWallet: [32]byte{0: 0x77, 31: 1},
 		EvmWallet: stranger.Address()}}
@@ -99,9 +103,65 @@ func TestUnbondedMember(t *testing.T) {
 	f, err := cert.NewSignerSet(1, members, false)
 	must(t, err)
 	must(t, c.forge(c.W.Bonds(3), f, 3, 4, 5, 6))
+	// made before the watchdogs close the vault to deposits
+	held := c.W.Deposit(user(2), 100*usdc, 0)
 	honest := span(0, 3)
-	c.until("unbonded found and both paused", 30, func() bool {
+	c.until("unbonded and the set found and both paused fully", 40, func() bool {
 		for _, i := range honest {
+			if !c.failedCheck(i, "unbonded") || !c.failedCheck(i, "applied-differs") {
+				return false
+			}
+		}
+		_, full := c.vaultPaused()
+		return full && c.W.PauseState().Kind == 2
+	})
+	c.run(20) // past every turn
+	if paused, full := c.vaultPaused(); !paused || !full || c.W.PauseState().Kind != 2 {
+		t.Fatal("vault", paused, full, "Token", c.W.PauseState().Kind)
+	}
+	for _, i := range honest {
+		served := func(id uint64) bool {
+			_, ok, err := c.N[i].pub.GetCert(cert.Mint, strconv.FormatUint(id, 10))
+			must(t, err)
+			return ok
+		}
+		if !served(before) || served(held) {
+			t.Fatal("relayer", i, "serves", served(before), served(held))
+		}
+	}
+	if c.W.Credited(held) {
+		t.Fatal("credited under the full pause")
+	}
+}
+
+// unbondedMember answers Bonds' getState with one member of its copy listed unbonded, as for the set-0 member whose
+// key did not sign the genesis (N-1).
+type unbondedMember struct {
+	contracts.Bonds
+	wallet [32]byte
+}
+
+func (b unbondedMember) Health(c context.Context) (contracts.BondsHealth, error) {
+	h, err := b.Bonds.Health(c)
+	h.Unbonded = append(h.Unbonded, b.wallet)
+	return h, err
+}
+
+// Spec §12.4 "Unbonded member in Bonds' copy", of a set Registry did make: `unbonded` is the only failure. Not being
+// critical, it pauses once a chain, not full, the others kept.
+func TestUnbondedFounderPausesOnce(t *testing.T) {
+	t.Parallel()
+	var member [32]byte
+	c := newCluster(t, options{wire: func(x *node, d *relayer.Deps) {
+		member = x.c.W.Identities[6].NodeWallet
+		for _, ten := range []*contracts.Ten{&d.Ten, &d.GuardTen} {
+			if ten.Bonds != nil {
+				ten.Bonds = unbondedMember{ten.Bonds, member}
+			}
+		}
+	}})
+	c.until("unbonded found and both paused", 30, func() bool {
+		for i := range c.N {
 			if !c.failedCheck(i, "unbonded") {
 				return false
 			}
@@ -117,6 +177,11 @@ func TestUnbondedMember(t *testing.T) {
 	p := c.W.PauseState()
 	if !paused || full || len(pausers) != 1 || p.Kind != 1 || p.HasSecond {
 		t.Fatal("vault", paused, full, len(pausers), "Token", p.Kind, p.HasSecond)
+	}
+	for i := range c.N {
+		if c.failedCheck(i, "applied-differs") {
+			t.Fatal("relayer", i, "failed applied-differs")
+		}
 	}
 }
 

@@ -1,0 +1,10 @@
+=== RUN   TestUnbondedMember
+=== PAUSE TestUnbondedMember
+=== RUN   TestUnbondedFounderPausesOnce
+=== PAUSE TestUnbondedFounderPausesOnce
+=== CONT  TestUnbondedFounderPausesOnce
+=== CONT  TestUnbondedMember
+--- PASS: TestUnbondedFounderPausesOnce (66.52s)
+--- PASS: TestUnbondedMember (117.39s)
+PASS
+ok  	github.com/CreditsCommunity/bridge/relayer/internal/acceptance	117.499s

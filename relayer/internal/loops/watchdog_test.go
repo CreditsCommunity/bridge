@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -774,6 +775,80 @@ func TestFlagOffUnrelayedAlarm(t *testing.T) {
 	watch(t, e)
 	if !e.alarm(loops.AlarmFlagOffUnrelayed) || len(failures(e)) != 0 {
 		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+// longRegistry is a Registry of n relayers more, the last one of wallet last.
+type longRegistry struct {
+	contracts.Registry
+	n    int
+	last [32]byte
+}
+
+func (r longRegistry) Relayers(ctx context.Context) ([]contracts.Relayer, error) {
+	list, err := r.Registry.Relayers(ctx)
+	for i := range r.n {
+		w := [32]byte{0xee, byte(i >> 8), byte(i)}
+		if i == r.n-1 {
+			w = r.last
+		}
+		list = append(list, contracts.Relayer{ID: uint64(1000 + i), NodeWallet: w})
+	}
+	return list, err
+}
+
+// flagReads counts the readings of Token's flags; the one of off is an old off flag, all others were never set.
+type flagReads struct {
+	contracts.Token
+	off  [32]byte
+	atMs int64
+	n    *atomic.Int64
+}
+
+func (f flagReads) Flag(_ context.Context, n [32]byte, _ uint8) (contracts.Flag, error) {
+	f.n.Add(1)
+	if n == f.off {
+		return contracts.Flag{Seq: 1, AtMs: f.atMs}, nil
+	}
+	return contracts.Flag{}, nil
+}
+
+// With many relayers the check of the flags reads a few in each run and goes on from there, and what it found is said
+// in every run until it is seen settled (epoch 52126256443: it began anew each time and never came to the end).
+func TestFlagCheckGoesOnWhereItStopped(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	last := [32]byte{0xef, 1}
+	var reads atomic.Int64
+	e.L.Ten.Registry = longRegistry{e.L.Ten.Registry, 40, last}
+	f := flagReads{e.L.Ten.Token, last, c.W.NowMs(), &reads}
+	e.L.Ten.Token = f
+	c.jump(t, 25*24*time.Hour+time.Minute)
+	runs := 0
+	for ; runs < 15 && !e.alarm(loops.AlarmFlagOffUnrelayed); runs++ {
+		before := reads.Load()
+		watch(t, e)
+		if n := reads.Load() - before; n > 20 {
+			t.Fatalf("%d flags of Token read in one run", n)
+		}
+	}
+	if runs < 2 || runs == 15 {
+		t.Fatalf("said after %d runs", runs)
+	}
+	for range 12 {
+		watch(t, e)
+		if !e.alarm(loops.AlarmFlagOffUnrelayed) {
+			t.Fatal("not said in a run that read others")
+		}
+	}
+	f.off = [32]byte{}
+	e.L.Ten.Token = f
+	for range 15 {
+		watch(t, e)
+	}
+	if e.alarm(loops.AlarmFlagOffUnrelayed) {
+		t.Fatal("still said once settled")
 	}
 }
 

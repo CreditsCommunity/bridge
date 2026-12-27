@@ -170,6 +170,16 @@ type wdState struct {
 	Flagged   map[string]bool `json:"flagged,omitempty"` // channel mismatches already evidenced
 	GovNext   uint64          `json:"govNext,omitempty"` // proposals taken up
 	Gov       map[uint64]bool `json:"gov,omitempty"`     // decisions not yet applied everywhere
+	// FlagNext is where in the flags of all relayers the next run goes on; FlagsOff are the old off flags found that
+	// Registry has not received, by source and wallet.
+	FlagNext int                `json:"flagNext,omitempty"`
+	FlagsOff map[string]flagOff `json:"flagsOff,omitempty"`
+}
+
+// flagOff is an old off flag: its certificate's key and its time.
+type flagOff struct {
+	Key  string `json:"key"`
+	AtMs int64  `json:"atMs"`
 }
 
 // aged is the first sight of one suspicion: the node's head, for depth, and the node's time, for Polygon's finalized

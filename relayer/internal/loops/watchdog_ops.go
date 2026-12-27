@@ -24,6 +24,8 @@ import (
 const (
 	// flagOffAge is how old an off flag not relayed may be before its entry is near eviction at 30 days (Decision 15).
 	flagOffAge = 25 * 24 * 3_600_000
+	// flagsPerRun is how many flags one run of the watchdog reads: an off flag has 5 days left when it is first said.
+	flagsPerRun = 20
 	// appliedSlots are Registry's applications at once, and appliedFullAfter how long they are all taken before the
 	// alarm.
 	appliedSlots     = 8
@@ -638,42 +640,71 @@ func (r *wdRun) falseRecord(ctx context.Context, key string) []any {
 		"prover", base58.Encode(f.Prover[:]), "provedAt", f.ProvedAt)
 }
 
-// checkFlags: an off flag that the Registry has not received and whose entry is about to be evicted (Decision 15).
+// checkFlags: an off flag that the Registry has not received and whose entry is about to be evicted (Decision 15). A
+// run reads flagsPerRun flags and the next one goes on from there: with many relayers or a slow node the whole list
+// does not fit in a check's budget, and begun anew each time it never came to its end. What was found is said in every
+// run until its flag is read again and found settled.
 func (r *wdRun) checkFlags(ctx context.Context) ([]Failure, error) {
 	e := r.e
 	if e.Ten.Registry == nil {
 		return nil, nil
 	}
+	for _, id := range sortedKeys(r.s.FlagsOff) {
+		e.alarm(AlarmFlagOffUnrelayed, "key", r.s.FlagsOff[id].Key, "atMs", r.s.FlagsOff[id].AtMs)
+	}
 	list, err := e.Ten.Registry.Relayers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, rel := range list {
-		for _, g := range e.flagGetters() {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			v, err := g.get(ctx, rel.NodeWallet, g.reason)
-			if err != nil {
-				return nil, err
-			}
-			if v.On || v.Seq == 0 || r.h.HeadTimeMs-v.AtMs < flagOffAge {
-				continue
-			}
-			f, err := cert.NewRelayerFlag(g.source, v.Seq, rel.NodeWallet, g.reason, v.On, uint64(v.AtMs))
-			if err != nil {
-				return nil, fmt.Errorf("loops: watchdog: flag: %w", err)
-			}
-			cd, err := e.Ten.Registry.CertDone(ctx, cert.RelayerFlag, f.Key())
-			if err != nil {
-				return nil, err
-			}
-			if cd.State == "none" {
-				e.alarm(AlarmFlagOffUnrelayed, "key", f.Key(), "atMs", v.AtMs)
-			}
+	getters := e.flagGetters()
+	all := len(list) * len(getters)
+	for n := 0; n < min(all, flagsPerRun); n++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
+		if r.s.FlagNext >= all {
+			r.s.FlagNext = 0
+		}
+		rel, g := list[r.s.FlagNext/len(getters)], getters[r.s.FlagNext%len(getters)]
+		found, err := r.flagOff(ctx, rel.NodeWallet, g)
+		if err != nil {
+			return nil, err
+		}
+		r.s.FlagNext++
+		id := g.source.String() + "/" + base58.Encode(rel.NodeWallet[:])
+		if found == nil {
+			delete(r.s.FlagsOff, id)
+			continue
+		}
+		if _, said := r.s.FlagsOff[id]; !said {
+			e.alarm(AlarmFlagOffUnrelayed, "key", found.Key, "atMs", found.AtMs)
+		}
+		if r.s.FlagsOff == nil {
+			r.s.FlagsOff = map[string]flagOff{}
+		}
+		r.s.FlagsOff[id] = *found
 	}
 	return nil, nil
+}
+
+// flagOff is the flag of wallet at g when it is off, old and not received by the Registry, else nil.
+func (r *wdRun) flagOff(ctx context.Context, wallet [32]byte, g flagGetter) (*flagOff, error) {
+	v, err := g.get(ctx, wallet, g.reason)
+	if err != nil {
+		return nil, err
+	}
+	if v.On || v.Seq == 0 || r.h.HeadTimeMs-v.AtMs < flagOffAge {
+		return nil, nil
+	}
+	f, err := cert.NewRelayerFlag(g.source, v.Seq, wallet, g.reason, v.On, uint64(v.AtMs))
+	if err != nil {
+		return nil, fmt.Errorf("loops: watchdog: flag: %w", err)
+	}
+	cd, err := r.e.Ten.Registry.CertDone(ctx, cert.RelayerFlag, f.Key())
+	if err != nil || cd.State != "none" {
+		return nil, err
+	}
+	return &flagOff{Key: f.Key(), AtMs: v.AtMs}, nil
 }
 
 // checkDecisions: a Decision not applied on a target 10 days after its execution, expired at 14 (Decision 34); and

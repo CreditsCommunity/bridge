@@ -467,7 +467,10 @@ func (e *executorEngine) inspect() error {
 	// a process that ends loses its sockets: that is no violation, but nothing of it is accepted either
 	select {
 	case <-e.done:
-		return fmt.Errorf("it has exited: %s", logTail(e.log))
+		if e.cmd == nil { // closed
+			return errors.New("it has exited")
+		}
+		return fmt.Errorf("it has exited (%v): %s", e.cmd.ProcessState, logTail(e.log))
 	case <-time.After(500 * time.Millisecond):
 	}
 	e.violated = fmt.Errorf("its sockets: %w", err)

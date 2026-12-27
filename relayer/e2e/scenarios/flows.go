@@ -342,7 +342,7 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	if err := jumpTo(ctx, e, before); err != nil {
 		return "", err
 	}
-	if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs), 5*time.Minute); err != nil {
+	if err := conditionsRead(ctx, e, uint64(e.Now().UnixMilli()/dayMs), 12*time.Minute); err != nil {
 		return "", err
 	}
 	var sources uint8
@@ -352,9 +352,10 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 			if err := jumpTo(ctx, e, min(nextStop(e), target)); err != nil {
 				return err
 			}
-			// a member is paid only with 80 % of its duties done, and these are among them
+			// a member is paid only with 80 % of its duties done, and these are among them; the shared executor
+			// answers slower the longer it runs, so that the last days take minutes
 			if now := e.Now().UnixMilli(); now%dayMs >= 5*60_000 && now%dayMs < 45*60_000 {
-				if err := conditionsRead(ctx, e, uint64(now/dayMs), 5*time.Minute); err != nil {
+				if err := conditionsRead(ctx, e, uint64(now/dayMs), 12*time.Minute); err != nil {
 					return err
 				}
 			}

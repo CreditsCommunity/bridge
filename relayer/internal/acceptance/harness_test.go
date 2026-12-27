@@ -9,10 +9,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -608,16 +610,71 @@ func (p clusterPeers) Update(_ context.Context, base, kind string, nonce uint64)
 	return found(pub.GetUpdate(kind, nonce))
 }
 
-// logBuffer keeps the warnings and errors of one relayer.
+// logBuffer keeps the warnings and errors of one relayer, the last logKept bytes of them at least, and counts the bytes
+// of all of them by their message.
 type logBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu   sync.Mutex
+	b    bytes.Buffer
+	said map[string]*logCount
 }
+
+type logCount struct {
+	n, bytes int
+	first    string
+}
+
+const logKept = 16 << 20
+
+var logMessage = regexp.MustCompile(`msg=("[^"]*"|\S+)(?: step=(\S+))?`)
 
 func (b *logBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.said == nil {
+		b.said = map[string]*logCount{}
+	}
+	what := string(logMessage.Find(p))
+	c := b.said[what]
+	if c == nil {
+		c = &logCount{first: fmt.Sprintf("%.700s", p)}
+		b.said[what] = c
+	}
+	c.n++
+	c.bytes += len(p)
+	if b.b.Len() > 2*logKept {
+		rest := b.b.Bytes()[b.b.Len()-logKept:]
+		rest = bytes.Clone(rest[bytes.IndexByte(rest, '\n')+1:])
+		b.b = bytes.Buffer{}
+		b.b.Write(rest)
+	}
 	return b.b.Write(p)
+}
+
+// most is what was said with the most bytes: n messages, each with its first line.
+func (b *logBuffer) most(n int) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keys := make([]string, 0, len(b.said))
+	for k := range b.said {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(x, y string) int { return b.said[y].bytes - b.said[x].bytes })
+	var out strings.Builder
+	for _, k := range keys[:min(n, len(keys))] {
+		c := b.said[k]
+		fmt.Fprintf(&out, "%d lines, %d KB: %s\n", c.n, c.bytes>>10, c.first)
+	}
+	return out.String()
+}
+
+// total is the bytes of all that was said, kept or not.
+func (b *logBuffer) total() (n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, c := range b.said {
+		n += c.bytes
+	}
+	return n
 }
 
 // size is the memory it holds.

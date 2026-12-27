@@ -6,14 +6,12 @@
 package acceptance_test
 
 import (
-	"bytes"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,10 +36,10 @@ type life struct {
 	ledger ledger
 	churn  float64 // of the operators' acts: 1 as the seeds had them, less for a quieter life
 	*chaos
-	profiled bool // the heap profile is said once
-	day      int
-	made     map[string]int64 // when a deposit or a withdrawal was made, ms
-	late     map[string]bool
+	loud map[int]int // by relayer: how many times 50 MB its log has passed
+	day  int
+	made map[string]int64 // when a deposit or a withdrawal was made, ms
+	late map[string]bool
 	// next is the spare that applies next; joining the one whose application runs, -1 none; gone who left or was slashed.
 	next, joining int
 	gone          map[int]bool
@@ -395,11 +393,10 @@ func (l *life) sizes() string {
 	for _, x := range l.N {
 		logs += x.logs.size()
 	}
-	if m.HeapAlloc > 400<<20 && !l.profiled { // once: what holds it
-		l.profiled = true
-		var b bytes.Buffer
-		if err := pprof.Lookup("heap").WriteTo(&b, 1); err == nil {
-			l.t.Logf("heap profile\n%.60000s", b.String())
+	for i, x := range l.N { // each time one has said another 50 MB: what it says
+		if total := x.logs.total(); total>>20/50 > l.loud[i] {
+			l.loud[i] = total >> 20 / 50
+			l.t.Logf("relayer %d has said %d MB\n%s", i, total>>20, x.logs.most(5))
 		}
 	}
 	return fmt.Sprintf("heap %d MB, of it logs %d MB, %d goroutines, store %d KB, %d published files %d KB", m.HeapAlloc>>20,
@@ -683,7 +680,7 @@ func TestLife(t *testing.T) {
 	h := newChaos(t, seed, options{Options: sim.Options{Relayers: n, Founders: 3, Spares: spares}, runSpares: true,
 		genesisByHand: os.Getenv("LIFE_GENESIS") == "1"})
 	h.storm = float64(envInt("LIFE_STORM", 10)) / 1000
-	l := &life{chaos: h, made: map[string]int64{}, late: map[string]bool{}, next: n, joining: -1, gone: map[int]bool{},
+	l := &life{chaos: h, loud: map[int]int{}, made: map[string]int64{}, late: map[string]bool{}, next: n, joining: -1, gone: map[int]bool{},
 		voted: map[string]bool{}, keys: map[int]int{}, acts: map[string]int{}, refusals: map[string]int{},
 		began: time.Now()}
 	l.churn = float64(envInt("LIFE_CHURN", 100)) / 100

@@ -287,16 +287,33 @@ func (e *Env) bootstrapNetwork(ctx context.Context) error {
 			return err
 		}
 		registry := contracts.NewRegistry(e.Credits.Node, f.node, bridge, maxFee)
-		r, err := registry.Relay(ctx, cert.Signed{Fact: fact, Sigs: sigs})
-		if err == nil && (r.Delivered() || r.Final()) {
-			continue
-		}
-		// after the fifth row every applicant is qualified, and a relayer may already have activated the bootstrap
-		if state, serr := e.registryState(ctx); serr != nil || state == "Bootstrap" {
-			return fmt.Errorf("BootstrapConditions of relayer %d (%s): answer %q: %v", i+1,
+		// the founder's relayer sends from the same wallet: a row that the nodes refuse beside its call is sent again
+		var sent, over bool
+		for try := 1; !sent && !over; try++ {
+			r, err := registry.Relay(ctx, cert.Signed{Fact: fact, Sigs: sigs})
+			if sent = err == nil && (r.Delivered() || r.Final()); sent {
+				break
+			}
+			// after the fifth row every applicant is qualified, and a relayer may already have activated the bootstrap
+			state, serr := e.registryState(ctx)
+			if over = serr == nil && state != "Bootstrap"; over {
+				break
+			}
+			err = fmt.Errorf("BootstrapConditions of relayer %d (%s): answer %q: %v", i+1,
 				crypto.PubkeyToAddress(signers[0].PublicKey), r.Answer, errors.Join(err, serr))
+			if try == 3 {
+				return err
+			}
+			e.log("try %d: %v", try, err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Second):
+			}
 		}
-		break
+		if over {
+			break
+		}
 	}
 	err = e.wait(ctx, 8*time.Minute, "Registry to reach AwaitingVault", func() (bool, error) {
 		state, err := e.registryState(ctx)

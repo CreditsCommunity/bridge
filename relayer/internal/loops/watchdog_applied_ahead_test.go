@@ -18,9 +18,16 @@ type tapRegistry struct {
 	contracts.Registry
 	stale  *contracts.CopySet
 	broken bool
+	// then is run after the answer to read number at of this run
+	reads, at int
+	then      func()
 }
 
 func (x *tapRegistry) CopySet(ctx context.Context, nonce int64) (contracts.CopySet, error) {
+	x.reads++
+	if x.reads == x.at {
+		defer x.then()
+	}
 	switch {
 	case x.broken:
 		return contracts.CopySet{}, errors.New("the node does not answer")
@@ -81,7 +88,7 @@ func (c *cluster) alone(t *testing.T, e *env) (found []loops.Failure, err error)
 	reg.stale, reg.broken = nil, false
 	c.jump(t, time.Minute)
 	must(t, e.L.Refresh(ctx))
-	reg.stale, reg.broken = stale, broken
+	reg.stale, reg.broken, reg.reads = stale, broken, 0
 	return loops.RunWatchdog(ctx, e.L)
 }
 
@@ -135,28 +142,53 @@ func TestSetAheadAtTwoContracts(t *testing.T) {
 	}
 }
 
-// A rotation lands, at Registry and at the copies, between the run's reads: nothing is suspected.
+// A rotation lands, at Registry and at the copies, between the run's reads: nothing is suspected. Before a copy is
+// read, or right after Registry last answered.
 func TestRotationBetweenTheReads(t *testing.T) {
 	t.Parallel()
-	for _, at := range []string{"Token.CopySet", "Exchange.CopySet"} {
+	for _, at := range []string{"Token.CopySet", "Exchange.CopySet", "after Registry"} {
 		t.Run(at, func(t *testing.T) {
 			t.Parallel()
-			c, e, _, tp := setWorld(t)
+			c, e, reg, tp := setWorld(t)
 			done := false
-			tp.before = func(read string) {
-				if read == at && !done {
+			rotate := func() {
+				if !done {
 					done = true
 					c.relayTo(t, c.recorded(t), judgedCopies...)
 				}
 			}
+			if at == "after Registry" {
+				c.alone(t, e)
+				reg.at, reg.then = reg.reads, rotate
+			} else {
+				tp.before = func(read string) {
+					if read == at {
+						rotate()
+					}
+				}
+			}
 			found, err := c.alone(t, e)
 			if !done {
-				t.Fatal("the copy was not read")
+				t.Fatal("nothing rotated")
 			}
 			if len(setsFailure(found)) != 0 || setsOpen(err) {
 				t.Fatal(found, err)
 			}
 		})
+	}
+}
+
+// Copies alike that are not Registry's set at that nonce differ from it.
+func TestCopiesUnlikeRegistry(t *testing.T) {
+	t.Parallel()
+	c, e, _, _ := setWorld(t)
+	c.recorded(t)
+	c.relayTo(t, c.W.SignerSetFact(1, []int{0, 2, 3}, false), judgedCopies...)
+	c.alone(t, e)
+	found, _ := c.alone(t, e)
+	got := setsFailure(found)
+	if len(got) != 1 || !strings.Contains(got["sets 1"], "Registry") {
+		t.Fatal(found, got)
 	}
 }
 
@@ -259,4 +291,17 @@ func mustOld(t *testing.T, c *cluster) []cert.Member {
 		t.Fatal("no set 0")
 	}
 	return s.Members
+}
+
+// An answer of Registry with no set proves nothing against a copy past the first: the run is not complete.
+func TestRegistryShowsNoSet(t *testing.T) {
+	t.Parallel()
+	c, e, reg, _ := setWorld(t)
+	c.relayTo(t, c.recorded(t), judgedCopies...)
+	reg.stale = &contracts.CopySet{}
+	for range 3 {
+		if found, err := c.alone(t, e); len(setsFailure(found)) != 0 || !setsOpen(err) {
+			t.Fatal(found, err)
+		}
+	}
 }

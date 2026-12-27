@@ -1,6 +1,7 @@
 package loops_test
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -48,7 +49,7 @@ func honestWeeks(t *testing.T, eligible int) {
 		weeks, unpaid, replaced, setChange = 10, 3, 4, 6
 		awayFrom, awayTo                   = 2, 6
 	)
-	founders := max(3, eligible)
+	founders := max(4, eligible)
 	c := newClusterOf(t, sim.Options{Relayers: founders, Founders: founders, Spares: 1})
 	donors(c)
 	advanceTo(t, c.W, 0, time.Minute)
@@ -122,18 +123,23 @@ func honestWeeks(t *testing.T, eligible int) {
 			}
 		}
 		if ep == setChange {
-			stay := []int{}
-			for i := range founders - 1 {
-				stay = append(stay, i)
+			// the last member rotates its key: Registry records set 1, and the copies take it
+			c.rotate(t, founders-1, newKey(t))
+			rec, ok, err := c.W.Registry(0).SignerSetRecord(ctx, -1)
+			must(t, err)
+			if !ok || rec.Nonce != 1 {
+				t.Fatalf("%+v", rec)
 			}
-			set := c.W.Sign(c.W.SignerSetFact(1, append(stay, founders), false), signers...)
+			f, err := cert.NewSignerSet(rec.Nonce, rec.Members, rec.FreezeFounders)
+			must(t, err)
+			set := c.W.Sign(f, signers...)
 			for _, target := range []cert.Target{cert.TargetToken, cert.TargetExchange, cert.TargetMint, cert.TargetRewards} {
-				if x := c.W.Ten(0).Target(target); x != nil {
-					if _, err := x.Relay(ctx, set); err != nil {
-						t.Fatal(target, err, c.W.LastRefusal())
-					}
+				if _, err := c.W.Ten(0).Target(target).Relay(ctx, set); err != nil {
+					t.Fatal(target, err, c.W.LastRefusal())
 				}
 			}
+			// its old key signs no longer
+			signers = slices.DeleteFunc(signers, func(i int) bool { return i == founders-1 })
 		}
 		view()
 		// last week's order and credit arrive, this week's stay on their way through the first look

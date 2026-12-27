@@ -365,12 +365,33 @@ func (r *wdRun) seenAgain(first int64) (int64, bool) {
 	return first, r.h.Head-first >= r.e.Cfg.Credits.Confirmations
 }
 
-// comparedSets says which copies hold other members than one another at the same nonce; nil when none.
+// copyMembers is a copy's set: its members whole, in one order.
+type copyMembers struct {
+	of      cert.Target
+	nonce   uint64
+	members string
+}
+
+func membersOf(t cert.Target, set contracts.CopySet) copyMembers {
+	rows := make([]string, len(set.Members))
+	for i, m := range set.Members {
+		rows[i] = fmt.Sprintf("%x:%x:%x", m.Signer, m.NodeWallet, m.EvmWallet)
+	}
+	slices.Sort(rows)
+	// compared whole: a shortened hash could be made to match by whoever chooses a key in both sets
+	return copyMembers{t, set.Nonce, strings.Join(rows, ",")}
+}
+
+func (c copyMembers) hash() string { return fmt.Sprintf("%x", crypto.Keccak256([]byte(c.members))) }
+
+// comparedSets says which copies hold other members than one another at the same nonce, and which hold a nonce that
+// Registry, the source of the sets, has not made; nil when none. Registry is read after every copy, and anew, so that
+// a rotation between the reads leaves a copy behind it and never ahead.
 func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
 	var errs []error
-	held := map[uint64]map[string][]string{} // by nonce, by members, the contracts
+	var copies []copyMembers
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
-		if r.e.Ten.Target(t) == nil {
+		if t == cert.TargetRegistry || r.e.Ten.Target(t) == nil {
 			continue
 		}
 		set, err := r.copySet(ctx, t)
@@ -378,35 +399,52 @@ func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
 			errs = append(errs, fmt.Errorf("sets: %s: %w", t, err))
 			continue
 		}
-		if len(set.Members) == 0 {
-			continue
+		if len(set.Members) > 0 {
+			copies = append(copies, membersOf(t, set))
 		}
-		rows := make([]string, len(set.Members))
-		for i, m := range set.Members {
-			rows[i] = fmt.Sprintf("%x:%x:%x", m.Signer, m.NodeWallet, m.EvmWallet)
-		}
-		slices.Sort(rows)
-		// compared whole: a shortened hash could be made to match by whoever chooses a key in both sets
-		key := strings.Join(rows, ",")
-		if held[set.Nonce] == nil {
-			held[set.Nonce] = map[string][]string{}
-		}
-		held[set.Nonce][key] = append(held[set.Nonce][key], t.String())
 	}
-	var out map[string]string
+	out := map[string]string{}
+	if x := r.e.Ten.Target(cert.TargetRegistry); x != nil {
+		set, err := x.CopySet(ctx, -1)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("sets: %s: %w", cert.TargetRegistry, err))
+		case len(set.Members) == 0:
+			// no set to compare with: nothing to say of copies before the first one, and no proof against one after
+			if slices.ContainsFunc(copies, func(c copyMembers) bool { return c.nonce > 0 }) {
+				errs = append(errs, fmt.Errorf("%w: sets: %s shows no set", errNotYet, cert.TargetRegistry))
+			}
+		default:
+			for _, c := range copies {
+				if c.nonce > set.Nonce {
+					out["sets ahead "+c.of.String()] = fmt.Sprintf("nonce %d, Registry's %d: members %s", c.nonce,
+						set.Nonce, c.hash())
+				}
+			}
+			copies = append(copies, membersOf(cert.TargetRegistry, set))
+			slices.SortStableFunc(copies, func(a, b copyMembers) int { return int(a.of) - int(b.of) })
+		}
+	}
+	held := map[uint64]map[string][]string{} // by nonce, by members, the contracts
+	for _, c := range copies {
+		if held[c.nonce] == nil {
+			held[c.nonce] = map[string][]string{}
+		}
+		held[c.nonce][c.members] = append(held[c.nonce][c.members], c.of.String())
+	}
 	for _, nonce := range sortedKeys(held) {
 		if len(held[nonce]) < 2 {
 			continue
 		}
 		var parts []string
 		for members, who := range held[nonce] {
-			parts = append(parts, fmt.Sprintf("%x at %s", crypto.Keccak256([]byte(members)), strings.Join(who, ",")))
+			parts = append(parts, fmt.Sprintf("%s at %s", copyMembers{members: members}.hash(), strings.Join(who, ",")))
 		}
 		slices.Sort(parts)
-		if out == nil {
-			out = map[string]string{}
-		}
 		out["sets "+dec(nonce)] = "members differ: " + strings.Join(parts, "; ")
+	}
+	if len(out) == 0 {
+		out = nil
 	}
 	return out, errors.Join(errs...)
 }

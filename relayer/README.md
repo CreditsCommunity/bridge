@@ -1092,7 +1092,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   confirmation depth are dropped.
 - `applied-differs` (critical) is that a target applied what its source never issued: an order of Token another than
   Mint's (another recipient or amount), a credit of Exchange another than Token's, a `Payout` part Rewards never
-  issued, or a copy of the signer set with other members than the others at the same nonce. On `mintOrders`,
+  issued, a copy of the signer set with other members than the others at the same nonce, or one at a nonce above
+  Registry's (Registry makes every set and is read after the copies; unreadable, the run is not complete; a copy behind
+  it is `copy-lag`). On `mintOrders`,
   `credits` and `payouts` the source's end of the channel (spec 7.11), less the records on their way, must be the
   target's. The target's end is read first; with equal counts that is all, else the applied ids and the records on
   their way are read too, and counts that do not add up are read again, three times, after which the run is not
@@ -1114,7 +1116,8 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   Ids that can no longer be compared (more than 256 applied between two runs, a new relayer, a source record kept
   nowhere) raise `applied-unverified` once; the sums still count them, though not a false pair made to keep them. The difference stays for good, so the operator can
   accept it (`accept-incident applied-differs <number>`): exactly that difference and those ids, anything more fails
-  again. Copies with other members cannot be accepted.
+  again. Copies with other members, or ahead of Registry, cannot be accepted: they end
+  with a reading of every copy and of Registry that shows no difference.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.
@@ -1644,7 +1647,7 @@ chain yourself first.
 | Check | Can be accepted |
 |---|---|
 | `burn-record-differs`, `mint-hash`, `fabricated-slash` | yes |
-| `applied-differs` (the number is the channel: 1 `mintOrders`, 2 `credits`, 3 `payouts`) | once at depth; not while only suspected. A difference of the copies' signer sets: no |
+| `applied-differs` (the number is the channel: 1 `mintOrders`, 2 `credits`, 3 `payouts`) | once at depth; not while only suspected. A difference of the copies' signer sets, or a copy ahead of Registry: no |
 | `payouts-unverified` (number 1: payout parts never seen and set aside) | yes; it only silences the alarm |
 | `debit-record-differs` (the number is the first debit of a range) | once the range is at depth; not while it is only suspected, or compared again after a replaced block |
 | `unknown-claim` (a claim the vault took without its record) | only once it is paid, and only while `i1` passes (the loss is covered again) |

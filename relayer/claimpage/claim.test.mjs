@@ -359,7 +359,7 @@ const vaultIface = () => new ethers.Interface(VAULT_ABI);
 function fakeWallet(over = {}) {
   const s = { chain: '0x13882', signers: set(a, b, c), threshold: 2n, migrationTime: 0n, claimed: false, now: NOW,
     revert: null, paused: false, pauseNonce: 0n, refusePause: null, simulated: [], sent: [], calls: [],
-    queue: [], pays: 1n, queueReads: [], receipt: null, ...over };
+    queue: [], pays: 1n, queueReads: [], receipt: null, gas: null, estimated: [], ...over };
   const iface = vaultIface();
   s.request = async ({ method, params }) => {
     s.calls.push(method);
@@ -367,6 +367,11 @@ function fakeWallet(over = {}) {
     if (method === 'eth_getCode') return '0x60';
     if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + s.now.toString(16) };
     if (method === 'eth_requestAccounts') return [d.address];
+    if (method === 'eth_estimateGas') {
+      if (s.gas === null) throw new Error('no estimate');
+      s.estimated.push(params[0]);
+      return s.gas;
+    }
     if (method === 'eth_sendTransaction') { s.sent.push(params[0]); return '0x' + 'ab'.repeat(32); }
     if (method === 'eth_getTransactionReceipt') return s.receipt;
     assert.equal(method, 'eth_call');
@@ -537,6 +542,15 @@ test('the claim is simulated first and sends exactly what was shown', async () =
   assert.deepEqual(wallet.sent, [{ from: d.address, to: config.vault,
     data: encodeClaimCall(loaded.claim, loaded.sigs) }]);
   assert.ok(wallet.calls.lastIndexOf('eth_call') < wallet.calls.indexOf('eth_sendTransaction'));
+});
+
+test('a claim is sent with more gas than the estimate, since the vault may change before it lands', async () => {
+  const loaded = await load(fakeWallet(), await web());
+  const wallet = fakeWallet({ gas: '0x' + (200_000).toString(16) });
+  await sendClaim({ config, loaded, request: wallet.request });
+  const tx = { from: d.address, to: config.vault, data: encodeClaimCall(loaded.claim, loaded.sigs) };
+  assert.deepEqual(wallet.estimated, [tx]);
+  assert.deepEqual(wallet.sent, [{ ...tx, gas: '0x' + (270_000).toString(16) }]);
 });
 
 test('nothing is sent when the simulation fails, the id is claimed or the network changed', async () => {

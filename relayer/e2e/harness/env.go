@@ -73,6 +73,7 @@ type Env struct {
 	Facts map[string]any
 	// SeenApplied holds what a suite has seen a contract answer applied (target, type and key).
 	SeenApplied map[string]bool
+	suite       string   // what it was set up for
 	net         *network // the network mode (network.go)
 
 	opts      options
@@ -232,7 +233,7 @@ func Setup(ctx context.Context, work, mode string, relayers int, suite string) (
 		return nil, err
 	}
 	e := &Env{Work: work, Mode: mode, Nodes: 1, Relayers: make([]*Proc, relayers), opts: opts,
-		contracts: map[string]string{}, Facts: map[string]any{}}
+		contracts: map[string]string{}, Facts: map[string]any{}, suite: suite}
 	for _, d := range []string{"", "logs", "conf", "node-data", "replay"} {
 		if err := os.MkdirAll(filepath.Join(work, d), 0o755); err != nil {
 			return e, err
@@ -609,7 +610,7 @@ func (e *Env) enrol(ctx context.Context, i int, f *founder, me string) error {
 	}
 	f.spec = configSpec{Dir: f.dir, NodeAPI: e.nodeAPI(i), NodeDataDir: filepath.Join(e.Work, "node-data"),
 		NodeUser: me, SameUser: f.user == "", RPC: e.rpcURLs, Listen: fmt.Sprintf("127.0.0.1:%d", port),
-		PolygonWallet: f.evmWallet().Hex()}
+		PolygonWallet: f.evmWallet().Hex(), CopyLagPause: copyLagPause(e.suite)}
 	f.spec.Vault, f.spec.VaultBlock = e.vaultHex(), e.deployAt
 	if i < len(e.Relayers) {
 		for _, x := range e.founders[:len(e.Relayers)] {

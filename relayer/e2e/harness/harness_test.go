@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 )
@@ -14,13 +15,14 @@ func TestRelayerConfigIsValid(t *testing.T) {
 	spec := configSpec{Dir: "/tmp/e2e/r1", NodeAPI: "127.0.0.1:9090", NodeDataDir: "/tmp/e2e/node-data", NodeUser: "node",
 		RPC: []string{"http://127.0.0.1:1001", "http://127.0.0.1:1002"}, Listen: "127.0.0.1:8501",
 		PolygonWallet: "0x1111111111111111111111111111111111111111",
-		Contracts:     config.ContractsCfg{Registry: key32(1), Bonds: key32(2)}, SameUser: true}
+		Contracts:     config.ContractsCfg{Registry: key32(1), Bonds: key32(2)}, SameUser: true,
+		CopyLagPause: copyLagPause("flows")}
 	full := spec
 	full.Contracts = config.ContractsCfg{Registry: key32(1), Bonds: key32(2), Token: key32(3), Mint: key32(4),
 		Custody: key32(5), Exchange: key32(6), Attest: key32(7), Tally: key32(8), Rewards: key32(9), Gov: key32(10)}
 	full.Vault, full.VaultBlock = "0x2222222222222222222222222222222222222222", 7
 	full.Jar, full.JDK = "/tmp/e2e/replay/contract-executor.jar", "/opt/jdk"
-	full.ReplayPort = 9301
+	full.ReplayPort, full.CopyLagPause = 9301, copyLagPause("stress-attack")
 	full.Classes = map[string]string{}
 	for _, name := range config.Replayed {
 		full.Classes[name] = strings.Repeat("ab", 32)
@@ -40,6 +42,10 @@ func TestRelayerConfigIsValid(t *testing.T) {
 		if c.Publish.PublicURL != "https://127.0.0.1:8501" || !c.Relayer.AllowHTTPPeers || !c.Keys.InsecureSameUser ||
 			c.Relayer.FullNodeMinAge != 50 {
 			t.Fatal(name, c.Publish.PublicURL, c.Relayer, c.Keys)
+		}
+		if want := map[string]time.Duration{"first wave": 6 * time.Minute, "ten contracts": 30 * time.Minute}[name]; c.
+			Relayer.CopyLagPause.Duration != want {
+			t.Fatal(name, c.Relayer.CopyLagPause)
 		}
 	}
 }

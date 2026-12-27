@@ -18,6 +18,16 @@ import (
 // key32 is a base58 contract key made of the byte n, for configurations that reach no node.
 func key32(n byte) string { return base58.Encode(bytes.Repeat([]byte{n}, 32)) }
 
+// copyLagPause is how long a copy of the signer set may stay behind before the relayers pause: a day by default, 6
+// minutes in the suites that wait for that pause. In the stress suites seven relayers and their executors share one
+// machine, a new set takes longer than that to the vault, and they paused rightly (stress-attack 52126219692).
+func copyLagPause(suite string) string {
+	if strings.Contains(suite, "stress") {
+		return "30m"
+	}
+	return "6m"
+}
+
 // configSpec is what the configuration of one relayer of a test differs in.
 type configSpec struct {
 	Dir           string // of the relayer: keys/, db/, public/, control/, tls/
@@ -25,6 +35,7 @@ type configSpec struct {
 	NodeDataDir   string
 	NodeUser      string
 	SameUser      bool // no user of its own for the relayer: insecure_same_user
+	CopyLagPause  string
 	RPC           []string
 	Listen        string // of the published files, https
 	PolygonWallet string
@@ -101,7 +112,7 @@ func (s configSpec) toml() string {
 	line("update_delay_max = %q", "5s")
 	line("post_after = %q", "1m")
 	line("copy_lag_alarm = %q", "2m")
-	line("copy_lag_pause = %q", "6m")
+	line("copy_lag_pause = %q", s.CopyLagPause)
 	line("relay_lag_alarm = %q", "2m")
 	line("[control]")
 	line("socket = %q", path("control", "ctl.sock"))

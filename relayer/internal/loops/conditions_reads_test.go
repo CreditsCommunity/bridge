@@ -75,6 +75,11 @@ func newDayRun(t *testing.T, n int) *dayRun {
 	c := newCluster(t, 3)
 	c.atDayTime(t, 10*time.Minute)
 	e := c.Envs[0]
+	for range 40 { // past the proof depth of the block the long advance left uncertain
+		c.W.AdvanceCreditsBlocks(5)
+		_, err := e.L.Watch.Update(ctx)
+		must(t, err)
+	}
 	clk := &runClock{Clock: e.L.Clock}
 	a := &dayAttest{attestAPI: e.L.Ten.Attest, n: n, clk: clk}
 	e.L.Clock, e.L.Ten.Attest = clk, a
@@ -139,7 +144,7 @@ func TestConditionsDayGoesOnAfterACutRead(t *testing.T) {
 // Sixty-four members take several runs, each paid once, and no read starts without room for it.
 func TestConditionsDayOfManyMembersOverSeveralRuns(t *testing.T) {
 	t.Parallel()
-	for _, each := range []time.Duration{2 * time.Second, 7 * time.Second, 25 * time.Second} {
+	for _, each := range []time.Duration{2 * time.Second, 8 * time.Second, 25 * time.Second} {
 		r := newDayRun(t, 64)
 		r.a.each = each
 		runs := 0
@@ -244,7 +249,11 @@ func TestConditionsDayReadBeforeAnUncertainBlockIsNotSigned(t *testing.T) {
 	for len(r.a.calls) < 7 {
 		r.run(t)
 	}
-	r.c.W.AdvanceCreditsBlocks(12)
+	for range 40 { // past the proof depth of that block: the last reading alone could be signed
+		r.c.W.AdvanceCreditsBlocks(5)
+		_, err := r.e.L.Watch.Update(ctx)
+		must(t, err)
+	}
 	r.e.refresh(t)
 	r.e.L.Health.LastUncertain = uncertain
 	before := len(r.a.calls)

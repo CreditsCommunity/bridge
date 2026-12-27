@@ -935,7 +935,10 @@ read are enough.
 | Flag 1 off | nothing more: Rewards also spares wallets below 50 % (logged) | |
 | `VoteOutcome` | `getApplication` shows the same decision; the thirds rule while the relayer votes are shown | budget spent, failed read |
 
-`getConditions` and `getApplication` cost a call: at most once a day per subject. `FlagStep` reads Mint's records on
+`getConditions` and `getApplication` cost a call: once a day per subject, and again, after a wait that doubles from 1 to
+30 minutes, only when a transient error stopped it (at most 8 failures a day); the same holds for `updateStatus` and
+`activate`. The conditions of a `ConditionsDay` are read over as many runs of `AdmissionStep` as they take, each
+relayer's once (spec 5.8). `FlagStep` reads Mint's records on
 both sides of its watermark (512 ids) every cycle.
 ## Vault views and digests
 

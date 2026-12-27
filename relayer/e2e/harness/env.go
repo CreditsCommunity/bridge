@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -193,13 +194,25 @@ func (e *Env) wait(ctx context.Context, timeout time.Duration, what string, cond
 	return err
 }
 
+// The ports the harness gives out lie below 32768, where Linux takes the ports of outgoing connections from: one of
+// those would else be on a port between its choice here and the listening of the process it is for.
+const firstPort, lastPort = 20000, 32000
+
+var lastGiven atomic.Int64
+
+// freePort is a port nobody listens on, never given before by this process.
 func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	const n = lastPort - firstPort
+	lastGiven.CompareAndSwap(0, int64(os.Getpid()*97%n)+1)
+	for range n {
+		port := firstPort + int(lastGiven.Add(1)%n)
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		return port, l.Close()
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	return 0, fmt.Errorf("no free port from %d to %d", firstPort, lastPort)
 }
 
 // Setup makes a bridge up to its genesis, with relayers founders, all running. suite names what it is set up for. On

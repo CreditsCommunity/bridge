@@ -18,6 +18,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
@@ -59,11 +60,39 @@ const (
 	unfoundedMs   = 30 * dayMillis
 )
 
+// A paid read or call that a transient error stopped is made again after a wait, which doubles from retryFirstMs up
+// to retryMaxMs, until triesPerDay of them have failed in a day (spec 7.3).
+const (
+	triesPerDay  = 8
+	retryFirstMs = int64(60_000)
+	retryMaxMs   = 30 * retryFirstMs
+	// readRoom is the least time left for which a paid read is started after the first of a run.
+	readRoom = 5 * time.Second
+)
+
+// failedTries are the failures of a day of a paid read or call that may be made again.
+type failedTries struct {
+	Day         uint64
+	N           int
+	NotBeforeMs int64
+}
+
+// dayReads is what has been read of the conditions of the relayers a ConditionsDay lists, over the runs it takes.
+type dayReads struct {
+	Day uint64
+	IDs []uint64
+	// From is the node's head after the first read: an uncertain block since makes all of them stale.
+	From   int64
+	States []contracts.ConditionsState // of the first IDs
+}
+
 // pendingFact is a fact read at the head, with the node's head after that reading.
 type pendingFact struct {
 	Type            cert.Type
 	Fields, Payload string
 	Head            int64
+	// From is the head after the first of the reads behind it, where there are several.
+	From int64 `json:",omitempty"`
 	// Paid is the subject of the paid read behind it, freed when the reading is dropped.
 	Paid string `json:",omitempty"`
 }
@@ -108,8 +137,11 @@ type seenOn struct {
 type factBook struct {
 	Pending map[string]pendingFact `json:",omitempty"`
 	// Tried is the day a paid read or call was last made for a subject.
-	Tried    map[string]uint64   `json:",omitempty"`
-	Episodes map[uint64]*episode `json:",omitempty"`
+	Tried map[string]uint64 `json:",omitempty"`
+	// Failed are the subjects whose read or call a transient error stopped, and that are not given up.
+	Failed   map[string]failedTries `json:",omitempty"`
+	Reads    *dayReads              `json:",omitempty"`
+	Episodes map[uint64]*episode    `json:",omitempty"`
 	// Ons are Token's flags seen on, by node wallet (base58).
 	Ons map[string]seenOn `json:",omitempty"`
 	// Marks are the orphan marks seen, by "mintId:nodeWallet" (both bounds 0 once older than 8 days); complete passes
@@ -146,6 +178,9 @@ func (e *Env) book(name string) (*factBook, error) {
 	if b.Tried == nil {
 		b.Tried = map[string]uint64{}
 	}
+	if b.Failed == nil {
+		b.Failed = map[string]failedTries{}
+	}
 	if b.Episodes == nil {
 		b.Episodes = map[uint64]*episode{}
 	}
@@ -161,6 +196,7 @@ func (e *Env) book(name string) (*factBook, error) {
 func (e *Env) saveBook(b *factBook) error {
 	today := uint64(e.View.NowMs / dayMillis)
 	maps.DeleteFunc(b.Tried, func(_ string, day uint64) bool { return day+1 < today })
+	maps.DeleteFunc(b.Failed, func(_ string, f failedTries) bool { return f.Day+1 < today })
 	raw, err := json.Marshal(b)
 	if err == nil {
 		err = e.Store.PutReport(b.name, raw)
@@ -171,13 +207,40 @@ func (e *Env) saveBook(b *factBook) error {
 	return nil
 }
 
-// tried reports that the paid read or call of subject was made today; try marks it.
+// tried reports that the paid read or call of subject is not to be made now: it was made today, which try marks, or
+// it failed and its wait is not over.
 func (e *Env) tried(b *factBook, subject string) bool {
+	today := uint64(e.View.NowMs / dayMillis)
 	day, ok := b.Tried[subject]
-	return ok && day == uint64(e.View.NowMs/dayMillis)
+	f := b.Failed[subject]
+	return ok && day == today || f.Day == today && e.View.NowMs < f.NotBeforeMs
 }
 
 func (e *Env) try(b *factBook, subject string) { b.Tried[subject] = uint64(e.View.NowMs / dayMillis) }
+
+// transient says that err tells nothing of what was asked: the node did not answer in time, or not at all. A
+// malformed answer is not: asking again would give it again.
+func transient(err error) bool {
+	return !errors.Is(err, contracts.ErrAnswer) && (outcomeUnknown(err) || errors.Is(err, credits.ErrUnreachable) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+}
+
+// failed records that the paid read or call of subject ended in err: after a transient one it is made again later, up
+// to triesPerDay a day; after any other, and after the last, subject is given up for the day.
+func (e *Env) failed(b *factBook, subject string, err error) {
+	today := uint64(e.View.NowMs / dayMillis)
+	f := b.Failed[subject]
+	if f.Day != today {
+		f = failedTries{Day: today}
+	}
+	f.N++
+	delete(b.Tried, subject)
+	if !transient(err) || f.N >= triesPerDay {
+		e.try(b, subject)
+	}
+	f.NotBeforeMs = e.View.NowMs + min(retryFirstMs<<min(f.N-1, 10), retryMaxMs)
+	b.Failed[subject] = f
+}
 
 func sortedKeys[K cmp.Ordered, V any](m map[K]V) []K {
 	out := make([]K, 0, len(m))
@@ -229,7 +292,7 @@ func (e *Env) signDue(ctx context.Context, b *factBook) error {
 	var errs []error
 	for _, k := range sortedKeys(b.Pending) {
 		p := b.Pending[k]
-		if p.Head <= e.Health.LastUncertain {
+		if p.Head <= e.Health.LastUncertain || p.From != 0 && p.From <= e.Health.LastUncertain {
 			delete(b.Pending, k)
 			delete(b.Tried, p.Paid)
 			continue
@@ -793,10 +856,11 @@ func (e *Env) conditionsVerdict(ctx context.Context, b *factBook, w *knownWallet
 	if errors.Is(err, contracts.ErrTimedBudget) {
 		return notAtHand, "getConditions: the daily budget", ""
 	}
-	e.try(b, subject)
 	if err != nil {
+		e.failed(b, subject, err)
 		return notAtHand, "getConditions: " + err.Error(), ""
 	}
+	e.try(b, subject)
 	if c.NodeWallet != node {
 		return notAtHand, "the conditions of this wallet", ""
 	}
@@ -941,11 +1005,14 @@ func (e *Env) updateStatuses(ctx context.Context, w *knownWallets) error {
 		}
 		if _, err := e.Ten.Registry.UpdateStatus(ctx, r.ID); err != nil {
 			e.log().Warn("updateStatus not made", "relayerId", r.ID, "error", err)
-			if notSent(err) {
+			switch {
+			case notSent(err):
 				delete(b.Tried, subject) // nothing left: again at the next cycle
-				if err := e.saveBook(b); err != nil {
-					return err
-				}
+			case transient(err):
+				e.failed(b, subject, err) // the record says then whether it is still wanted
+			}
+			if err := e.saveBook(b); err != nil {
+				return err
 			}
 		}
 	}
@@ -1051,8 +1118,8 @@ func AdmissionStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	day := uint64(e.View.NowMs/dayMillis) - 1
-	if err := e.conditionsDay(ctx, b, day); err != nil {
+	start, day := e.Clock.Now(), uint64(e.View.NowMs/dayMillis)-1
+	if err := e.conditionsDay(ctx, b, day, start); err != nil {
 		e.unreadable(err, "conditionsDay", day)
 	}
 	for _, r := range relayers {
@@ -1104,9 +1171,13 @@ func (e *Env) dayIDs(ctx context.Context, day uint64) (f cert.Fact, ids []uint64
 }
 
 // conditionsDay reads the conditions of each listed relayer, a paid read, and keeps the fact when all four of each
-// are true.
-func (e *Env) conditionsDay(ctx context.Context, b *factBook, day uint64) error {
+// are true. What a run has no time to read, or could not, a later one reads: nothing is read twice, and a read is
+// started only with room for it in the run that began at start.
+func (e *Env) conditionsDay(ctx context.Context, b *factBook, day uint64, start time.Time) error {
 	subject := "conditionsDay/" + strconv.FormatUint(day, 10)
+	if b.Reads != nil && b.Reads.Day != day {
+		b.Reads = nil
+	}
 	if e.Ten.Attest == nil || e.tried(b, subject) {
 		return nil
 	}
@@ -1121,26 +1192,52 @@ func (e *Env) conditionsDay(ctx context.Context, b *factBook, day uint64) error 
 	if known, err := e.known(b, f); err != nil || known {
 		return err
 	}
-	var states []contracts.ConditionsState
-	for _, id := range ids {
-		c, err := e.Ten.Attest.Conditions(ctx, id)
+	r := b.Reads
+	if r == nil || !slices.Equal(r.IDs, ids) || len(r.States) > 0 && r.From <= e.Health.LastUncertain {
+		r = &dayReads{Day: day, IDs: ids}
+		b.Reads = r
+	}
+	longest, asked := readRoom, false
+	for len(r.States) < len(ids) {
+		before := e.Clock.Now()
+		if asked && before.Sub(start)+longest > stepBudget {
+			return nil // the next run goes on
+		}
+		c, err := e.Ten.Attest.Conditions(ctx, ids[len(r.States)])
+		asked, longest = true, max(longest, e.Clock.Now().Sub(before))
 		if errors.Is(err, contracts.ErrTimedBudget) {
 			e.missing("getConditions: the daily budget", "conditionsDay", day)
 			return nil // read again when the budget allows
 		}
 		if err != nil {
-			e.try(b, subject)
+			e.failed(b, subject, err)
 			e.missing("getConditions: "+err.Error(), "conditionsDay", day)
-			return nil
+			return e.saveBook(b)
 		}
-		states = append(states, c)
+		if len(r.States) == 0 {
+			// dated as a pending fact is, by the head after the reading
+			info, err := e.Chain.Sync(ctx)
+			if err != nil {
+				return fmt.Errorf("loops: %w", err)
+			}
+			r.From = info.LastBlock
+		}
+		r.States = append(r.States, c)
+		if err := e.saveBook(b); err != nil { // paid for: not to be read again
+			return err
+		}
 	}
 	e.try(b, subject)
-	if !slices.Equal(ConditionsDayIDs(states, day), ids) {
+	b.Reads = nil
+	if !slices.Equal(ConditionsDayIDs(r.States, day), ids) {
 		e.alarm(AlarmConditionsDiffer, "day", day)
 		return nil
 	}
 	b.observe(f, subject)
+	if p, ok := b.Pending[pendingKey(f.Type, f.Key())]; ok {
+		p.From = r.From
+		b.Pending[pendingKey(f.Type, f.Key())] = p
+	}
 	return nil
 }
 
@@ -1165,8 +1262,13 @@ func (e *Env) outcome(ctx context.Context, b *factBook, r contracts.Relayer) err
 		e.missing("getApplication: the daily budget", "relayerId", r.ID)
 		return nil
 	}
+	if err != nil {
+		e.failed(b, subject, err)
+		e.missing("getApplication", "relayerId", r.ID, "error", err)
+		return nil
+	}
 	e.try(b, subject)
-	if err != nil || !found {
+	if !found {
 		e.missing("getApplication", "relayerId", r.ID, "error", err)
 		return nil
 	}
@@ -1220,6 +1322,10 @@ func (e *Env) activate(ctx context.Context, b *factBook, r contracts.Relayer, ye
 		defer cancel()
 		if _, err := e.Ten.Registry.Activate(ctx, r.ID); err != nil {
 			e.log().Warn("activate not made", "relayerId", r.ID, "error", err)
+			if transient(err) {
+				e.failed(b, subject, err) // Registry says then whether it is still wanted
+				return e.saveBook(b)
+			}
 		}
 		return nil
 	}

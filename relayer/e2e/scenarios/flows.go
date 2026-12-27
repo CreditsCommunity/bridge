@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -122,23 +123,38 @@ func twoDays(ctx context.Context, e *harness.Env) (string, error) {
 	return "two midnights lived: a day's conditions and a day's band applied", nil
 }
 
-// conditionsRead waits until every relayer has attested the conditions of day, at most within; without a majority of
-// them it is an error. They are read in the first hour of the day only, in the slow loop, and the cycles that Live
-// waits for are those of the guard: the clock must not leave the hour before.
+// conditionsRead waits until every relayer has attested the conditions of day (sentBy). They are read in the first hour
+// of the day only: the clock must not leave it before.
 func conditionsRead(ctx context.Context, e *harness.Env, day uint64, within time.Duration) error {
+	return sentBy(ctx, e, within, fmt.Sprintf("the conditions of day %d to be attested", day), e.Contracts.Attest, "attest",
+		day, func(r credits.ContractTx) bool {
+			return len(r.Params) > 1 && r.Params[1].VString != nil && *r.Params[1].VString == "conditions"
+		})
+}
+
+// digestsSent waits until every relayer has sent its digest of hour (sentBy). Tally takes one until the next hour ends.
+func digestsSent(ctx context.Context, e *harness.Env, hour uint64, within time.Duration) error {
+	return sentBy(ctx, e, within, fmt.Sprintf("the digests of hour %d to be sent", hour), e.Contracts.Tally, "submitDigest",
+		hour, func(credits.ContractTx) bool { return true })
+}
+
+// sentBy waits until contract has taken a call of method for period from every relayer, at most within; without a
+// majority of them it is an error. What a relayer sends once a period is made in the slow loop, and the cycles that
+// Live waits for are those of the guard.
+func sentBy(ctx context.Context, e *harness.Env, within time.Duration, what, contract, method string, period uint64,
+	is func(credits.ContractTx) bool) error {
 	var by map[[32]byte]bool
-	err := e.Wait(ctx, within, fmt.Sprintf("the conditions of day %d to be attested", day), func() (bool, error) {
-		rows, err := contractRows(ctx, e, e.Contracts.Attest)
+	err := e.Wait(ctx, within, what, func() (bool, error) {
+		rows, err := contractRows(ctx, e, contract)
 		if err != nil {
 			return false, err
 		}
 		by = map[[32]byte]bool{}
 		for _, r := range rows {
-			if r.Method != "attest" || !r.Succeeded() || len(r.Params) < 2 || r.Params[1].VString == nil ||
-				*r.Params[1].VString != "conditions" || r.Params[0].VLong == nil || *r.Params[0].VLong != int64(day) {
-				continue
+			if r.Method == method && r.Succeeded() && len(r.Params) > 0 && r.Params[0].VLong != nil &&
+				*r.Params[0].VLong == int64(period) && is(r) {
+				by[r.Source] = true
 			}
-			by[r.Source] = true
 		}
 		return len(by) >= len(e.Relayers), fmt.Errorf("%d of %d relayers", len(by), len(e.Relayers))
 	})

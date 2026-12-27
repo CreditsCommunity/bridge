@@ -724,6 +724,9 @@ func (f *faulty) divergentDigest(ctx context.Context) (string, error) {
 		if err := f.e.Live(ctx, time.Hour, time.Hour, 0); err != nil {
 			return "", err
 		}
+		if err := digestsSent(ctx, f.e, uint64(f.e.Now().UnixMilli()/3_600_000)-1, 4*time.Minute); err != nil {
+			return "", err
+		}
 		r, err := record(ctx, f.e, 3)
 		if err != nil {
 			return "", err

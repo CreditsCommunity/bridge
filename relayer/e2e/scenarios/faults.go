@@ -727,6 +727,20 @@ func (f *faulty) divergentDigest(ctx context.Context) (string, error) {
 		if err := digestsSent(ctx, f.e, uint64(f.e.Now().UnixMilli()/3_600_000)-1, 4*time.Minute); err != nil {
 			return "", err
 		}
+		// from the third mark on the flag takes signatures, and a jump of the clock ends the verdict they need: the clock
+		// stands for a while before the next hour
+		if hours >= 3 {
+			err := f.e.Wait(ctx, 4*time.Minute, "R4 to be flagged", func() (bool, error) {
+				r, err := record(ctx, f.e, 3)
+				return r.InactiveReasons != 0, err
+			})
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if err != nil {
+				f.e.Logf("after %d hours: %v", hours+1, err)
+			}
+		}
 		r, err := record(ctx, f.e, 3)
 		if err != nil {
 			return "", err

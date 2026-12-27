@@ -1092,9 +1092,10 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   confirmation depth are dropped.
 - `applied-differs` (critical) is that a target applied what its source never issued: an order of Token another than
   Mint's (another recipient or amount), a credit of Exchange another than Token's, a `Payout` part Rewards never
-  issued, a copy of the signer set with other members than the others at the same nonce, or one at a nonce above
-  Registry's (Registry makes every set and is read after the copies; unreadable, the run is not complete; a copy behind
-  it is `copy-lag`). On `mintOrders`,
+  issued, or a signer set Registry never made in any copy. Each copy is compared whole with Registry's own set at
+  the copy's nonce (a nonce above Registry's latest is never made; an older one is read once per nonce), and copies at
+  the same nonce with one another. A copy only behind is `copy-lag`. Registry is read after the copies; unreadable, the
+  run is not complete. A nonce Registry no longer keeps raises `applied-unverified` and clears nothing. On `mintOrders`,
   `credits` and `payouts` the source's end of the channel (spec 7.11), less the records on their way, must be the
   target's. The target's end is read first; with equal counts that is all, else the applied ids and the records on
   their way are read too, and counts that do not add up are read again, three times, after which the run is not
@@ -1116,8 +1117,10 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   Ids that can no longer be compared (more than 256 applied between two runs, a new relayer, a source record kept
   nowhere) raise `applied-unverified` once; the sums still count them, though not a false pair made to keep them. The difference stays for good, so the operator can
   accept it (`accept-incident applied-differs <number>`): exactly that difference and those ids, anything more fails
-  again. Copies with other members, or ahead of Registry, cannot be accepted: they end
-  with a reading of every copy and of Registry that shows no difference.
+  again. A copy's false set can be accepted too, by the copy's number, 100 plus the contract's (Token 101, Custody
+  102, Exchange 103, Attest 105, Tally 106, Gov 107, Bonds 108, Mint 109, Rewards 110): exactly those members,
+  whatever nonce Registry has moved to. Copies that differ from one another, and that Registry cannot judge, cannot be
+  accepted.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.
@@ -1388,7 +1391,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `rewards-history-behind` | Rewards' history has not been read to its end for more than an hour of this relayer's clock (a first start, a lost store, a slow node): it derives no payout and takes no payees from it meanwhile. A pass that is cut keeps what it read and goes on at the next step; if the alarm stays, look at the node. |
 | `payees-unsigned` | Past the first hour of an epoch a member of Rewards' copy has no list of payees derived here (the log names the members and why: the delegations are not read; critical in the last 6 hours of the day in which they can be read), or a list derived more than an hour ago is not signed, because this relayer may not sign now (the watchdog has not passed, the restart checks). The lists are read in the epoch's first day whatever the watchdog says and are signed as soon as signing is allowed, until the end of the next epoch. A member whose list does not reach `T` signatures is paid its whole share at its `csReturn`: its delegators get nothing for that epoch. |
 | `payouts-unverified` | A `Payout` part on its way was never seen by this relayer (Rewards shows only the epoch it closed last), so what Exchange applied of `payouts` cannot be compared. Nothing is paused and signing goes on. It stays until the part is delivered. After four epochs no part of then can be received any more (spec 5.7.4): what the two ends differ by is set aside and everything after it is judged. The alarm then stays, with `parts` and `sum`, until the operator accepts exactly those (`accept-incident payouts-unverified 1`): check them first, a false part applied before can be among them. Nothing is paused at any point. |
-| `applied-unverified` | Some applied ids of `mintOrders` or `credits` could not be compared one by one with what their source issued: more than 256 applied between two complete runs, a new relayer, or a source record that is kept nowhere. The channel sums still count them, but a false pair made to keep a sum is not seen there. Nothing is paused; said once for a stretch. |
+| `applied-unverified` | Some applied ids of `mintOrders` or `credits` could not be compared one by one with what their source issued: more than 256 applied between two complete runs, a new relayer, or a source record that is kept nowhere. The channel sums still count them, but a false pair made to keep a sum is not seen there. Nothing is paused; said once for a stretch. Also: a signer-set copy is at a nonce Registry no longer keeps, so it cannot be compared (said while it is so). |
 | `parked-list-differs` | A stored list of parked balances does not give the root Token holds, for longer than the history takes to show what changed it: the list is not served until it does, so the owners in that bucket cannot make their proof from this relayer. The log names the bucket. Check that your node is in sync, read the log of the step `Parked` and see whether an `archive-gap` or `replay-failed` alarm stands (the leaves come back from another relayer or from a replay). If it stays, tell the other relayers. |
 | `parked-table` | Token has made three quarters of the 8,192 buckets it can make for parked balances. Once all are made nothing more is parked: nobody's money is touched, and the ledger grows again (spec §3.3 items 42 and 43). Give your node's executor more heap, as item 42 says, and tell the other relayers. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
@@ -1647,7 +1650,7 @@ chain yourself first.
 | Check | Can be accepted |
 |---|---|
 | `burn-record-differs`, `mint-hash`, `fabricated-slash` | yes |
-| `applied-differs` (the number is the channel: 1 `mintOrders`, 2 `credits`, 3 `payouts`) | once at depth; not while only suspected. A difference of the copies' signer sets, or a copy ahead of Registry: no |
+| `applied-differs` (the number is the channel: 1 `mintOrders`, 2 `credits`, 3 `payouts`) | once at depth; not while only suspected. A signer set Registry never made in a copy: its number is 100 plus the contract's, once at depth |
 | `payouts-unverified` (number 1: payout parts never seen and set aside) | yes; it only silences the alarm |
 | `debit-record-differs` (the number is the first debit of a range) | once the range is at depth; not while it is only suspected, or compared again after a replaced block |
 | `unknown-claim` (a claim the vault took without its record) | only once it is paid, and only while `i1` passes (the loss is covered again) |

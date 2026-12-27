@@ -47,6 +47,9 @@ const (
 	backlogMost = 8192
 )
 
+// setNumbers plus a contract's number is the number of its copy of the signer set, beside the channels'.
+const setNumbers = 100
+
 // The numbers of the three channels in `relayer ctl accept-incident applied-differs <n>`.
 var appliedChannels = map[string]uint64{"mintOrders": 1, "credits": 2, "payouts": 3}
 
@@ -73,7 +76,7 @@ type appliedBad struct {
 	Said string `json:"said,omitempty"`
 }
 
-// setsBad is a difference between the copies of the signer set: Since and Stood as in appliedBad, whatever its words
+// setsBad is a difference between copies of the signer set at one nonce, beside what each differs from Registry's: Since and Stood as in appliedBad, whatever its words
 // say, and the words of the last reading that saw one. Only a reading of every copy that shows none ends it.
 type setsBad struct {
 	Since int64             `json:"since,omitempty"`
@@ -109,6 +112,9 @@ func appliedFindings(l *wdLedger) map[uint64]finding {
 			if s := l.Ids[name]; s != nil && len(s.Bad) > 0 {
 				f.values["ids"], f.values["records"] = idRanges(sortedKeys(s.Bad)), hexHash(x.Records)
 			}
+		}
+		if n > setNumbers {
+			f.values["channel"] = "sets " + cert.Target(n-setNumbers).String()
 		}
 		if !x.Confirmed {
 			f.blocked = "the difference is only suspected: it is not at depth"
@@ -197,7 +203,9 @@ type compared struct {
 	// unjudgeable says that no later run can judge it either, as long as what it lacks stays unseen: not a reading
 	// that failed, which may succeed next.
 	unjudgeable bool
-	diff        [32]byte
+	// set says that it is a copy of the signer set that was compared, applied saying how it differs.
+	set  bool
+	diff [32]byte
 	// count is the target's; applied lists the ids applied from about the count of the last agreement on.
 	count, issued uint64
 	applied       string
@@ -232,105 +240,25 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 		if err := r.compareIDs(ctx, c.name); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 		}
-		n := appliedChannels[c.name]
-		x, ids := r.l.Applied[n], r.l.Ids[c.name]
-		if got.judged {
-			if got.diff != x.Diff {
-				x.Diff, x.Head, x.Deep = got.diff, r.h.Head, false
-			}
-			if x.Diff == ([32]byte{}) {
-				x.Head, x.Deep, x.Cleared = 0, false, [32]byte{}
-			} else if !x.Deep {
-				x.Head, x.Deep = r.seenAgain(x.Head)
-			}
-			switch {
-			case x.Diff == ([32]byte{}) || x.Diff == x.Cleared:
-				x.Since, x.Stood = 0, false
-			case !x.Stood:
-				x.Since, x.Stood = r.seenAgain(x.Since)
-			}
-		}
-		// what nobody can read again is judged by its first sight: it stands after its depth unless a replaced block
-		// reached it, and then only the channel's own alarm stays
-		dropped := false
-		if got.unjudgeable && x.Since != 0 && !x.Stood {
-			if since, stood := r.seenAgain(x.Since); since != x.Since {
-				x.Diff, x.Head, x.Deep, x.Since, dropped = [32]byte{}, 0, false, 0, true
-			} else {
-				x.Stood = stood
-			}
-		}
-		if got.unjudgeable && x.Diff != ([32]byte{}) && !x.Deep {
-			x.Head, x.Deep = r.seenAgain(x.Head)
-		}
-		x.Records = ids.digest()
-		if x.Diff == ([32]byte{}) && x.Records == ([32]byte{}) {
-			if dropped {
-				delete(r.l.Applied, n)
-			}
-			if got.judged {
-				delete(r.l.Applied, n)
-				r.l.Agreed[c.name] = got.count
-			}
-			continue
-		}
-		allDone := true
-		if ids != nil {
-			for id, b := range ids.Bad {
-				if !b.Done && ids.seen[id] {
-					b.Head, b.Done = r.seenAgain(b.Head)
-					ids.Bad[id] = b
-				}
-				allDone = allDone && b.Done
-			}
-		}
-		x.Confirmed = (x.Diff == ([32]byte{}) || x.Deep) && allDone
-		r.l.Applied[n] = x
-
-		accepted := r.accepted(appliedCheck)[n]
-		_, stands := kept.Accepted[incidentKey(appliedCheck, n)]
-		switch {
-		case accepted:
-			x.Cleared, x.Since, x.Stood = x.Diff, 0, false
-		case !stands:
-			x.Cleared = [32]byte{}
-		}
-		differs := x.Diff != ([32]byte{}) && x.Diff != x.Cleared
-		fails := differs && x.Stood
-		waits := differs && !fails
-		if ids != nil {
-			for id, b := range ids.Bad {
-				switch {
-				case accepted:
-					b.Cleared = true
-				case !stands:
-					b.Cleared = false
-				}
-				ids.Bad[id] = b
-				fails = fails || b.Done && !b.Cleared
-				waits = waits || !b.Done && !b.Cleared
-			}
-		}
-		if got.judged || x.Said == "" {
-			x.Said = fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s", n, got.count, got.issued,
-				hexHash(x.Diff), got.applied)
-			if x.Records != ([32]byte{}) {
-				x.Said += "; ids that differ " + idRanges(sortedKeys(ids.Bad))
-			}
-		}
-		r.l.Applied[n] = x
-		switch {
-		case accepted:
-		case fails:
-			found[c.name] = x.Said
-		case waits:
-			errs = append(errs, fmt.Errorf("%w: %s/%s is not yet at depth", errNotYet, appliedCheck, c.name))
+		if err := r.weigh(c.name, appliedChannels[c.name], got, r.l.Ids[c.name], kept, found); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	sets, err := r.comparedSets(ctx)
+	judged, copies, err := r.comparedSets(ctx)
 	if err != nil {
 		errs = append(errs, err)
 	}
+	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+		if t == cert.TargetRegistry || e.Ten.Target(t) == nil {
+			continue
+		}
+		got := judged[t]
+		got.set = true
+		if err := r.weigh("sets "+t.String(), setNumbers+uint64(t), got, nil, kept, found); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	sets := r.unalike(copies)
 	// seen only in a run that read copies which differ, or all of them
 	x := r.l.AppliedSets
 	switch {
@@ -354,6 +282,111 @@ func (r *wdRun) checkApplied(ctx context.Context) ([]Failure, error) {
 		out = []Failure{{Check: appliedCheck, Critical: true, Details: found}}
 	}
 	return out, errors.Join(errs...)
+}
+
+// weigh takes up what the run found of channel or copy n: when it fails, and what the operator has accepted.
+func (r *wdRun) weigh(name string, n uint64, got compared, ids *idsSeen, kept incidentState,
+	found map[string]string) error {
+	x := r.l.Applied[n]
+	if got.judged {
+		if got.diff != x.Diff {
+			x.Diff, x.Head, x.Deep = got.diff, r.h.Head, false
+		}
+		if x.Diff == ([32]byte{}) {
+			x.Head, x.Deep, x.Cleared = 0, false, [32]byte{}
+		} else if !x.Deep {
+			x.Head, x.Deep = r.seenAgain(x.Head)
+		}
+		switch {
+		case x.Diff == ([32]byte{}) || x.Diff == x.Cleared:
+			x.Since, x.Stood = 0, false
+		case !x.Stood:
+			x.Since, x.Stood = r.seenAgain(x.Since)
+		}
+	}
+	// what nobody can read again is judged by its first sight: it stands after its depth unless a replaced block
+	// reached it, and then only the channel's own alarm stays
+	dropped := false
+	if got.unjudgeable && x.Since != 0 && !x.Stood {
+		if since, stood := r.seenAgain(x.Since); since != x.Since {
+			x.Diff, x.Head, x.Deep, x.Since, dropped = [32]byte{}, 0, false, 0, true
+		} else {
+			x.Stood = stood
+		}
+	}
+	if got.unjudgeable && x.Diff != ([32]byte{}) && !x.Deep {
+		x.Head, x.Deep = r.seenAgain(x.Head)
+	}
+	x.Records = ids.digest()
+	if x.Diff == ([32]byte{}) && x.Records == ([32]byte{}) {
+		if dropped {
+			delete(r.l.Applied, n)
+		}
+		if got.judged {
+			delete(r.l.Applied, n)
+			if !got.set {
+				r.l.Agreed[name] = got.count
+			}
+		}
+		return nil
+	}
+	allDone := true
+	if ids != nil {
+		for id, b := range ids.Bad {
+			if !b.Done && ids.seen[id] {
+				b.Head, b.Done = r.seenAgain(b.Head)
+				ids.Bad[id] = b
+			}
+			allDone = allDone && b.Done
+		}
+	}
+	x.Confirmed = (x.Diff == ([32]byte{}) || x.Deep) && allDone
+	r.l.Applied[n] = x
+
+	accepted := r.accepted(appliedCheck)[n]
+	_, stands := kept.Accepted[incidentKey(appliedCheck, n)]
+	switch {
+	case accepted:
+		x.Cleared, x.Since, x.Stood = x.Diff, 0, false
+	case !stands:
+		x.Cleared = [32]byte{}
+	}
+	differs := x.Diff != ([32]byte{}) && x.Diff != x.Cleared
+	fails := differs && x.Stood
+	waits := differs && !fails
+	if ids != nil {
+		for id, b := range ids.Bad {
+			switch {
+			case accepted:
+				b.Cleared = true
+			case !stands:
+				b.Cleared = false
+			}
+			ids.Bad[id] = b
+			fails = fails || b.Done && !b.Cleared
+			waits = waits || !b.Done && !b.Cleared
+		}
+	}
+	if got.set {
+		if got.judged {
+			x.Said = got.applied
+		}
+	} else if got.judged || x.Said == "" {
+		x.Said = fmt.Sprintf("number %d: target %d, source %d, difference %s; applied %s", n, got.count, got.issued,
+			hexHash(x.Diff), got.applied)
+		if x.Records != ([32]byte{}) {
+			x.Said += "; ids that differ " + idRanges(sortedKeys(ids.Bad))
+		}
+	}
+	r.l.Applied[n] = x
+	switch {
+	case accepted:
+	case fails:
+		found[name] = x.Said
+	case waits:
+		return fmt.Errorf("%w: %s/%s is not yet at depth", errNotYet, appliedCheck, name)
+	}
+	return nil
 }
 
 // seenAgain says whether what was first seen at head first, and is seen now, has stood a confirmation depth; a first
@@ -382,14 +415,17 @@ func membersOf(t cert.Target, set contracts.CopySet) copyMembers {
 	return copyMembers{t, set.Nonce, strings.Join(rows, ",")}
 }
 
-func (c copyMembers) hash() string { return fmt.Sprintf("%x", crypto.Keccak256([]byte(c.members))) }
+// difference is what names a copy whose set Registry never made.
+func (c copyMembers) difference() [32]byte { return [32]byte(crypto.Keccak256([]byte(c.members))) }
 
-// comparedSets says which copies hold other members than one another at the same nonce, and which hold a nonce that
-// Registry, the source of the sets, has not made; nil when none. Registry is read after every copy, and anew, so that
-// a rotation between the reads leaves a copy behind it and never ahead.
-func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
+func (c copyMembers) hash() string { return fmt.Sprintf("%x", c.difference()) }
+
+// comparedSets compares every copy of the signer set, whole, with the set Registry, the source of them all, made at the
+// copy's nonce: a nonce above its latest is a set it never made. Registry is read after every copy, and anew, so that a
+// rotation between the reads leaves a copy behind it and never ahead; one older set is read per nonce a copy is behind
+// at. judged says of each copy whether it differs, and copies are those read that hold members.
+func (r *wdRun) comparedSets(ctx context.Context) (judged map[cert.Target]compared, copies []copyMembers, err error) {
 	var errs []error
-	var copies []copyMembers
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
 		if t == cert.TargetRegistry || r.e.Ten.Target(t) == nil {
 			continue
@@ -403,30 +439,70 @@ func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
 			copies = append(copies, membersOf(t, set))
 		}
 	}
-	out := map[string]string{}
-	if x := r.e.Ten.Target(cert.TargetRegistry); x != nil {
-		set, err := x.CopySet(ctx, -1)
+	registry := r.e.Ten.Target(cert.TargetRegistry)
+	var latest contracts.CopySet
+	known := false
+	if registry != nil {
+		latest, err = registry.CopySet(ctx, -1)
 		switch {
 		case err != nil:
 			errs = append(errs, fmt.Errorf("sets: %s: %w", cert.TargetRegistry, err))
-		case len(set.Members) == 0:
-			// no set to compare with: nothing to say of copies before the first one, and no proof against one after
-			if slices.ContainsFunc(copies, func(c copyMembers) bool { return c.nonce > 0 }) {
-				errs = append(errs, fmt.Errorf("%w: sets: %s shows no set", errNotYet, cert.TargetRegistry))
-			}
-		default:
-			for _, c := range copies {
-				if c.nonce > set.Nonce {
-					out["sets ahead "+c.of.String()] = fmt.Sprintf("nonce %d, Registry's %d: members %s", c.nonce,
-						set.Nonce, c.hash())
-				}
-			}
-			copies = append(copies, membersOf(cert.TargetRegistry, set))
-			slices.SortStableFunc(copies, func(a, b copyMembers) int { return int(a.of) - int(b.of) })
+		case len(latest.Members) > 0:
+			known = true
+		// no set to compare with: nothing to say of copies before the first one, and no proof against one after
+		case slices.ContainsFunc(copies, func(c copyMembers) bool { return c.nonce > 0 }):
+			errs = append(errs, fmt.Errorf("%w: sets: %s shows no set", errNotYet, cert.TargetRegistry))
 		}
 	}
+	judged = map[cert.Target]compared{}
+	older := map[uint64]contracts.CopySet{}
+	for _, c := range copies {
+		made, verdict := latest, known
+		if known && c.nonce < latest.Nonce {
+			set, ok := older[c.nonce]
+			if !ok {
+				set, err = registry.CopySet(ctx, int64(c.nonce))
+				switch {
+				case errors.Is(err, contracts.ErrNoRecord):
+					set = contracts.CopySet{}
+				case err != nil:
+					errs = append(errs, fmt.Errorf("sets: %s: set %d: %w", cert.TargetRegistry, c.nonce, err))
+					verdict = false
+				}
+				if verdict {
+					older[c.nonce] = set
+				}
+			}
+			made = set
+			// Registry keeps so many past sets only
+			if verdict && len(made.Members) == 0 {
+				r.e.alarm(AlarmAppliedUnverified, "channel", "sets "+c.of.String(), "nonce", c.nonce)
+				judged[c.of], verdict = compared{unjudgeable: true}, false
+			}
+		}
+		if !verdict {
+			continue
+		}
+		got := compared{judged: true}
+		if c.nonce > latest.Nonce || c.members != membersOf(cert.TargetRegistry, made).members {
+			// the difference names the copy's members only: it stays the same while Registry moves on
+			got.diff = c.difference()
+			got.applied = fmt.Sprintf("a set Registry never made: number %d, nonce %d, Registry's latest %d: members %s",
+				setNumbers+uint64(c.of), c.nonce, latest.Nonce, c.hash())
+		}
+		judged[c.of] = got
+	}
+	return judged, copies, errors.Join(errs...)
+}
+
+// unalike says which copies hold other members than one another at the same nonce; nil when none. One holding the set
+// the operator accepted as its difference from Registry's is not held against the others.
+func (r *wdRun) unalike(copies []copyMembers) (out map[string]string) {
 	held := map[uint64]map[string][]string{} // by nonce, by members, the contracts
 	for _, c := range copies {
+		if r.l.Applied[setNumbers+uint64(c.of)].Cleared == c.difference() {
+			continue
+		}
 		if held[c.nonce] == nil {
 			held[c.nonce] = map[string][]string{}
 		}
@@ -441,12 +517,12 @@ func (r *wdRun) comparedSets(ctx context.Context) (map[string]string, error) {
 			parts = append(parts, fmt.Sprintf("%s at %s", copyMembers{members: members}.hash(), strings.Join(who, ",")))
 		}
 		slices.Sort(parts)
+		if out == nil {
+			out = map[string]string{}
+		}
 		out["sets "+dec(nonce)] = "members differ: " + strings.Join(parts, "; ")
 	}
-	if len(out) == 0 {
-		out = nil
-	}
-	return out, errors.Join(errs...)
+	return out
 }
 
 // term is what a record adds to a channel end.

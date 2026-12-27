@@ -3,6 +3,8 @@ package loops_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,9 @@ type tapRegistry struct {
 	contracts.Registry
 	stale  *contracts.CopySet
 	broken bool
+	// evicted keeps no set by its nonce, deaf answers none by its nonce; asked are the nonces asked for in this run
+	evicted, deaf bool
+	asked         []int64
 	// then is run after the answer to read number at of this run
 	reads, at int
 	then      func()
@@ -25,10 +30,15 @@ type tapRegistry struct {
 
 func (x *tapRegistry) CopySet(ctx context.Context, nonce int64) (contracts.CopySet, error) {
 	x.reads++
+	x.asked = append(x.asked, nonce)
 	if x.reads == x.at {
 		defer x.then()
 	}
 	switch {
+	case x.deaf && nonce != -1:
+		return contracts.CopySet{}, errors.New("the node does not answer")
+	case x.evicted && nonce != -1:
+		return contracts.CopySet{}, fmt.Errorf("%w: only the hash is kept", contracts.ErrNoRecord)
 	case x.broken:
 		return contracts.CopySet{}, errors.New("the node does not answer")
 	case x.stale != nil && nonce == -1:
@@ -88,7 +98,7 @@ func (c *cluster) alone(t *testing.T, e *env) (found []loops.Failure, err error)
 	reg.stale, reg.broken = nil, false
 	c.jump(t, time.Minute)
 	must(t, e.L.Refresh(ctx))
-	reg.stale, reg.broken, reg.reads = stale, broken, 0
+	reg.stale, reg.broken, reg.reads, reg.asked = stale, broken, 0, nil
 	return loops.RunWatchdog(ctx, e.L)
 }
 
@@ -122,8 +132,8 @@ func TestSetAheadOfRegistry(t *testing.T) {
 	c.jump(t, time.Hour)
 	found, _ = c.alone(t, e)
 	got := setsFailure(found)
-	words := got["sets ahead Token"]
-	if len(got) != 1 || !strings.Contains(words, "nonce 1") || !strings.Contains(words, "Registry's 0") ||
+	words := got["sets Token"]
+	if len(got) != 1 || !strings.Contains(words, "nonce 1") || !strings.Contains(words, "Registry's latest 0") ||
 		!strings.Contains(words, "members ") {
 		t.Fatal(found, got)
 	}
@@ -137,7 +147,7 @@ func TestSetAheadAtTwoContracts(t *testing.T) {
 	c.alone(t, e)
 	found, _ := c.alone(t, e)
 	got := setsFailure(found)
-	if len(got) != 2 || got["sets ahead Token"] == "" || got["sets ahead Exchange"] != got["sets ahead Token"] {
+	if len(got) != 2 || got["sets Token"] == "" || got["sets Exchange"] == "" {
 		t.Fatal(found, got)
 	}
 }
@@ -187,7 +197,7 @@ func TestCopiesUnlikeRegistry(t *testing.T) {
 	c.alone(t, e)
 	found, _ := c.alone(t, e)
 	got := setsFailure(found)
-	if len(got) != 1 || !strings.Contains(got["sets 1"], "Registry") {
+	if len(got) != len(judgedCopies) || got["sets Token"] == "" {
 		t.Fatal(found, got)
 	}
 }
@@ -277,7 +287,7 @@ func TestSetAheadAgain(t *testing.T) {
 	}
 	c.relayTo(t, c.W.SignerSetFact(2, []int{0, 2, 3}, false), cert.TargetToken)
 	c.alone(t, e)
-	if found, _ := c.alone(t, e); setsFailure(found)["sets ahead Token"] == "" {
+	if found, _ := c.alone(t, e); setsFailure(found)["sets Token"] == "" {
 		t.Fatal(found)
 	}
 }
@@ -304,4 +314,198 @@ func TestRegistryShowsNoSet(t *testing.T) {
 			t.Fatal(found, err)
 		}
 	}
+}
+
+// rotated rotates member 1's key once more and returns the set Registry records for it.
+func (c *cluster) rotated(t *testing.T) cert.Fact {
+	t.Helper()
+	c.rotate(t, 1, newKey(t))
+	rec, ok, err := c.W.Registry(0).SignerSetRecord(ctx, -1)
+	must(t, err)
+	if !ok {
+		t.Fatal("no set")
+	}
+	f, err := cert.NewSignerSet(rec.Nonce, rec.Members, rec.FreezeFounders)
+	must(t, err)
+	return f
+}
+
+// falseSet gives Token alone a set of nonce that Registry never made.
+func (c *cluster) falseSet(t *testing.T, nonce uint64, ids ...int) {
+	t.Helper()
+	c.relayTo(t, c.W.SignerSetFact(nonce, ids, false), cert.TargetToken)
+}
+
+// wantTokenFails runs over the depth and wants Token's set to fail.
+func (c *cluster) wantTokenFails(t *testing.T, e *env) {
+	t.Helper()
+	c.alone(t, e)
+	found, err := c.alone(t, e)
+	if got := setsFailure(found); len(got) != 1 || got["sets Token"] == "" {
+		t.Fatal(found, err)
+	}
+}
+
+func (c *cluster) wantSetsClean(t *testing.T, e *env) {
+	t.Helper()
+	for range 2 {
+		if found, err := c.alone(t, e); len(setsFailure(found)) != 0 || setsOpen(err) {
+			t.Fatal(found, err)
+		}
+	}
+}
+
+const tokenSet = 101
+
+// byNonce are the nonces asked for, without the latest, in order.
+func byNonce(asked []int64) []int64 {
+	out := slices.DeleteFunc(slices.Clone(asked), func(n int64) bool { return n == -1 })
+	slices.Sort(out)
+	return out
+}
+
+// Token is a set behind, Registry two ahead of it: a majority gives Token alone a false set of the nonce between.
+func TestFalseSetBehindRegistry(t *testing.T) {
+	t.Parallel()
+	c, e, _, _ := setWorld(t)
+	c.rotated(t)
+	c.rotated(t)
+	c.falseSet(t, 1, 0, 2, 3)
+	c.wantTokenFails(t, e)
+}
+
+// A false set caught while Registry was at its nonce stands when Registry moves on, from the same first sight.
+func TestFalseSetStandsWhenRegistryMovesOn(t *testing.T) {
+	t.Parallel()
+	for name, after := range map[string]bool{"before the depth": false, "after it": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, _, _ := setWorld(t)
+			c.rotated(t)
+			c.falseSet(t, 1, 0, 2, 3)
+			if found, err := c.alone(t, e); len(setsFailure(found)) != 0 || !setsOpen(err) {
+				t.Fatal(found, err)
+			}
+			if after {
+				c.alone(t, e)
+			}
+			c.rotated(t)
+			if found, err := c.alone(t, e); setsFailure(found)["sets Token"] == "" {
+				t.Fatal(found, err)
+			}
+		})
+	}
+}
+
+// Honest copies several rotations behind, one of them a set ahead of the others, are copy-lag and nothing here. One
+// read of Registry by nonce serves all the copies at it, and none is made while every copy is at the latest.
+func TestHonestCopiesBehindAreClean(t *testing.T) {
+	t.Parallel()
+	c, e, reg, _ := setWorld(t)
+	c.wantSetsClean(t, e)
+	if got := byNonce(reg.asked); len(got) != 0 {
+		t.Fatal("idle, asked", got)
+	}
+	first := c.rotated(t)
+	c.rotated(t)
+	c.rotated(t)
+	c.relayTo(t, first, cert.TargetToken)
+	c.wantSetsClean(t, e)
+	if !slices.Equal(byNonce(reg.asked), []int64{0, 1}) {
+		t.Fatal("asked", reg.asked)
+	}
+}
+
+// Registry keeps no set of the copy's nonce any more: an alarm, and the run goes on. A suspicion or a failure of that
+// copy is not cleared by it.
+func TestSetEvictedFromRegistry(t *testing.T) {
+	t.Parallel()
+	for name, runs := range map[string]int{"never suspected": 0, "suspected": 1, "failed": 2} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, e, reg, _ := setWorld(t)
+			c.rotated(t)
+			if runs > 0 {
+				c.falseSet(t, 1, 0, 2, 3)
+			}
+			for range runs {
+				c.alone(t, e)
+			}
+			c.rotated(t)
+			reg.evicted = true
+			for range 3 {
+				e.L.Alarms = nil
+				found, err := c.alone(t, e)
+				if !e.alarm(loops.AlarmAppliedUnverified) {
+					t.Fatal(e.L.Alarms)
+				}
+				if runs == 0 {
+					if len(setsFailure(found)) != 0 || setsOpen(err) {
+						t.Fatal(found, err)
+					}
+				}
+			}
+			if found, err := c.alone(t, e); runs > 0 && setsFailure(found)["sets Token"] == "" {
+				t.Fatal("cleared", found, err)
+			}
+		})
+	}
+}
+
+// A set by its nonce that cannot be read leaves the run not complete, clean or failed neither.
+func TestRegistryOldSetUnreadable(t *testing.T) {
+	t.Parallel()
+	c, e, reg, _ := setWorld(t)
+	c.rotated(t)
+	reg.deaf = true
+	for range 3 {
+		if found, err := c.alone(t, e); len(setsFailure(found)) != 0 || !setsOpen(err) {
+			t.Fatal(found, err)
+		}
+	}
+}
+
+// What the operator accepted stays accepted when Registry moves on; another false set fails.
+func TestAcceptedFalseSet(t *testing.T) {
+	t.Parallel()
+	c, e, _, _ := setWorld(t)
+	c.falseSet(t, 1, 0, 2, 3)
+	c.alone(t, e)
+	if blocked(t, e, tokenSet) == "" {
+		t.Fatal("a set seen once can be accepted")
+	}
+	c.alone(t, e)
+	accept(t, e, "applied-differs", tokenSet)
+	c.wantSetsClean(t, e)
+	// ahead, then at Registry's nonce, then behind: the same false set
+	c.rotated(t)
+	c.wantSetsClean(t, e)
+	c.rotated(t)
+	c.wantSetsClean(t, e)
+	c.falseSet(t, 2, 0, 1, 3)
+	c.wantTokenFails(t, e)
+}
+
+// A false set at the nonce of the honest copies differs from them too; accepted, neither holds it against them.
+func TestAcceptedFalseSetAmongHonestCopies(t *testing.T) {
+	t.Parallel()
+	c, e, _, _ := setWorld(t)
+	honest := c.rotated(t)
+	c.relayTo(t, honest, cert.TargetExchange, cert.TargetMint, cert.TargetRewards)
+	c.falseSet(t, 1, 0, 2, 3)
+	c.alone(t, e)
+	found, _ := c.alone(t, e)
+	if got := setsFailure(found); len(got) != 2 || got["sets Token"] == "" || got["sets 1"] == "" {
+		t.Fatal(found)
+	}
+	accept(t, e, "applied-differs", tokenSet)
+	c.wantSetsClean(t, e)
+}
+
+// The latest members under a nonce Registry has not made are a set it never made.
+func TestSameMembersAheadOfRegistry(t *testing.T) {
+	t.Parallel()
+	c, e, _, _ := setWorld(t)
+	c.falseSet(t, 1, 0, 1, 2)
+	c.wantTokenFails(t, e)
 }

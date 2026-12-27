@@ -47,9 +47,9 @@ func TestRegistryReadAfterTheCopies(t *testing.T) {
 		if cached {
 			r.sets = map[cert.Target]contracts.CopySet{cert.TargetRegistry: old}
 		}
-		got, err := r.comparedSets(context.Background())
-		if got != nil || err != nil {
-			t.Errorf("%s: %v %v", name, got, err)
+		got, _, err := r.comparedSets(context.Background())
+		if got[cert.TargetToken].diff != ([32]byte{}) || !got[cert.TargetToken].judged || err != nil {
+			t.Errorf("%s: %+v %v", name, got, err)
 		}
 	}
 }

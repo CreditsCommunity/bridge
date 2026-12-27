@@ -834,3 +834,22 @@ func TestOneReplayGivesTheEvictedOrders(t *testing.T) {
 		t.Fatal(rec.Order, err)
 	}
 }
+
+// Final gives what is stored as final and reads nothing from any chain.
+func TestArchiveFinalIsStoredAndFinalOnly(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	burns(r.w, 1)
+	r.step()
+	if _, ok, err := r.a.Final(Burns, 0); ok || err != nil {
+		t.Fatalf("at first sight: %v %v", ok, err)
+	}
+	r.w.deepen(10)
+	r.step()
+	rec, ok, err := r.a.Final(Burns, 0)
+	if !ok || err != nil || rec.Burn == nil || !rec.Final {
+		t.Fatalf("deep: %v %v %+v", ok, err, rec)
+	}
+	if _, ok, err := r.a.Final(Burns, 1); ok || err != nil {
+		t.Fatalf("none: %v %v", ok, err)
+	}
+}

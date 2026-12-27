@@ -285,7 +285,7 @@ func (r *wdRun) archivedBurn(ctx context.Context, id uint64) (b contracts.BurnRe
 // burnFrom is burnOf with Token's requests read by pages.
 func (r *wdRun) burnFrom(ctx context.Context, requests *paged[contracts.BurnRecord],
 	id uint64) (contracts.BurnRecord, error) {
-	b, ok, err := requests.get(ctx, id)
+	b, ok, err := r.e.shownBurn(ctx, requests, id, nil)
 	if err != nil || ok {
 		return b, err
 	}
@@ -568,8 +568,15 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 			// one that has left Token is read once: it is old, its block no longer changes
 			amount, ok := r.l.Evicted[id]
 			if !ok {
-				b, err := r.burnOf(ctx, id)
+				// a usable page does not show it: the archive's first, which costs no read
+				rec, held, err := e.kept(archive.Burns, id)
 				if err != nil {
+					return nil, err
+				}
+				var b contracts.BurnRecord
+				if held && rec.Burn != nil {
+					b = *rec.Burn
+				} else if b, err = r.burnOf(ctx, id); err != nil {
 					return nil, err
 				}
 				amount = int64(b.Amount)

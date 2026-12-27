@@ -1081,3 +1081,13 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 	}
 	return none, a.request(src, id, from, to)
 }
+
+// Final is the record of src and id that the store holds as final, the one Get would give, without reading any chain
+// or waiting for one; ok is false for every other.
+func (a *Archive) Final(src Source, id uint64) (Record, bool, error) {
+	r, ok, err := a.stored(src, id)
+	if err != nil || !ok || !r.Final {
+		return Record{}, false, err
+	}
+	return r, true, nil
+}

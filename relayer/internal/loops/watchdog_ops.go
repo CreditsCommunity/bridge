@@ -286,7 +286,7 @@ func (e *Env) recordPages() sourcePages { return sourcePages{e.burnPages(), e.cr
 func (e *Env) recordTime(ctx context.Context, pages sourcePages, channel string, id uint64) (int64, error) {
 	switch channel {
 	case "burns":
-		b, ok, err := pages.burns.get(ctx, id)
+		b, ok, err := e.shownBurn(ctx, pages.burns, id, nil)
 		if err != nil || ok || e.Records == nil {
 			return b.TimeMs, err
 		}

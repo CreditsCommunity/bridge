@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 )
@@ -39,6 +40,14 @@ type pageBlock[T any] struct {
 }
 
 func (p *paged[T]) get(ctx context.Context, id uint64) (v T, ok bool, err error) {
+	if v, ok, _, err = p.page(ctx, id); ok || err != nil {
+		return v, ok, err
+	}
+	return p.one(ctx, id)
+}
+
+// page is id as its page gives it, with no single read; missing says that a page that can be used does not show it.
+func (p *paged[T]) page(ctx context.Context, id uint64) (v T, ok, missing bool, err error) {
 	from := id - id%pageSpan
 	b, read := p.blocks[from]
 	if !read {
@@ -49,12 +58,81 @@ func (p *paged[T]) get(ctx context.Context, id uint64) (v T, ok bool, err error)
 		p.blocks[from] = b
 	}
 	if b.err != nil && !unusable(ctx, b.err) {
-		return v, false, b.err
+		return v, false, false, b.err
 	}
-	if v, ok = b.records[id]; ok {
-		return v, true, nil
+	v, ok = b.records[id]
+	return v, ok, !ok && b.err == nil, nil
+}
+
+// finalRecords is a Records that gives what it holds as final without reading a chain; *archive.Archive is one.
+type finalRecords interface {
+	Final(src archive.Source, id uint64) (archive.Record, bool, error)
+}
+
+// kept is the final record of src and id that the archive holds already; ok is false for any other.
+func (e *Env) kept(src archive.Source, id uint64) (archive.Record, bool, error) {
+	f, can := e.Records.(finalRecords)
+	if !can {
+		return archive.Record{}, false, nil
 	}
-	return p.one(ctx, id)
+	rec, ok, err := f.Final(src, id)
+	if err != nil {
+		return rec, false, fmt.Errorf("loops: %s %d: %w", src, id, err)
+	}
+	return rec, ok, nil
+}
+
+// shownBurn is Token's burn request id where the archive is read next: the page's record; for an id that a usable
+// page does not show, the archive's final record, which costs no read; only then the single getter. may, when set, is
+// asked before that getter, and its error is the answer.
+func (e *Env) shownBurn(ctx context.Context, requests *paged[contracts.BurnRecord], id uint64,
+	may func() error) (contracts.BurnRecord, bool, error) {
+	b, ok, missing, err := requests.page(ctx, id)
+	if err != nil || ok {
+		return b, ok, err
+	}
+	if missing {
+		rec, ok, err := e.kept(archive.Burns, id)
+		if err != nil || ok && rec.Burn != nil {
+			if rec.Burn != nil {
+				b = *rec.Burn
+			}
+			return b, err == nil, err
+		}
+	}
+	if may != nil {
+		if err := may(); err != nil {
+			return b, false, err
+		}
+	}
+	return requests.one(ctx, id)
+}
+
+// burnsOf is shownBurn as burnRequestFrom takes it.
+func (e *Env) burnsOf(requests *paged[contracts.BurnRecord]) func(context.Context,
+	uint64) (contracts.BurnRecord, bool, error) {
+	return func(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+		return e.shownBurn(ctx, requests, id, nil)
+	}
+}
+
+// shownCredit is shownBurn for Token's credit id.
+func (e *Env) shownCredit(ctx context.Context, records *paged[contracts.CreditRecord],
+	id uint64) (contracts.CreditRecord, bool, error) {
+	c, ok, missing, err := records.page(ctx, id)
+	if err != nil || ok {
+		return c, ok, err
+	}
+	if missing {
+		rec, ok, err := e.kept(archive.Credits, id)
+		if err != nil {
+			return c, false, err
+		}
+		if ok && rec.Credit != nil && rec.Credit.ID == id {
+			return *rec.Credit, true, nil
+		}
+	}
+	return records.one(ctx, id)
 }
 
 // mintPages is getMint of the ids of a step, from getMintsFrom.

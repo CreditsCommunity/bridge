@@ -138,21 +138,35 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 	if len(page) > 0 && page[0].ID > cursor {
 		kept = page[0].ID
 	}
-	errs := []error{e.keptWithdrawals(ctx, kept, next, kept == cursor, over)}
+	// the kept ones are read and dated first, as early as before; the compacted ones, the oldest, are then signed
+	// first, with at most half of the budget, and the kept ones with the rest
+	keptItems, seqs, keptErr := e.readKept(ctx, kept, next, over)
+	var errs []error
 	if kept > cursor {
-		errs = append(errs, e.compactedWithdrawals(ctx, cursor, kept, over))
+		half := over
+		if len(keptItems) > 0 {
+			from := e.Clock.Now()
+			half = func() bool { return over() || e.Clock.Now().Sub(from) > stepBudget/2 }
+		}
+		errs = append(errs, e.compactedWithdrawals(ctx, cursor, kept, half))
 	}
+	// those read and dated are signed, whatever stopped the reading after them
+	if len(keptItems) > 0 {
+		errs = append(errs, e.signDated(ctx, keptItems, seqs, kept == cursor, over))
+	}
+	errs = append(errs, ignoreWait(keptErr))
 	errs = append(errs, e.oldWithdrawals(ctx, over), e.resignClaims(ctx, next, over))
 	return errors.Join(errs...)
 }
 
-// keptWithdrawals signs the records Custody keeps, from id from on; advance moves the cursor along.
-func (e *Env) keptWithdrawals(ctx context.Context, from, next uint64, advance bool, over func() bool) error {
-	// Everything is read and dated before anything is signed, so that records do not wait for depth one page after
-	// another. A record that cannot be read stops at its id: those before it are signed all the same.
+// readKept reads and dates the records Custody keeps, from id from on: everything is read and dated before anything
+// is signed, so that records do not wait for depth one page after another. A record that cannot be read stops at its
+// id: those before it are returned all the same, with the error.
+func (e *Env) readKept(ctx context.Context, from, next uint64, over func() bool) ([]item, []int64, error) {
 	var items []item
 	var readErr error
-	for id := from; id < next && id-from < withdrawScan && readErr == nil && !over(); {
+	// the first page however long the reads before it took
+	for id := from; id < next && id-from < withdrawScan && readErr == nil && (len(items) == 0 || !over()); {
 		page, err := e.withdrawals(ctx, id)
 		if readErr = err; err != nil || len(page) == 0 {
 			break
@@ -162,10 +176,11 @@ func (e *Env) keptWithdrawals(ctx context.Context, from, next uint64, advance bo
 		}
 		id = page[len(page)-1].ID + 1
 	}
-	if err := e.signWithdrawals(ctx, items, advance, over); err != nil {
-		return err
+	seqs, err := e.date(ctx, items)
+	if err != nil {
+		return nil, nil, err
 	}
-	return ignoreWait(readErr)
+	return items, seqs, readErr
 }
 
 // item is one id of a step's work: its verified record, or nil when nothing is to be signed for it now.
@@ -174,30 +189,49 @@ type item struct {
 	w  *contracts.Withdrawal
 }
 
-// signWithdrawals dates the records and signs them in id order; advance moves the cursor past the ids done with.
-func (e *Env) signWithdrawals(ctx context.Context, items []item, advance bool, over func() bool) error {
+// date is firstSeen of the records of items.
+func (e *Env) date(ctx context.Context, items []item) ([]int64, error) {
 	var records []contracts.Withdrawal
 	for _, it := range items {
 		if it.w != nil {
 			records = append(records, *it.w)
 		}
 	}
-	seqs, err := e.firstSeen(ctx, records)
+	return e.firstSeen(ctx, records)
+}
+
+// signWithdrawals dates the records and signs them in id order; advance moves the cursor past the ids done with.
+func (e *Env) signWithdrawals(ctx context.Context, items []item, advance bool, over func() bool) error {
+	seqs, err := e.date(ctx, items)
 	if err != nil {
 		return err
 	}
-	signed, requests := 0, e.burnPages()
+	return e.signDated(ctx, items, seqs, advance, over)
+}
+
+// signDated is signWithdrawals of records already dated: seqs are theirs, in their order.
+func (e *Env) signDated(ctx context.Context, items []item, seqs []int64, advance bool, over func() bool) error {
+	n, tried, requests := 0, 0, e.burnPages()
+	var err error
 	for _, it := range items {
 		done := true
 		if it.w != nil {
-			// at least one is signed a step, however long the reading took
-			if signed > 0 && over() {
+			// at least one that is neither signed already nor held by a pause is taken a step, however long the reading
+			// took
+			if tried > 0 && over() {
 				break
 			}
-			if done, err = e.withdrawal(ctx, requests, *it.w, seqs[signed]); err != nil {
+			had := false
+			if had, err = e.published(it.w.ID); err != nil {
+				return err
+			}
+			if done, err = e.withdrawal(ctx, requests, *it.w, seqs[n]); err != nil {
 				return ignoreWait(err)
 			}
-			signed++
+			n++
+			if !had && !(e.SinglePause() && (it.w.Kind != 0 || it.w.Amount >= delayThreshold)) {
+				tried++
+			}
 		}
 		if advance = advance && done; advance {
 			// not over a move back of the watchdog: then this step moves it no further
@@ -349,17 +383,23 @@ func (e *Env) rebuildBucket(ctx context.Context, bucket uint64,
 		return nil, [32]byte{}, err
 	}
 	requests := e.burnPages()
+	// what the pages and the archive hold costs next to nothing: the time is asked about only before a single read,
+	// so that a bucket held by them is rebuilt however slow the reads before it were
+	get := func(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+		return e.shownBurn(ctx, requests, id, func() error {
+			if over() {
+				return errWait
+			}
+			return nil
+		})
+	}
 	for i := range leaves {
-		// the records replayed so far are archived, so the next cycle gets further
-		if over() {
-			return nil, [32]byte{}, errWait
-		}
 		n := bucket*bucketSize + uint64(i)
 		if leaf, isFalse := accepted[n]; isFalse {
 			out[i], leaves[i] = contracts.Withdrawal{ID: n}, leaf
 			continue
 		}
-		b, err := e.burnRequestFrom(ctx, requests.get, n)
+		b, err := e.burnRequestFrom(ctx, get, n)
 		if err != nil {
 			return nil, [32]byte{}, err
 		}
@@ -514,6 +554,10 @@ func (e *Env) foldRoots(ctx context.Context, fold, size uint64, over func() bool
 	had := len(roots)
 	var stop error
 	for uint64(len(roots)) < size && stop == nil {
+		if len(roots) > had && over() {
+			stop = errWait
+			break
+		}
 		var root [32]byte
 		if _, root, stop = e.rebuildBucket(ctx, fold*size+uint64(len(roots)), over); stop == nil {
 			roots = append(roots, root)
@@ -651,7 +695,7 @@ func (e *Env) withdrawal(ctx context.Context, requests *paged[contracts.BurnReco
 	if !e.Health.SafeToSign(seq) {
 		return false, errWait
 	}
-	b, err := e.burnRequestFrom(ctx, requests.get, w.ID)
+	b, err := e.burnRequestFrom(ctx, e.burnsOf(requests), w.ID)
 	if err != nil {
 		return false, err
 	}

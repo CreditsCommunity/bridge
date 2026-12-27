@@ -388,7 +388,7 @@ func TestShortfallsPauseTokenAndBlockUnpause(t *testing.T) {
 func TestCopyLagAlarmThenPause(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 3)
-	set := c.W.SignerSetFact(1, []int{0, 1, 2}, false)
+	set := c.rotatedMember(t, 2)
 	signed := c.W.Sign(set, 0, 1, 2)
 	for _, target := range cert.Targets(set) {
 		if target == cert.TargetAttest {

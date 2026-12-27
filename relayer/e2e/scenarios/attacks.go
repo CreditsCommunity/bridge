@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -267,15 +268,22 @@ func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string,
 			return "", fmt.Errorf("honest relayer %d failed mint-hash: %v", j+1, err)
 		}
 	}
-	// the order, which a single pause holds out of Token, is signed by the honest majority either way
+	// the order, which a single pause holds out of Token, is signed by the honest majority. Not one that Token applied
+	// before the pause, with the faulted relayer's signature among its own: the honest that had not signed never do
+	var applied bool
 	err = e.Wait(ctx, 4*time.Minute, "four honest relayers to serve their signature of the mint order", func() (bool, error) {
+		done, err := e.Ten.Token.CertDone(ctx, cert.MintOrder, strconv.FormatUint(id, 10))
+		if err != nil {
+			return false, err
+		}
+		applied = done.State == "applied"
 		n := 0
 		for _, j := range []int{0, 1, 2, 3, 4} {
 			if _, err := published(ctx, e, j, cert.MintOrder, id); err == nil {
 				n++
 			}
 		}
-		return n >= 4, fmt.Errorf("%d of the honest relayers serve it", n)
+		return n >= 4 || applied, fmt.Errorf("%d of the honest relayers serve it", n)
 	})
 	if err != nil {
 		return "", fmt.Errorf("%w; %s", err, orderState(ctx, e, id))
@@ -285,6 +293,9 @@ func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string,
 		return "", err
 	}
 	order := fmt.Sprintf("the order was in before the pause and credited %s", credited)
+	if applied && before != credited {
+		return "", fmt.Errorf("Token applied the order and the user holds %s csUSDC, want %s", before, credited)
+	}
 	if before != credited {
 		if before != 0 {
 			return "", fmt.Errorf("the user holds %s csUSDC, want %s", before, credited)

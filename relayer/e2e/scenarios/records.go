@@ -20,14 +20,26 @@ func (s *stress) withdrawn(ctx context.Context, id uint64) (w contracts.Withdraw
 }
 
 // paidWithoutRecord checks the claim of a withdrawal whose record is gone against what the user burnt. What a queued
-// and unpaid one is owed cannot be known from Custody: that fails.
+// and unpaid one is owed is read from Token, which keeps twice as many requests as Custody records.
 func (s *stress) paidWithoutRecord(ctx context.Context, c *customer) error {
 	got, err := s.e.USDCBalance(ctx, c.polygon.Address)
 	if err != nil {
 		return err
 	}
 	if got == 0 && c.outcome == "queued" {
-		return fmt.Errorf("withdrawal %d is queued and its record is gone: what it is owed is not known", c.burn)
+		b, ok, err := s.e.Ten.Token.Burn(ctx, c.burn)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("withdrawal %d is queued and Custody and Token keep it no more: what it is owed is not known", c.burn)
+		}
+		if b.To != c.polygon.Address || b.Amount <= 0 || b.Amount > c.burnt {
+			return fmt.Errorf("withdrawal %d: Token's request is %s to %s, the user burnt %s for %s", c.burn, b.Amount, b.To,
+				c.burnt, c.polygon.Address)
+		}
+		s.owed += b.Amount
+		return nil
 	}
 	if got == 0 {
 		if err := s.e.WaitPaid(ctx, c.burn); err != nil {

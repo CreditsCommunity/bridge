@@ -6,12 +6,14 @@
 package acceptance_test
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,9 +38,10 @@ type life struct {
 	ledger ledger
 	churn  float64 // of the operators' acts: 1 as the seeds had them, less for a quieter life
 	*chaos
-	day  int
-	made map[string]int64 // when a deposit or a withdrawal was made, ms
-	late map[string]bool
+	profiled bool // the heap profile is said once
+	day      int
+	made     map[string]int64 // when a deposit or a withdrawal was made, ms
+	late     map[string]bool
 	// next is the spare that applies next; joining the one whose application runs, -1 none; gone who left or was slashed.
 	next, joining int
 	gone          map[int]bool
@@ -388,8 +391,19 @@ func (l *life) sizes() string {
 			})
 		}
 	}
-	return fmt.Sprintf("heap %d MB, %d goroutines, store %d KB, %d published files %d KB", m.HeapAlloc>>20,
-		runtime.NumGoroutine(), db>>10, files, pub>>10)
+	logs := 0
+	for _, x := range l.N {
+		logs += x.logs.size()
+	}
+	if m.HeapAlloc > 400<<20 && !l.profiled { // once: what holds it
+		l.profiled = true
+		var b bytes.Buffer
+		if err := pprof.Lookup("heap").WriteTo(&b, 1); err == nil {
+			l.t.Logf("heap profile\n%.60000s", b.String())
+		}
+	}
+	return fmt.Sprintf("heap %d MB, of it logs %d MB, %d goroutines, store %d KB, %d published files %d KB", m.HeapAlloc>>20,
+		logs>>20, runtime.NumGoroutine(), db>>10, files, pub>>10)
 }
 
 // prime gives the running relayers the blocks of the hours jumped over. An armed kill may strike in it: such a process

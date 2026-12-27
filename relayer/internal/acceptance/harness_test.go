@@ -620,6 +620,13 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	return b.b.Write(p)
 }
 
+// size is the memory it holds.
+func (b *logBuffer) size() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Cap()
+}
+
 func (b *logBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

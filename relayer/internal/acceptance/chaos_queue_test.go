@@ -191,12 +191,18 @@ func (h *chaos) drain(rounds int) {
 		for _, p := range h.procs { // nothing dies any more
 			p.killSend, p.killWrite = 0, 0
 		}
+		for _, x := range h.N { // one that died in the last round is needed to vote, and nothing else starts it now
+			if !x.up {
+				x.start()
+			}
+		}
 		h.holding = math.MaxInt
 		id := h.proposedWith("minDeposit", "", "3")
 		// a passed proposal is an approved vault action once somebody executes it
 		_, err := h.W.Gov(0).Execute(ctx, id)
 		must(h.t, err)
 		h.holding = h.round + heldRounds
+		h.proposed = h.round
 	}
 	for len(h.queueOpen()) > 0 && h.round-start < rounds {
 		h.step()
@@ -208,6 +214,8 @@ func (h *chaos) drain(rounds int) {
 		}
 	}
 	h.t.Logf("queue drained %d rounds after settling", h.round-start)
+	// a queue that was paid before the relayers came to send the update never stood beside one
+	h.beside = h.proposed > 0 && h.round-h.proposed > 2
 	h.quiet = false
 	if open := h.queueOpen(); len(open) > 0 {
 		h.dump()
@@ -254,7 +262,7 @@ func (h *chaos) checkQueue() {
 		}
 	}
 	h.t.Logf("updates held: %d", h.events["update held"])
-	if h.holding > 0 && h.events["update held"] == 0 {
+	if h.beside && h.events["update held"] == 0 {
 		h.fail("no update was held back: the run did not see a payment beside a waiting update")
 	}
 	h.t.Logf("queue: %d claims queued, %d paid by %d relayer payments, %d of which found nothing to pay", len(queued),

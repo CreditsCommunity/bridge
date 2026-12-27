@@ -336,6 +336,9 @@ type chaos struct {
 	unsent map[int]waitingSend
 	// holding is the round until which updates of heldKind are not taken
 	holding int
+	// proposed is the round in which that update was passed, and beside whether the queue was still open some rounds later
+	proposed int
+	beside   bool
 }
 
 func newChaos(t *testing.T, seed int64, o options) *chaos {

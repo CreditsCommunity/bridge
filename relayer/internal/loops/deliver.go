@@ -25,6 +25,10 @@ import (
 const (
 	// minDelivery is the smallest claim Exchange emits: 0.001 CS.
 	minDelivery = units.CS(1000)
+	// ownFee is the CS of its own from which a depositor is left to collect its claim itself: 0.1 CS, the highest fee a
+	// wallet signs for claimCs, which costs about 0.026 CS. Less is dust that anybody could send it to stop the
+	// delivery.
+	ownFee = units.CS(100_000)
 	// sweepAfterMs is how long a claim is untouched before anybody's relayer delivers it (spec 7.6).
 	sweepAfterMs = 30 * 24 * 3_600_000
 	// Exchange takes a new claim of a buy or conversion only below 768 claims. From pressureFrom up, claims are
@@ -194,8 +198,8 @@ func (e *Env) storeDeliveries(r *deliverRun) error {
 	return err
 }
 
-// DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have no
-// CS of their own, then for the claims untouched for 30 days, and from 128 claims up for younger ones, the oldest first
+// DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have less
+// than 0.1 CS of their own, then for the claims untouched for 30 days, and from 128 claims up for younger ones, the oldest first
 // (spec 7.3 step 6, 7.6). Of those whose turn here has come, the longest due go first. A refused delivery backs off and
 // leaves its place to the next one.
 func DeliverStep(ctx context.Context, e *Env) error {
@@ -292,13 +296,13 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 	return nil
 }
 
-// deliverDue sends the claim of a depositor whose turn has come, unless it has CS of its own and collects it itself.
+// deliverDue sends the claim of a depositor whose turn has come, unless it has ownFee of its own and collects it itself.
 func (e *Env) deliverDue(ctx context.Context, run *deliverRun, k string, d Delivery, c contracts.Claim) error {
 	own, err := e.Chain.Balance(ctx, c.Wallet)
 	if err != nil {
 		return fmt.Errorf("loops: balance: %w", err)
 	}
-	if own > 0 {
+	if own >= ownFee {
 		run.drop(false, k)
 		return nil
 	}
@@ -321,8 +325,8 @@ func (e *Env) dropTaken(ctx context.Context, run *deliverRun, k string) error {
 	return nil
 }
 
-// lookAt is the first look at a depositor: once its credit is applied it gets its turn, or is dropped. Whether it has
-// CS of its own is read when the turn comes.
+// lookAt is the first look at a depositor: once its credit is applied it gets its turn, or is dropped. What CS of its
+// own it has is read when the turn comes.
 func (e *Env) lookAt(ctx context.Context, run *deliverRun, done *donePages, k string,
 	claims map[string]contracts.Claim) error {
 	d := run.book.Depositors[k]

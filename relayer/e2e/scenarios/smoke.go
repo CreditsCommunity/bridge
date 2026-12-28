@@ -55,7 +55,7 @@ func smoke(e *harness.Env) []Scenario {
 		{"ctl", func(ctx context.Context) (string, error) { return operator(ctx, e) }},
 		{"deposit-and-conversion", func(ctx context.Context) (string, error) {
 			// The seller's CS is what the conversion buys. The user starts with none, as a newcomer: the relayers deliver
-			// what the conversion bought (deliverCs, only for a wallet with no CS), and it pays the fee of the burn.
+			// what the conversion bought (deliverCs, only for a wallet with less than 0.1 CS), and it pays the fee of the burn.
 			if err := e.Credits.Transfer(ctx, e.Master, seller.Public(), 600*cs); err != nil {
 				return "", err
 			}

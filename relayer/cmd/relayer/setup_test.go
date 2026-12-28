@@ -186,6 +186,13 @@ func TestSetupWithoutNodeKey(t *testing.T) {
 	must(t, os.Mkdir(data, 0o700))
 	keyFile(t, filepath.Join(data, "NodePrivate.txt"), text)
 	r.cfg.Keys.NodeDataDir, r.cfg.Keys.NodeUser = data, "node user"
+	keysDir := r.cfg.Keys.Dir + " of 'the' relayer"
+	must(t, os.Rename(r.cfg.Keys.Dir, keysDir))
+	r.cfg.Keys.Dir = keysDir
+	for _, p := range []*string{&r.cfg.Credits.NodeKeyFile, &r.cfg.Polygon.SignerKeyFile,
+		&r.cfg.Polygon.SubmitterKeyFile} {
+		*p = filepath.Join(keysDir, filepath.Base(*p))
+	}
 	out, err := r.setup()
 	if err == nil {
 		t.Fatal("no error")
@@ -226,7 +233,7 @@ func TestSetupWithoutNodeKey(t *testing.T) {
 		if err == nil {
 			t.Fatal("taken")
 		}
-		contains(t, out, asSelf(t)+"rm "+r.cfg.Credits.NodeKeyFile, line[1])
+		contains(t, out, asSelf(t)+"rm "+quote(r.cfg.Credits.NodeKeyFile), line[1])
 	}
 }
 

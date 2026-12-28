@@ -109,6 +109,18 @@ sudo -u credits-relayer relayer ctl status -config /etc/credits-relayer/config.t
 Le stesse informazioni si vedono con `relayer-tui` (stesso utente, stesso `-config`) e nella console web, se la si
 attiva nella configurazione.
 
+### Prima di votare un candidato
+
+Dopo il lancio si vota anche sui nuovi candidati. Le deleghe di un candidato possono venire da wallet della stessa
+persona. Il relayer mostra che cosa potrebbe collegarli:
+
+```sh
+sudo -u credits-relayer relayer ctl links -config /etc/credits-relayer/config.toml <id del relayer o wallet>
+```
+
+È solo un'informazione: non cambia condizioni né voti, e un legame non è una prova. Se il nodo non ha tutto lo
+storico, il comando dice che i legami non sono stati controllati, mai che non ce ne sono.
+
 ## 7. Firma della genesi (solo fondatori)
 
 La fanno solo i fondatori concordati, una volta, quando tutti i contratti sono pubblicati. Prima i fondatori si

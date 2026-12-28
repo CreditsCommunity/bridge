@@ -108,6 +108,18 @@ sudo -u credits-relayer relayer ctl status -config /etc/credits-relayer/config.t
 The same is shown by `relayer-tui` (same user, same `-config`) and by the web console, if you turn it on in the
 configuration.
 
+### Before you vote on an applicant
+
+After the launch you also vote on new applicants. The delegations of an applicant may come from wallets of one
+holder. The relayer shows what may link them:
+
+```sh
+sudo -u credits-relayer relayer ctl links -config /etc/credits-relayer/config.toml <relayer id or wallet>
+```
+
+It is information only: it changes no condition and no vote, and a link is not a proof. If your node does not have the
+whole history, it says that the links were not checked, never that there are none.
+
 ## 7. Genesis signature (founders only)
 
 Only the agreed founders do this, once, when the whole set of contracts is published. All founders agree first on

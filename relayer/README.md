@@ -1295,8 +1295,9 @@ From the one-year delegations that count today, one hop back:
   donors, or is its node or `csReturn` wallet.
 
 A transfer counts when it came before the donor's delegation, and a source when what it sent is at least 10 % of
-what the donor delegated. A source that pays 20 wallets or more (an exchange, a service) is shown and said to be
-no sign on its own.
+what the donor delegated. A source that sends to 20 wallets or more, each at least a tenth of what the donors got
+from it on average, may be an exchange or a service: the notice says so beside the link. Anybody can do that on
+purpose, so the link still counts among the possible ones.
 
 ```
 relayer ctl links <relayer id or wallet>

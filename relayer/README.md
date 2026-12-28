@@ -1281,6 +1281,41 @@ Notes:
   deposits are minted. What reads the held view waits: withdrawing a bond (`no vault view yet`; a release takes 30
   days anyway) and a migration.
 
+## Linked wallets behind an applicant
+
+The delegation rule counts donors by wallet, so one holder can fund two wallets and delegate from both. No
+condition excludes that: one more hop would evade it, it would hit honest donors, and anybody could disqualify a
+rival by sending CS to its donors. Instead, whoever votes is shown what may link the wallets. It changes no
+condition, attestation, vote or signature.
+
+From the one-year delegations that count today, one hop back:
+
+- **direct**: a donor received CS from the applicant's node wallet or `csReturn` wallet, or is that wallet;
+- **common source**: two donors received CS from the same wallet, or one donor from another;
+- **across relayers**: a donor, or a wallet that funded one, delegates to another relayer or applicant, funds its
+  donors, or is its node or `csReturn` wallet.
+
+A transfer counts when it came before the donor's delegation, and a source when what it sent is at least 10 % of
+what the donor delegated. A source that pays 20 wallets or more (an exchange, a service) is shown and said to be
+no sign on its own.
+
+```
+relayer ctl links <relayer id or wallet>
+relayer links -node-api HOST:PORT -registry <Registry's address> <wallet>
+```
+
+`ctl status` and `ctl pending`, `relayer-tui` and the console show a line at each application; the first one says
+`links being read` while the histories are read in the background. The second command needs no configuration, key
+or store, for a node that votes and runs no relayer.
+
+**It needs a node with the whole history.** A pruned node, such as one started from a published snapshot, keeps
+only the newest blocks and gives none of the older transfers: the result then says that the links were not checked,
+or from which date the history was read, never that there are none. Such a node can give `-node-api` the address of
+somebody's full node: the answer is then that node's word, so ask a second one too, and not the applicant's own.
+
+Bounds of one reading: 10 pages of 100 transactions for each wallet, 200 wallets, 90 seconds. What they leave out
+is said.
+
 ## Running the relayer
 
 ```sh

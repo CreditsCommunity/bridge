@@ -493,7 +493,12 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    and the active relayers. An applicant is admitted with yes votes from one third of the active
    relayers **and** one third of all eligible voters. The 500,000 CS requirement is what makes
    voters costly to multiply; the residual risk is one holder able to back several voters with
-   500,000 CS each. Measured on mainnet (knowledge base, trusted-seat concentration): 17 of the
+   500,000 CS each. The delegation rule counts donors by wallet, so one holder can also meet it with two
+   wallets of its own; nothing excludes this, because one more hop would evade an exclusion, honest donors
+   would be hit, and a transfer sent on purpose could disqualify a rival. The relayer software instead shows
+   who votes the possible links between an applicant's donors, the applicant and the other relayers, one hop
+   deep, as far as the node read keeps the history; this is information only and changes no condition,
+   attestation or vote. Measured on mainnet (knowledge base, trusted-seat concentration): 17 of the
    stake-eligible nodes send their rewards to one address and 7 are delegated by one holder, so
    one operator can hold a large share of the eligible voters; it still cannot admit anyone
    without one third of the relayers, and relayers below a majority cannot admit anyone without one third

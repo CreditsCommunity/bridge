@@ -1,5 +1,5 @@
 // Command relayer: `relayer run` runs a relayer, `relayer version` says which build it is, and the other commands
-// are the operator's setup commands (spec 5.14).
+// are the operator's setup commands (spec 5.14): `relayer setup` walks through them.
 package main
 
 import (
@@ -52,6 +52,7 @@ func command(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 		_, err = fmt.Fprintf(out, "tag %s\nversion %s\n", version.Tag, hash)
 		return err
 	}
-	o := &operator{in: in, out: out, now: time.Now, load: loadConfig, connect: connect, version: version.Hash}
+	o := &operator{in: in, out: out, now: time.Now, load: loadConfig, connect: connect, version: version.Hash,
+		loadSetup: loadSetupConfig, terminal: func() bool { return isTerminal(in) }}
 	return o.run(ctx, args)
 }

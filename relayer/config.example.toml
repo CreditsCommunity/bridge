@@ -48,10 +48,11 @@ rpc = [
   "https://rpc-amoy.polygon.technology",
   "https://polygon-amoy-bor-rpc.publicnode.com",
 ]
-# Polygon signing key (evmSigner), inside keys.dir.
-signer_key_file = "/var/lib/credits-relayer/keys/signer.key"
+# Polygon signing key (evmSigner), inside keys.dir. relayer setup makes it, and writes its address to
+# RelayerSignerPublic.txt beside it.
+signer_key_file = "/var/lib/credits-relayer/keys/RelayerSignerPrivate.txt"
 # Key of the account that pays the vault transactions, inside keys.dir.
-submitter_key_file = "/var/lib/credits-relayer/keys/submitter.key"
+submitter_key_file = "/var/lib/credits-relayer/keys/RelayerGasPrivate.txt"
 # The operator's Polygon wallet (0x address); not the signing key's address.
 polygon_wallet = ""
 # A claim sent through another contract is read from debug_traceTransaction. Two RPCs above must give it and agree;

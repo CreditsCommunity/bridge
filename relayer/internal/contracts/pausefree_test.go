@@ -9,7 +9,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 )
 
-// getPause and getMarket read no block time (spec 9.30): plain getters, nothing paid and nothing counted.
+// getPause, getMarket and getCreditWindow read no block time (spec 9.30): plain getters, nothing paid and nothing counted.
 func TestPauseAndMarketAreFreeGetters(t *testing.T) {
 	h, n := newStub(t)
 	set := answers(t, "token", "getSignerSet")
@@ -17,6 +17,8 @@ func TestPauseAndMarketAreFreeGetters(t *testing.T) {
 		switch tx.SmartContract.Method {
 		case "getSignerSet":
 			return success(str(ret(set[len(set)-1])))
+		case "getCreditWindow":
+			return success(str("0.000000|200000.000000"))
 		case "getMarket":
 			return success(str("0.050000|0.047500|0.060000|19675|0.000000|0.000000"))
 		}
@@ -30,11 +32,14 @@ func TestPauseAndMarketAreFreeGetters(t *testing.T) {
 	if _, err := NewExchange(n, signer, address0, maxFee(), tr).Market(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := NewExchange(n, signer, address0, maxFee(), tr).CreditWindow(ctx); err != nil {
+		t.Fatal(err)
+	}
 	plain := map[string]bool{}
 	for _, tx := range h.readCalls() {
 		plain[tx.SmartContract.Method] = tx.SmartContract.ForgetNewState
 	}
-	if !plain["getPause"] || !plain["getMarket"] || len(h.sentCalls()) != 0 || st.count != 0 {
+	if !plain["getPause"] || !plain["getMarket"] || !plain["getCreditWindow"] || len(h.sentCalls()) != 0 || st.count != 0 {
 		t.Fatal(plain, len(h.sentCalls()), st.count)
 	}
 }

@@ -344,7 +344,7 @@ func TestTimedGettersNeverPlain(t *testing.T) {
 			paid[c.target.String()+"."+c.method] = true
 		}
 	}
-	for _, m := range []string{"Exchange.getBandDay", "Exchange.getCreditWindow",
+	for _, m := range []string{"Exchange.getBandDay",
 		"Attest.getConditions", "Attest.getTrust", "Attest.getReportDays", "Tally.getApplication", "Gov.getProposal",
 		"Gov.getSlash"} {
 		if !paid[m] {

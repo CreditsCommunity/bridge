@@ -222,7 +222,7 @@ def test_per_credit_caps_buy_nothing(deploy, clock):
 
 def test_window_200000_applied_volume_rest_returned(deploy, clock):
     """H2: the kind-0 and kind-1 volume applied in any rolling 24 hours ≤ MAX_CREDIT; a credit beyond the room
-    spends the room and returns the rest; the getter answers at the current time, without a call. F1-3: a buy
+    spends the room and returns the rest; the getter answers at the hour of the last call (it reads no time). F1-3: a buy
     (kind 0) spends only while the window holds less than 150,000, a conversion uses all of it."""
     x = setup(deploy, clock)
     x.ask(S1, "10000000", "0.05")
@@ -242,14 +242,18 @@ def test_window_200000_applied_volume_rest_returned(deploy, clock):
     clock.set(t + 24 * HOUR - 1)
     assert window(x) == "150010.000000|49990.000000"
     clock.set(t + 24 * HOUR)                                        # the hour of credit 0 rolls out
+    assert window(x) == "150010.000000|49990.000000"                # no call since: the room did not grow
+    x.c.ok(x.relayer, "register")
     assert window(x) == "10.000000|199990.000000"
     x.credit(4, 0, BUYER, 200_000 * U)                              # partial: up to 150,000 in the window
     assert applied(x, 4)[:2] == (Decimal("200000"), Decimal("149990"))
     assert debits_of(x, 4) == [(1, cm.b58(S1), Decimal("149990")), (0, cm.b58(BUYER), Decimal("50010"))]
     assert window(x) == "150000.000000|50000.000000"
     clock.set(t + 36 * HOUR)
+    x.c.ok(x.relayer, "register")
     assert window(x) == "149990.000000|50010.000000"
     clock.set(t + 60 * HOUR)
+    x.c.ok(x.relayer, "register")
     assert window(x) == "0.000000|200000.000000"
     x.i4()
 

@@ -18,6 +18,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -274,10 +275,7 @@ func (w *walk) remedy(files []string) string {
 	}
 	data, err := os.Stat(c.NodeDataDir)
 	if errors.Is(err, fs.ErrPermission) {
-		folder := blocking(c.NodeDataDir)
-		return fmt.Sprintf("the relayer's user cannot pass through %s. Run:\n\n  sudo chmod o+x %s\n\n"+
-			"It lets others pass through that folder, not list or read it; files inside that are readable by all become "+
-			"reachable. Then run setup again.", folder, quote(folder))
+		return accessRemedy(w.me, blocking(c.NodeDataDir), folderOwner, userName)
 	}
 	if err != nil || !data.IsDir() {
 		return "set keys.node_data_dir in " + w.path + " to the node's folder, and let the relayer's user pass through " +
@@ -314,14 +312,82 @@ func (w *walk) remedy(files []string) string {
 	return "see the rules in relayer-guide.md: keys.dir outside the node's folder, every key file inside keys.dir"
 }
 
-// blocking is the highest folder above path that the running user cannot pass through.
+// blocking is the folder of path that the running user cannot pass through, by its real name: links are followed.
 func blocking(path string) string {
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		// the first folder, going up, that can be looked at: what is in it cannot, so it gives no search permission
-		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrPermission) {
-			return dir
+	done := string(filepath.Separator)
+	rest := strings.Split(filepath.Clean(path), string(filepath.Separator))
+	for links := 0; len(rest) > 0; {
+		next := filepath.Join(done, rest[0])
+		info, err := os.Lstat(next)
+		switch {
+		case err != nil: // what is in done cannot be looked at
+			return done
+		case info.Mode()&fs.ModeSymlink != 0 && links < 40:
+			links++
+			target, err := os.Readlink(next)
+			if err != nil {
+				return done
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(done, target)
+			}
+			done = string(filepath.Separator)
+			rest = append(strings.Split(filepath.Clean(target), string(filepath.Separator)), rest[1:]...)
+		default:
+			done, rest = next, rest[1:]
 		}
 	}
+	return done
+}
+
+// accessRemedy says how to let the relayer's user, and nobody else, pass through folder. The command runs as the
+// folder's owner. As root it is given only when the folder and all above it are root's and nobody else can write in
+// them: else root could be led to another folder.
+func accessRemedy(me, folder string, stat func(string) (int, fs.FileMode, error), name func(int) string) string {
+	uid, _, err := stat(folder)
+	if err != nil {
+		return fmt.Sprintf("the relayer's user cannot pass through %s, which cannot be read: %v", folder, err)
+	}
+	as := "sudo "
+	if uid != 0 {
+		owner := name(uid)
+		if owner == "" {
+			owner = "#" + strconv.Itoa(uid)
+		}
+		as += "-u " + quote(owner) + " "
+	} else {
+		for dir := folder; ; dir = filepath.Dir(dir) {
+			u, mode, err := stat(dir)
+			if err != nil || u != 0 || mode.Perm()&0o022 != 0 {
+				return fmt.Sprintf("the relayer's user cannot pass through %s, and %s is not a folder that only root can "+
+					"change: these folders must be fixed first (owned by root, not writable by group or others)", folder, dir)
+			}
+			if dir == filepath.Dir(dir) {
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("the relayer's user cannot pass through %s. Run:\n\n  %ssetfacl -m u:%s:x -- %s\n\n"+
+		"It lets the relayer's user alone pass through that folder, not list or read it; files inside that are readable "+
+		"by all become reachable to it. If setfacl is not there, install the acl package. Then run setup again.",
+		folder, as, me, quote(folder))
+}
+
+func folderOwner(path string) (int, fs.FileMode, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	return ownerOf(info), info.Mode(), nil
+}
+
+// userName is the name of the user uid, empty when the system knows none.
+func userName(uid int) string {
+	u, err := user.LookupId(strconv.Itoa(uid))
+	if err != nil {
+		return ""
+	}
+	return u.Username
 }
 
 func ownerOf(info fs.FileInfo) int {

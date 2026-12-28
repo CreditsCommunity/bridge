@@ -37,9 +37,10 @@ sudo ./relayer/install-relayer.sh --node-dir <cartella del nodo>
 ```
 
 `<cartella del nodo>` è la cartella in cui gira il nodo. Se sta sotto una home in cui gli altri non possono
-entrare (permessi 0750, quelli predefiniti di Ubuntu), `setup` indica la cartella che blocca: eseguire
-`sudo chmod o+x <quella cartella>`. Permette agli altri di attraversarla, non di elencarla né di leggerla; i file al
-suo interno leggibili da tutti diventano raggiungibili.
+entrare (permessi 0750, quelli predefiniti di Ubuntu), `setup` indica la cartella che blocca e il comando, da eseguire
+come proprietario della cartella: `sudo -u <proprietario> setfacl -m u:credits-relayer:x -- <quella cartella>`.
+Permette solo all'utente del relayer di attraversarla, non di elencarla né di leggerla; i file al suo interno
+leggibili da tutti gli diventano raggiungibili. Se manca `setfacl`, installare il pacchetto `acl`.
 
 Mostra cosa farà e chiede conferma. Chiede anche se copiare la chiave del nodo: al relayer serve. Da quel momento
 la chiave è in due punti della stessa macchina. **Non usarla mai in un secondo nodo.**

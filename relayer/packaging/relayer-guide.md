@@ -36,8 +36,10 @@ sudo ./relayer/install-relayer.sh --node-dir <node folder>
 ```
 
 `<node folder>` is the folder your node runs in. If it is under a home directory that others cannot enter (mode
-0750, Ubuntu's default), `setup` names the folder that blocks: run `sudo chmod o+x <that folder>`. It lets others
-pass through, not list or read; files inside that are readable by all become reachable.
+0750, Ubuntu's default), `setup` names the folder that blocks and the command, run as the folder's owner:
+`sudo -u <owner> setfacl -m u:credits-relayer:x -- <that folder>`. It lets the relayer's user alone pass through, not
+list or read; files inside that are readable by all become reachable to it. If `setfacl` is missing, install the
+`acl` package.
 
 It shows what it will do and asks. It also asks whether to copy your node's key: the relayer needs it. From
 then on the key is in two places on this machine. **Never run that key in a second node.**

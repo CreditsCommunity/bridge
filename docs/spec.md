@@ -2465,7 +2465,8 @@ may be behind the history the node has just given. So a relayer that reads `getP
 end, `fullUntil`) and, after a `pause`, either names the pauser as `by` or `second` or was asked for when the node's last
 block was already past the call's outcome. Until then the pause state is unknown to it, and it reads again. An approval
 only makes the pause less strict, and a member can repeat one in every block: an answer of the approved episode or a later
-one is believed, and while it may not include the approval it is read again, so that the end of the episode is seen.
+one is believed, and while it may not include the approval it is read again, so that the end of the episode is seen. An older answer asked for more than 10
+blocks after the believed one can only mean that the believed block was rolled back: it is believed, with a warning.
 
 The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-every-cycle)).
 

@@ -448,6 +448,23 @@ func replayGuard(e *harness.Env) (p archive.Protected, err error) {
 	return archive.ProtectedPaths(c), nil
 }
 
+// settled tries a replay again, every pause for at most limit, while the newest call has no outcome yet: the relayers
+// go on sending, and the network writes a call's outcome some blocks after the call.
+func settled(ctx context.Context, limit, pause time.Duration, try func() error) error {
+	deadline := time.Now().Add(limit)
+	for {
+		err := try()
+		if !errors.Is(err, archive.ErrUnresolved) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+}
+
 // replay rebuilds the records of Token, Mint and Custody from the real node's history on the community executor
 // (spec 7.10), and times it. The rebuilt burns and credits of Token and mint orders of Mint are compared with the ones
 // the contracts hold, and Custody's withdrawals with the rebuilt burns.
@@ -484,7 +501,15 @@ func (m *measures) replay(ctx context.Context) (string, error) {
 			}
 			bounded, cancel := context.WithTimeout(ctx, 8*time.Minute)
 			start := time.Now()
-			state, err := r.Replay(bounded, key, func(archive.ReplayState) bool { return false })
+			var state archive.ReplayState
+			err = settled(bounded, time.Minute, 2*time.Second, func() (err error) {
+				start = time.Now()
+				state, err = r.Replay(bounded, key, func(archive.ReplayState) bool { return false })
+				if err != nil && state != nil {
+					state.Close()
+				}
+				return err
+			})
 			if err != nil {
 				cancel()
 				return "", fmt.Errorf("replay of %s on the %s executor: %w", c.name, executor.name, err)

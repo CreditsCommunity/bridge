@@ -30,7 +30,7 @@ jobs:
         with:
           version: v1.10.1
       - name: Install dependencies (pinned, see contracts/evm/README.md)
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
       - name: Format
         run: forge fmt --check
       - name: Build and size gate

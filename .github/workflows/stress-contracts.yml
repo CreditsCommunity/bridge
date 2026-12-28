@@ -114,7 +114,7 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.10.1
-      - run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+      - run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
       - name: Stress
         run: |
           forge test -vv --gas-limit 100000000000 --fuzz-seed ${{ matrix.row.seed }} ${{ matrix.row.args }} | tee ../../stress.log

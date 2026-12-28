@@ -245,7 +245,7 @@ jobs:
           version: v1.10.1
       - name: Install dependencies (pinned, see contracts/evm/README.md)
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
       - name: Regenerate and diff
         run: |
           make -C relayer abi
@@ -277,7 +277,7 @@ jobs:
       - name: Build the vault
         working-directory: contracts/evm
         run: |
-          forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+          "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
           forge build --skip test --skip script
 
       - name: Anvil tests
@@ -416,7 +416,7 @@ jobs:
           version: v1.10.1
       - name: Contract libraries
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
 
       - uses: actions/setup-node@v4
         with:
@@ -501,7 +501,7 @@ jobs:
           version: v1.10.1
       - name: Contract libraries
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
 
       - uses: actions/setup-node@v4
         with:
@@ -613,7 +613,7 @@ jobs:
           version: v1.10.1
       - name: Contract libraries
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
 
       - uses: actions/setup-node@v4
         with:
@@ -732,7 +732,7 @@ jobs:
           version: v1.10.1
       - name: Contract libraries
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
 
       - uses: actions/setup-node@v4
         with:
@@ -819,7 +819,7 @@ jobs:
           version: v1.10.1
       - name: Contract libraries
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
 
       - uses: actions/setup-node@v4
         with:
@@ -909,7 +909,7 @@ jobs:
           version: v1.10.1
       - name: Contract libraries
         working-directory: contracts/evm
-        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
 
       - uses: actions/setup-node@v4
         with:

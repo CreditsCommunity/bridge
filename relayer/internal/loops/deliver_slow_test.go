@@ -401,3 +401,25 @@ func walletBytes(i int) []byte {
 	w := wallet(i)
 	return w[:]
 }
+
+// TestAThousandQueuedDepositorsDoNotCutTheStep: 768 with a claim and 256 whose credit is not applied.
+func TestAThousandQueuedDepositorsDoNotCutTheStep(t *testing.T) {
+	t.Parallel()
+	x := newPressure(t, 3)
+	entries := x.queued(t, 2000, 768, 0)
+	for i := range 256 {
+		entries = append(entries, entry(wallet(5000+i), uint64(1_000_000+i), 0))
+	}
+	x.queue(t, entries)
+	x.jump(t, time.Minute)
+	s := x.slow(t)
+	sent := 0
+	for range 6 {
+		began := time.Now()
+		sent += s.run(t)
+		t.Log("a step's own work took", time.Since(began))
+	}
+	if sent < 12 || x.withoutTurn(t) != 256 || len(x.book(t, 0).Depositors) < 1000 {
+		t.Fatal("sent", sent, "without turn", x.withoutTurn(t), "queued", len(x.book(t, 0).Depositors))
+	}
+}

@@ -73,6 +73,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day |
 | 9.29 | 2026-12-27 | Relayer only (§7.6). In a load run 64 % of the `deliverCs` calls (2,959 of 4,614) were refused and paid: a call cannot be read before it is sealed (about 2.6 s), and every relayer went through the claims it might deliver in one order, so that those behind caught up with the first and paid for the same claims. Each relayer now sends first the claims whose turn there came first: those it is the first for, then those of a relayer that did not send them in time. A step, which is cut after 20 s, sends for the depositors whose turn has come reading and sending one after the other, gives the new ones their turn, then sweeps, each part for its share of the time: reading all of them before the first send left no time to send under load (load run of revision 9.29, every run of `Deliver` cut). The turns, their times, the 16 a step and the thresholds are unchanged |
 | 9.28 | 2026-12-27 | Relayer only. A paid read a relayer makes before it signs (`getConditions`, `getApplication`) or a call of its admission and flag steps (`updateStatus`, `activate`) that a transient error stopped is made again after a wait, at most 8 times a day per subject. The conditions of the relayers a `ConditionsDay` lists are read over as many runs as they take, each once. No check before a signature and no contract changes (§5.8) |
 | 9.27 | 2026-12-27 | **Claims delivered earlier** (§5.7.3, §7.6, §9, §11; relayers only, no contract change). In a second load run the claims table stood at 700 to 799 for 5.5 minutes and a conversion found no room: with the thresholds of 9.21 a wave's claims, all younger than 10 minutes, had 68 places between 700 and 768. Early delivery now starts at 128 claims, not 512, and the 10 minutes' minimum ends at 256, not 700, so that a table at rest below 128 and a wave of 600 new claims stay below 768. The cost: relayers pay the delivery, about 0.02 CS each, of more of the buyers' claims, those above 127 that their owners have not collected. |
@@ -3216,6 +3217,9 @@ per cycle, oldest first (P4, R4). **Early delivery** (revision 9.21): a buy or a
 table holds fewer than 768, so from 128 claims up relayers also deliver claims younger than 30 days, oldest first and
 within the same 16, until the table is below 128 again (revision 9.27; 512 before). A claim credited or partly delivered less than 10 minutes ago is
 left to its owner, who may be collecting it, except from 256 claims up. A depositor's claim goes first, by its own turn.
+The queue of these depositors has no limit of its own (revision 9.31): it holds at most the 1,024 wallets with a claim
+and the depositors of the 256 credits of Exchange's window, and drops one only when its claim is gone or it has CS of
+its own.
 The turns are those of `deliverCs` (§7.10), by the wallet and the time the claim is untouched since, and the claim is
 read again before it is sent. That read does not show a call that is not sealed yet, so of the claims whose turn has
 come a relayer sends the longest due first, and not the oldest (revision 9.29; a depositor's claims likewise): its own

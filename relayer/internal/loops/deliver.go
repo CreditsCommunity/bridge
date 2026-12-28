@@ -38,9 +38,7 @@ const (
 	deliveriesPerStep = 16
 	claimPage         = 100
 	claimPages        = 20
-	// depositorsKept bounds the queue of depositors; what it misses the 30-day sweep delivers.
-	depositorsKept = 256
-	deliveryReport = "deliveries"
+	deliveryReport    = "deliveries"
 	// The parts of a DeliverStep, by the time from its start after which each takes on no further claim. While there is
 	// anything else to do the sends for the depositors end at dueSendsBy; the looks at the other depositors end at
 	// looksBy and the sweep at stepBudget, so that none takes another's time. What is under way has the rest of
@@ -75,11 +73,15 @@ func (b *deliveryBook) of(swept bool) Deliveries {
 	return b.Depositors
 }
 
+// queue notes the depositor of a conversion. None is turned away: with no CS for the fee of claimCs, a depositor left
+// out would wait for the sweep, 30 days. The queue stays small by what Exchange holds: a wallet with a claim is one of
+// at most 1,024, a credit not applied yet is within the window of 256 that CreditStep signs, and any other entry is
+// dropped when it is looked at.
 func (b *deliveryBook) queue(wallet [32]byte, credit uint64) {
 	k := base58.Encode(wallet[:])
 	cur, ok := b.Depositors[k]
 	// the same credit again, as while it cannot be signed, keeps its turn
-	if ok && cur.Credit == credit || !ok && len(b.Depositors) >= depositorsKept {
+	if ok && cur.Credit == credit {
 		return
 	}
 	b.Depositors[k] = Delivery{Credit: credit}
@@ -244,8 +246,6 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 	for k, d := range q {
 		c, ok := claims[k]
 		switch {
-		case d.Refusals >= 3:
-			run.drop(false, k)
 		case d.NotBeforeMs == 0:
 			fresh = append(fresh, k)
 		case !ok || c.CS < minDelivery:

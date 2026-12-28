@@ -11,6 +11,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // wave is n deposits at once, taken through the chains until each is converted, by relayers that queue them.
@@ -109,5 +110,35 @@ func TestARefusedDepositorStaysQueued(t *testing.T) {
 	x.deliver(t, 0)
 	if x.delivered(t)[w] != 1 {
 		t.Fatal("not sent")
+	}
+}
+
+// TestDustDoesNotTakeADepositorOut: anybody can send a new depositor 0.001 CS; only from 0.1 CS up does it pay the fee
+// of its claimCs, and only then is it left to collect its own.
+func TestDustDoesNotTakeADepositorOut(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		own  units.CS
+		sent int
+	}{
+		"0.001 CS":    {1_000, 1},
+		"0.099999 CS": {99_999, 1},
+		"0.1 CS":      {100_000, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newPressure(t, 3)
+			w := wallet(2000)
+			ws := wave(t, x.xcluster, 2000, 1)
+			x.W.SetBalance(w, c.own)
+			for range 5 {
+				x.step(t, time.Minute, 0, 1, 2)
+			}
+			if got := x.delivered(t)[ws[0]]; got != c.sent {
+				t.Fatal("sent", got)
+			}
+			if len(x.book(t, 0).Depositors) != 0 {
+				t.Fatal("still queued")
+			}
+		})
 	}
 }

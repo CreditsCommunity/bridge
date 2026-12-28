@@ -12,6 +12,7 @@ Go module `github.com/CreditsCommunity/bridge/relayer`, Go 1.22.
 | `make gen` | Fetches the Thrift IDL and generates the Go stubs (below). |
 | `make test` | `go vet ./...` and `go test ./...`. |
 | `make build TAG=<tag>` | Reproducible static binary into `bin/` (see "Running the relayer"). |
+| `make dist VERSION=x` | The reproducible Linux release archive into `dist/` (check: `scripts/test-dist.sh`). |
 | `make vectors` | Regenerates test vectors (no generators yet). |
 
 CI (`.github/workflows/relayer.yml`) runs `make -C relayer gen test`.
@@ -99,37 +100,11 @@ clean absolute paths (no `.` or `..`). The relayer user must be able to `stat`
 it refuses to start. `keys.insecure_same_user` lifts only the two "node's user"
 rules and is allowed on the development chain (31337) only.
 
-Systemd unit, `/etc/systemd/system/credits-relayer.service`:
-
-```ini
-[Unit]
-Description=Credits USDC bridge relayer
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=credits-relayer
-Group=credits-relayer
-ExecStart=/usr/local/bin/relayer run -config /etc/credits-relayer/config.toml
-Restart=on-failure
-RestartSec=10
-UMask=0077
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-# The store, the control socket and the published files; the keys stay read-only.
-ReadWritePaths=/var/lib/credits-relayer
-ReadOnlyPaths=/var/lib/credits-relayer/keys
-
-[Install]
-WantedBy=multi-user.target
-```
-
-If `publish.dir` or `store.path` is elsewhere, list those directories in
-`ReadWritePaths=` and nothing else. If the node's data directory is under
-`/home` or `/root`, `ProtectHome=yes` hides it and the start check fails: use
+The systemd unit is [`packaging/credits-relayer.service`](packaging/credits-relayer.service). If `publish.dir` or
+`store.path` is elsewhere, list those directories in its `ReadWritePaths=` and nothing else. If the node's data
+directory is under `/home` or `/root`, `ProtectHome=yes` hides it and the start check fails: use
 `ProtectHome=read-only` there.
+
 ## Certificates
 
 `internal/cert` is the catalogue of the 21 certificates: their canonical `relay` texts, payloads, keys, struct
@@ -1221,6 +1196,16 @@ Mint's and Rewards' histories are read from their first call, oldest first, at m
 `CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()`, which runs Token's lazy work, once in an hour slot nobody has taken; while Token is paused (no slot is taken then) once in an hour that has no snapshot yet, because a replay of Token's records is confirmed only by a snapshot of a later hour. `ExchangeWakeStep` calls Exchange's `register()` in the same way (random delay, once an hour), only while a replay of the debits waits for a snapshot of a later hour and the hour has none. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.
 
 ## Setup commands, bootstrap and genesis
+
+`relayer setup -config FILE` walks an operator through them, in a terminal, as the relayer's user, the relayer
+stopped: the isolation checks of the start; the signer and gas keys, made if missing
+(`RelayerSignerPrivate.txt`, `RelayerGasPrivate.txt`, each with a `...Public.txt` holding its address) and the secret
+of `relayer ctl`; the balances; the Polygon wallet's `Bind` signature, checked before anything is spent; then what
+`bond` and `apply` do, each spending call confirmed by typing `send`. It can be run again at any point, replaces
+nothing and never resends a payment of unknown outcome. Without contract addresses it stops after the balances.
+`relayer keys -config FILE` prints the node wallet, signer and gas addresses, also while the relayer runs.
+The operator's guides are [`packaging/relayer-guide.md`](packaging/relayer-guide.md) and
+[`relayer-guide.it.md`](packaging/relayer-guide.it.md); `make dist VERSION=x` builds the release archive with them.
 
 The setup commands run in their own process and refuse while the relayer runs ("relayer running: use relayer ctl").
 All take `-config relayer.toml`. Those that spend print the amount, the target and the network first, check the

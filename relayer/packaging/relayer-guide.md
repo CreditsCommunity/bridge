@@ -1,0 +1,158 @@
+# Running a USDC bridge relayer beside your Credits node
+
+A relayer is a second program that runs next to your node and helps the USDC bridge. It is optional. It is
+installed off and does nothing until you turn it on. Linux only.
+
+**The bridge contracts are not final yet.** There are no contract addresses to use today. You can install and
+prepare the keys now; the bond and the application come with a signed release.
+
+## What you need
+
+- A trusted Credits node with the full history (not a pruned one).
+- 100,000 CS in the node's wallet that are **not delegated**, plus a little for fees (the current design; the
+  contracts give the final figure). Other conditions, such as delegations received, are shown by the relayer.
+- At least 6 GB of memory for the node and the relayer together.
+- POL: at least 2 POL on the relayer's gas address, and a few cents on your own Polygon wallet.
+- Your own Polygon wallet (for example MetaMask or a hardware wallet). **Never put its key or recovery phrase
+  on the server.**
+- A second Credits wallet, not on the server, that receives the bond back and your rewards.
+- A public HTTPS address for your relayer (certificate included), and an address where other relayers can reach
+  your node's API.
+
+## 1. Install
+
+Update your node to a package that contains the relayer, then:
+
+```sh
+cd csnode
+sudo ./relayer/install-relayer.sh
+```
+
+It shows what it will do and asks. It also asks whether to copy your node's key: the relayer needs it. From
+then on the key is in two places on this machine. **Never run that key in a second node.**
+
+## 2. Fill in the configuration
+
+```sh
+sudo nano /etc/credits-relayer/config.toml
+```
+
+- `polygon_wallet`: the address (0x...) of your own Polygon wallet.
+- `public_url`: your relayer's public HTTPS address; `tls_cert` and `tls_key` if the relayer serves it itself.
+- The `[contracts]` section comes with the signed release.
+
+## 3. Guided set-up
+
+With the relayer stopped:
+
+```sh
+sudo -u credits-relayer relayer setup -config /etc/credits-relayer/config.toml
+```
+
+It checks the key folder, makes two new keys (the **signer** key, which signs, and the **gas** key, which holds
+POL), shows the balances, asks you to sign a message with your Polygon wallet, and then pays the bond and applies.
+Every payment is shown first and is sent only if you type `send`. You can stop at any point and run it again: it
+goes on from where it was and replaces nothing.
+
+Before the signed release it stops after the balances.
+
+## 4. Back up
+
+Copy these files to a safe place away from the server (for example a USB stick), and delete any other copy:
+
+- `/var/lib/credits-relayer/keys/RelayerSignerPrivate.txt`
+- `/var/lib/credits-relayer/keys/RelayerGasPrivate.txt`
+- your node's `NodePrivate.txt`
+
+Whoever has these files can act as your relayer. To see only the addresses (safe to share):
+
+```sh
+sudo -u credits-relayer relayer keys -config /etc/credits-relayer/config.toml
+```
+
+## 5. Start
+
+```sh
+sudo systemctl enable --now credits-relayer
+journalctl -u credits-relayer -f
+```
+
+## 6. See whether you are eligible
+
+```sh
+sudo -u credits-relayer relayer ctl status -config /etc/credits-relayer/config.toml
+```
+
+The same is shown by `relayer-tui` (same user, same `-config`) and by the web console, if you turn it on in the
+configuration.
+
+## 7. Genesis signature (founders only)
+
+Only the agreed founders do this, once, when the whole set of contracts is published. All founders agree first on
+the contract addresses, the vault, the price and the start time `-t0`, and put the same `founders` list in the
+configuration.
+
+1. Start the relayer once and let it run for a few minutes, then stop it: `sudo systemctl stop credits-relayer`.
+2. Run `sudo -u credits-relayer relayer genesis-sign -config /etc/credits-relayer/config.toml` with the values the
+   founders agreed (`-token`, `-mint`, `-custody`, `-bonds`, `-exchange`, `-attest`, `-tally`, `-rewards`, `-gov`,
+   `-vault`, `-conservative-price`, `-t0`).
+3. Compare the genesis hash it shows with the other founders. Only if it is the same, type `sign`. A genesis is
+   signed once and for ever. If it refuses, do not add override options without agreeing with the others.
+4. Start the relayer again: `sudo systemctl start credits-relayer`.
+
+## If the server is compromised
+
+If somebody else got into the server, treat **the signer key, the gas key and the node key as stolen**. Having two
+separate keys does not protect against this. The thief can act as your relayer, spend the CS and POL on the
+server, and make you lose the bond by signing a false claim. Without your Polygon wallet the thief cannot leave,
+change your return wallet, change your signer key, or take the bond or the rewards.
+
+Do these in order. Do not reuse the old server. `CONFIG` below is `/etc/credits-relayer/config.toml`.
+
+1. **Stop the relayer** on that server (`sudo systemctl disable --now credits-relayer`) and take the server off
+   the network. This does not take the keys back from the thief. **Tell the other relayer operators now**, in the
+   community channels: the software sends them no message.
+2. **Prepare a clean machine** with a full node and the relayer. Do not start any node with the old node key.
+   From your backups, copy the old node key to `keys/node.key` and the old signer key to its usual file (you need
+   the old signer key until the new one is in force). Copy your configuration, with new RPC API keys, a new TLS
+   certificate and a new console token.
+3. **Make a new gas key and a new signer key:**
+
+   ```sh
+   sudo -u credits-relayer relayer keygen -out /var/lib/credits-relayer/keys/RelayerGas2Private.txt
+   sudo -u credits-relayer relayer keygen -out /var/lib/credits-relayer/keys/RelayerSigner2Private.txt
+   ```
+
+   In the configuration, set `submitter_key_file` to the new gas file. Leave `signer_key_file` on the old one for
+   now. Back up the two new files. Then run the guided set-up once (step 3 of this guide): it prepares what
+   `relayer ctl` needs, and for a member that has already applied it sends nothing.
+4. **Register the new gas key** (only once the bridge is running and you are an active member). With the relayer
+   stopped:
+
+   ```sh
+   sudo -u credits-relayer relayer submitter-calldata -config CONFIG
+   ```
+
+   From your own computer, send the transaction it prints (`to`, `data`, no value) with your Polygon wallet. The
+   old gas key is then no longer refunded by the bridge.
+5. **Start the relayer and rotate the signer key:**
+
+   ```sh
+   sudo systemctl start credits-relayer
+   sudo -u credits-relayer relayer ctl rotate-signer -config CONFIG \
+     --new-key /var/lib/credits-relayer/keys/RelayerSigner2Private.txt
+   ```
+
+   It shows the message your Polygon wallet must sign, on your own computer. When `relayer ctl status` says to
+   restart now, set `signer_key_file` to the new file and restart. This works only for an active (or inactive)
+   member and after the bridge has started. **If you have only applied, or the bridge has not started yet, the
+   signer key cannot be changed this way today**: ask the other operators before doing anything else.
+6. **Move the POL left** on the old gas address. The relayer has no command for this: import the old gas key from
+   your backup into a wallet and send the POL to the new gas address. The thief may be faster.
+7. **The node wallet's key cannot be changed.** Your membership and your bond are tied to it. Move the CS in that
+   wallet to a safe wallet, keeping only what the fees need (the thief can do the same). To end the exposure you
+   must leave (`relayer ctl leave`, signed with your Polygon wallet), withdraw the bond after 30 days
+   (`relayer ctl withdraw-bond`; it goes to your return wallet) and start again with a new node key.
+8. **Tell the other operators what you have done.** A false claim signed with the old key can still cost the bond,
+   even after the rotation. If you are slashed, appeal within 30 days:
+   `relayer ctl appeal <number> --evidence <file>`.

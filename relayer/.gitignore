@@ -2,3 +2,4 @@
 internal/credits/gen/
 bin/
 internal/archive/gen/
+dist/

@@ -18,6 +18,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -72,6 +73,10 @@ func (l *link) Alignment(ctx context.Context) ([]loops.Alignment, error) {
 
 func (l *link) Incidents(ctx context.Context) ([]loops.Incident, error) {
 	return over(l, func(c *control.Client) ([]loops.Incident, error) { return c.Incidents(ctx) })
+}
+
+func (l *link) Links(ctx context.Context, target string) (links.Report, error) {
+	return over(l, func(c *control.Client) (links.Report, error) { return c.Links(ctx, target) })
 }
 
 func (l *link) Prepare(ctx context.Context, op control.Op) (control.Plan, error) {

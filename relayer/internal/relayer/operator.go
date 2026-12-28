@@ -5,6 +5,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -26,6 +27,10 @@ func (o byOperator) Alignment(ctx context.Context) ([]loops.Alignment, error) {
 
 func (o byOperator) Incidents(ctx context.Context) ([]loops.Incident, error) {
 	return o.api.Incidents(contracts.Operator(ctx))
+}
+
+func (o byOperator) Links(ctx context.Context, target string) (links.Report, error) {
+	return o.api.Links(contracts.Operator(ctx), target)
 }
 
 func (o byOperator) Prepare(ctx context.Context, op control.Op) (control.Plan, error) {

@@ -46,6 +46,7 @@ func networkSuite(e *harness.Env) []Scenario {
 		Scenario{"latencies", m.latencies},
 		Scenario{"refused-calls", m.refused},
 		Scenario{"wallet-calls", m.walletCalls},
+		Scenario{"wallet-links", m.walletLinks},
 		Scenario{"node-restart", m.restart},
 		Scenario{"band-day", m.bandDay},
 		Scenario{"replay", m.replay},

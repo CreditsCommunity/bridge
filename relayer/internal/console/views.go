@@ -383,6 +383,9 @@ func (s *Server) waiting(d *pageData) {
 	}
 	for _, a := range v.Applications {
 		b.say("application %d: %s, voting ends %s, %s", a.ID, a.Counts(), at(a.VoteEndMs), voted(a.OwnVote))
+		if a.Links != "" {
+			b.say("application %d: %s (relayer ctl links %d)", a.ID, a.Links, a.ID)
+		}
 	}
 	for _, x := range v.Proposals {
 		b.say("%s, %s, %d yes, %d no, voting ends %s, %s", proposalText(x), x.Status, x.Yes, x.No, at(x.VotingEndMs),
@@ -495,13 +498,17 @@ func (s *Server) governance(ctx context.Context, d *pageData) {
 			b.warn("not read: %s", u)
 		}
 		a := d.block("Applications")
-		a.Table = &table{Head: []string{"id", "count", "voting ends", "own vote"}}
+		a.Table = &table{Head: []string{"id", "count", "voting ends", "own vote", "linked wallets"}}
 		for _, x := range v.Applications {
 			var forms []Form
 			if x.Decided == "" {
 				forms = votes("vote-application", x.ID)
 			}
-			a.row(forms, fmt.Sprint(x.ID), x.Counts(), at(x.VoteEndMs), voted(x.OwnVote))
+			linked := "-"
+			if x.Links != "" {
+				linked = fmt.Sprintf("%s (relayer ctl links %d)", x.Links, x.ID)
+			}
+			a.row(forms, fmt.Sprint(x.ID), x.Counts(), at(x.VoteEndMs), voted(x.OwnVote), linked)
 		}
 		p := d.block("Proposals")
 		p.Table = &table{Head: []string{"proposal", "status", "yes", "no", "voting ends", "own vote"}}

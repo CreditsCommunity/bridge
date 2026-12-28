@@ -45,7 +45,7 @@ func TestConsoleToken(t *testing.T) {
 
 // Every operation of relayer ctl has its form in the console, but those the console leaves to the CLI.
 func TestConsoleHasEveryOperationOfCtl(t *testing.T) {
-	reads := []string{"status", "pending", "alignment", "incidents"}
+	reads := []string{"status", "pending", "alignment", "incidents", "links"}
 	kinds := map[string][]string{"vote": {"vote-application", "vote-proposal"},
 		"accept-incident": {"accept-incident", "undo-incident"}, "lock-bond": nil}
 	var want []string

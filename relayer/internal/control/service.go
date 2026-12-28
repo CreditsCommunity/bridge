@@ -20,6 +20,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -41,6 +42,8 @@ type Host interface {
 type Options struct {
 	// Lookup gives the uid of a user name, for the isolation check of a new key; nil asks the system.
 	Lookup func(name string) (int, error)
+	// Links reads the possible links of delegations; nil reads none.
+	Links *links.Cache
 }
 
 // Service is the API of the running relayer.
@@ -389,6 +392,12 @@ func (s *Service) pendingOf(ctx context.Context, e *loops.Env) Pending {
 			a := Application{ID: r.ID, VoteEndMs: r.VoteEndMs, OwnVote: ownVote(e, "application", r.ID)}
 			if v, ok, err := e.Ten.Tally.Application(ctx, r.ID); failed.note("Tally", err) && ok {
 				a.counted(v)
+			}
+			if s.opts.Links != nil {
+				// never waited for: what is not read yet is read apart from this
+				if subject, others, _, err := links.Select(list, r.ID, [32]byte{}); err == nil {
+					a.Links = s.opts.Links.Line(subject, others)
+				}
 			}
 			out.Applications = append(out.Applications, a)
 		}

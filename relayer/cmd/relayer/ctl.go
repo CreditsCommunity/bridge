@@ -39,6 +39,7 @@ const (
 	maxInput      = 64 << 10 // of a file given to a command
 	ctlUsage      = `usage: relayer ctl [-config path] [--json] [--yes] <command>
   status | pending | alignment
+  links <relayer id or wallet>           what may link the donors of its delegations
   resend <channel> [--key <key>]...      why <type> <key> <target>
   pause --evidence <file|auto> [--contract all|token|vault]
   unpause [--unfounded] [--replace] [--contract all|token|vault]
@@ -127,7 +128,7 @@ type ctlCommand struct {
 var signFlags = []string{"wallet-sig", "typed-data-out"}
 
 var ctlCommands = map[string]ctlCommand{
-	"status": {}, "pending": {}, "alignment": {}, "resend": {1, 1, []string{"key"}}, "why": {3, 3, nil},
+	"status": {}, "pending": {}, "alignment": {}, "links": {1, 1, nil}, "resend": {1, 1, []string{"key"}}, "why": {3, 3, nil},
 	"pause": {0, 0, []string{"evidence", "contract"}}, "unpause": {0, 0, []string{"unfounded", "replace", "contract"}},
 	"vote": {3, 3, nil}, "propose": {3, 3, nil}, "execute": {1, 1, nil}, "attach-reserve-list": {2, 2, nil},
 	"prove-false-claim": {1, 1, []string{"signatures"}}, "deliver-cs": {0, 1, nil},
@@ -344,7 +345,7 @@ func ctl(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		r.show = printer{errOut}
 	}
 	var op control.Op
-	if !slices.Contains([]string{"status", "pending", "alignment", "incidents"}, name) {
+	if !slices.Contains([]string{"status", "pending", "alignment", "incidents", "links"}, name) {
 		if op, err = opOf(name, a, words); err != nil {
 			return fail(err)
 		}
@@ -366,6 +367,8 @@ func ctl(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		code, err = r.alignment()
 	case "incidents":
 		code, err = r.incidents()
+	case "links":
+		code, err = r.links(words[0])
 	default:
 		code, err = r.operate(op)
 	}
@@ -672,6 +675,9 @@ func (r *ctlRun) pending() (int, error) {
 	}
 	for _, a := range s.Applications {
 		p.line("application %d: %s, voting ends %s, %s", a.ID, a.Counts(), at(a.VoteEndMs), vote(a.OwnVote))
+		if a.Links != "" {
+			p.line("  %s (relayer ctl links %d)", a.Links, a.ID)
+		}
 	}
 	for _, x := range s.Proposals {
 		p.line("proposal %d: %s %s %s, %s, %d yes, %d no, voting ends %s, %s", x.ID, x.Kind, x.Key, x.Value, x.Status,
@@ -705,6 +711,20 @@ func (r *ctlRun) pending() (int, error) {
 	r.bootstrapWait(s.Bootstrap)
 	for _, u := range s.Unread {
 		p.line("not read: %s", u)
+	}
+	return exitDone, nil
+}
+
+func (r *ctlRun) links(target string) (int, error) {
+	report, err := r.api.Links(r.ctx, target)
+	if err != nil {
+		return 0, err
+	}
+	if r.args.has("json") {
+		return exitDone, r.json(report)
+	}
+	for _, l := range report.Lines() {
+		r.show.line("%s", l)
 	}
 	return exitDone, nil
 }

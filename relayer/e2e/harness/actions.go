@@ -173,6 +173,35 @@ func (e *Env) WaitPaid(ctx context.Context, id uint64) error {
 	})
 }
 
+// queueEntry is IUsdcVault.QueuedClaim, field by field: it is filled by position.
+type queueEntry struct {
+	WithdrawalId          uint64
+	Kind                  uint8
+	Delayed, Paid         bool
+	UnlockTime, FirstSeen uint64
+	To, FallbackTo        common.Address
+	Amount                *big.Int
+	CreditsTo             [32]byte
+}
+
+// QueuedInVault is what the vault's queue holds for withdrawal id and has not paid; false when it holds nothing.
+func (e *Env) QueuedInVault(ctx context.Context, id uint64) (to common.Address, amount *big.Int, found bool, err error) {
+	var tail *big.Int
+	if err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &tail, "queueTail"); err != nil {
+		return to, nil, false, err
+	}
+	for i := tail.Int64() - 1; i >= 0; i-- {
+		var out struct{ Entry queueEntry }
+		if err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &out, "queued", big.NewInt(i)); err != nil {
+			return to, nil, false, err
+		}
+		if out.Entry.WithdrawalId == id && !out.Entry.Paid {
+			return out.Entry.To, out.Entry.Amount, true, nil
+		}
+	}
+	return to, nil, false, nil
+}
+
 // Wait waits up to timeout for cond; it ends early when a relayer exits.
 func (e *Env) Wait(ctx context.Context, timeout time.Duration, what string, cond func() (bool, error)) error {
 	return e.wait(ctx, timeout, what, cond)

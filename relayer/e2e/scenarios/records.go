@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // withdrawn is Custody's withdrawal id: recorded, and its record while Custody keeps it. Ids are recorded in order, so
@@ -20,7 +21,8 @@ func (s *stress) withdrawn(ctx context.Context, id uint64) (w contracts.Withdraw
 }
 
 // paidWithoutRecord checks the claim of a withdrawal whose record is gone against what the user burnt. What a queued
-// and unpaid one is owed is read from Token, which keeps twice as many requests as Custody records.
+// and unpaid one is owed is read from Token, which keeps twice as many requests as Custody records, and for one older still from the vault's
+// queue, which keeps every entry.
 func (s *stress) paidWithoutRecord(ctx context.Context, c *customer) error {
 	got, err := s.e.USDCBalance(ctx, c.polygon.Address)
 	if err != nil {
@@ -32,10 +34,17 @@ func (s *stress) paidWithoutRecord(ctx context.Context, c *customer) error {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("withdrawal %d is queued and Custody and Token keep it no more: what it is owed is not known", c.burn)
+			to, amount, found, err := s.e.QueuedInVault(ctx, c.burn)
+			if err != nil {
+				return err
+			}
+			if !found || !amount.IsInt64() {
+				return fmt.Errorf("withdrawal %d is queued, but the vault's queue has no amount for it (%v)", c.burn, amount)
+			}
+			b.To, b.Amount = to, units.CsUSDC(amount.Int64())
 		}
 		if b.To != c.polygon.Address || b.Amount <= 0 || b.Amount > c.burnt {
-			return fmt.Errorf("withdrawal %d: Token's request is %s to %s, the user burnt %s for %s", c.burn, b.Amount, b.To,
+			return fmt.Errorf("withdrawal %d: the request is %s to %s, the user burnt %s for %s", c.burn, b.Amount, b.To,
 				c.burnt, c.polygon.Address)
 		}
 		s.owed += b.Amount

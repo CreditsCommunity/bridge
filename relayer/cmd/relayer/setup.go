@@ -235,6 +235,9 @@ func (w *walk) isolated() (*keys.NodeKey, error) {
 		}
 	}
 	if err := keys.CheckIsolation(c.Keys, files, os.Getuid(), lookupUser); err != nil {
+		if strings.ContainsFunc(c.Keys.NodeDataDir, unicode.IsControl) { // the error repeats the path: no line of its own
+			err = errors.New(strconv.Quote(err.Error()))
+		}
 		return nil, fmt.Errorf("%w\nWhat to do: %s", err, w.remedy(files))
 	}
 	if _, err := os.Lstat(c.Credits.NodeKeyFile); errors.Is(err, fs.ErrNotExist) {

@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"math/big"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -173,23 +175,58 @@ func TestSetupNeedsATerminal(t *testing.T) {
 	}
 }
 
+// Without the node key setup prints the copy that needs no root by path: read as the node's user, written as the
+// relayer's. The printed line is run, with sudo stubbed, on folder names that need quoting.
 func TestSetupWithoutNodeKey(t *testing.T) {
 	t.Parallel()
 	_, r := setupRig(t)
+	text := r.read(r.cfg.Credits.NodeKeyFile)
 	must(t, os.Remove(r.cfg.Credits.NodeKeyFile))
+	data := filepath.Join(t.TempDir(), "it's a node; $HOME")
+	must(t, os.Mkdir(data, 0o700))
+	keyFile(t, filepath.Join(data, "NodePrivate.txt"), text)
+	r.cfg.Keys.NodeDataDir, r.cfg.Keys.NodeUser = data, "node user"
 	out, err := r.setup()
 	if err == nil {
 		t.Fatal("no error")
 	}
-	// root never copies it by hand: the node's user could put a link in the place of NodePrivate.txt
-	contains(t, out+err.Error(), "sudo ./relayer/install-relayer.sh", "from the node's folder")
-	if strings.Contains(out, "install -o") || strings.Contains(out, "NodePrivate.txt "+r.cfg.Credits.NodeKeyFile) {
-		t.Error("a copy command is printed:", out)
-	}
-	for _, p := range []string{r.cfg.Credits.NodeKeyFile, r.cfg.Polygon.SignerKeyFile} {
-		if _, err := os.Stat(p); err == nil {
-			t.Fatal("made", p)
+	contains(t, out, "sudo -u 'node user' cat -- ", "| "+asSelf(t)+"sh -c 'umask 077; set -C; cat > ")
+	for _, never := range []string{"install -o", "install-relayer.sh"} {
+		if strings.Contains(out, never) {
+			t.Error("printed", never)
 		}
+	}
+	if _, err := os.Stat(r.cfg.Credits.NodeKeyFile); err == nil {
+		t.Fatal("setup copied it")
+	}
+	line := regexp.MustCompile(`(?m)^  (sudo -u .*)$`).FindStringSubmatch(out)
+	if line == nil {
+		t.Fatal(out)
+	}
+	stub := "sudo() { shift 2; \"$@\"; }\n"
+	if o, err := exec.Command("bash", "-c", stub+line[1]).CombinedOutput(); err != nil {
+		t.Fatal(err, string(o))
+	}
+	if r.read(r.cfg.Credits.NodeKeyFile) != text {
+		t.Fatal("not the key")
+	}
+	info, err := os.Stat(r.cfg.Credits.NodeKeyFile)
+	must(t, err)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatal(info.Mode())
+	}
+	// the line never replaces a file
+	if _, err := exec.Command("bash", "-c", stub+line[1]).CombinedOutput(); err == nil {
+		t.Fatal("overwritten")
+	}
+	// a copy that is no key (a failed read leaves an empty file): say to remove it, and repeat
+	for _, bad := range []string{"", "not a key\n"} {
+		must(t, os.WriteFile(r.cfg.Credits.NodeKeyFile, []byte(bad), 0o600))
+		out, err = r.setup()
+		if err == nil {
+			t.Fatal("taken")
+		}
+		contains(t, out, asSelf(t)+"rm "+r.cfg.Credits.NodeKeyFile, line[1])
 	}
 }
 

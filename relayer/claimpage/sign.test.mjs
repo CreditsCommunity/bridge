@@ -85,6 +85,8 @@ test('anything else is refused', () => {
     'a verifying contract': text('bind-apply', (d) => { d.domain.verifyingContract = '0x' + '11'.repeat(20); }),
     'a salt': text('bind-apply', (d) => { d.domain.salt = '0x' + '00'.repeat(32); }),
     'another chain': text('bind-apply', (d) => { d.domain.chainId = 1; d.message.chainId = '1'; }),
+    'another chain in the domain alone': text('bind-apply', (d) => { d.domain.chainId = 1; }),
+    'a chain id as text': text('bind-apply', (d) => { d.domain.chainId = '80002'; }),
     'chain of the message differs': text('bind-apply', (d) => { d.message.chainId = '137'; }),
     'another Registry': text('bind-apply', (d) => { d.message.creditsContract = '0x' + '22'.repeat(32); }),
     'an extra type': text('bind-apply', (d) => { d.types.Other = []; }),
@@ -108,7 +110,7 @@ test('anything else is refused', () => {
   for (const [name, t] of Object.entries(bad)) {
     assert.throws(() => parseTypedData(t, config), (err) => {
       // nothing of what was pasted is said back
-      return err.message.length > 0 && !err.message.includes('<img') && !err.message.includes(key('K1').privateKey);
+      return err.message.startsWith('This page does not sign that: ') && !err.message.includes('<img') && !err.message.includes(key('K1').privateKey);
     }, name);
   }
 });

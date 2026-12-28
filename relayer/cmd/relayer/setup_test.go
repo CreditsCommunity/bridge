@@ -608,8 +608,8 @@ func TestSetupRemedyForAWrongOwner(t *testing.T) {
 	}
 }
 
-// A node under a home directory of mode 0750: setup names the folder that blocks, through any link, and the command
-// that lets the relayer's user alone pass, run as the folder's owner.
+// A node under a home directory of mode 0750: setup names the folder that blocks and the command that lets the
+// relayer's user alone pass, run as the folder's owner. Through a link, or with a control character, no command.
 func TestSetupNamesTheFolderThatBlocks(t *testing.T) {
 	t.Parallel()
 	_, r := setupRig(t)
@@ -623,16 +623,30 @@ func TestSetupNamesTheFolderThatBlocks(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(home, 0o700) })
 	u, err := user.Current()
 	must(t, err)
-	for _, data := range []string{filepath.Join(home, "credits", "node"), filepath.Join(link, "node")} {
+	r.cfg.Keys.NodeDataDir = filepath.Join(home, "credits", "node")
+	_, err = r.setup()
+	if err == nil {
+		t.Fatal("no error")
+	}
+	contains(t, err.Error(), "sudo -u "+u.Username+" setfacl -m u:"+u.Username+":x -- "+quote(home)+"\n",
+		"install the acl package", "not list or read", "readable by all")
+	if strings.Contains(err.Error(), "chmod") {
+		t.Error(err)
+	}
+	for data, want := range map[string]string{
+		filepath.Join(link, "node"):                         "goes through a link",
+		filepath.Join(home, "credits\n  sudo rm x", "node"): "control character",
+	} {
 		r.cfg.Keys.NodeDataDir = data
 		_, err = r.setup()
 		if err == nil {
 			t.Fatal("no error")
 		}
-		contains(t, err.Error(), "sudo -u "+u.Username+" setfacl -m u:"+u.Username+":x -- "+quote(home)+"\n",
-			"install the acl package", "not list or read", "readable by all")
-		if strings.Contains(err.Error(), "chmod") {
-			t.Error(err)
+		contains(t, err.Error(), want, "keys.node_data_dir", "real folder")
+		for _, no := range []string{"setfacl", "chmod", "\n  sudo"} {
+			if strings.Contains(err.Error(), no) {
+				t.Error(data, err)
+			}
 		}
 	}
 	// a folder that is not there is not a matter of permissions

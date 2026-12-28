@@ -74,7 +74,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.30 | 2026-12-28 | Approved by the owner, 2026-12-28. Exchange **`getMarket`** and Token **`getPause`** no longer read the block time: they take the time of the contract's last recorded call, so both are free getters on a real node. Answer formats unchanged; every other getter and every state-changing method keep the block time. `vwap7` is that of the 7 days before the day of the last recorded call; `getPause` can still say `kind` 2 after `fullUntil` when no call came since, so the reader compares `fullUntil` with the time of the node's last block (§5.7.3, §5.10). The relayer believes a plain `getPause` only when it is no older than what it already knows (§5.10) |
+| 9.30 | 2026-12-28 | Approved by the owner, 2026-12-28. Exchange **`getMarket`**, **`getCreditWindow`** and Token **`getPause`** no longer read the block time: they take the time of the contract's last recorded call, so all three are free getters on a real node. Answer formats unchanged; every other getter and every state-changing method keep the block time. `vwap7` is that of the 7 days before the day of the last recorded call; `getCreditWindow`'s room is the real one or less (hours since that call are not rolled out); `getPause` can still say `kind` 2 after `fullUntil` when no call came since, so the reader compares `fullUntil` with the time of the node's last block (§5.7.3, §5.10). New: Exchange **`getAsksFrom(from, count)`**, a page of the order book from index `from` in `getAsks`' order and format, at most 100 lines (§5.7.3). The relayer believes a plain `getPause` only when it is no older than what it already knows (§5.10) |
 | 9.29 | 2026-12-27 | Relayer only (§7.6). In a load run 64 % of the `deliverCs` calls (2,959 of 4,614) were refused and paid: a call cannot be read before it is sealed (about 2.6 s), and every relayer went through the claims it might deliver in one order, so that those behind caught up with the first and paid for the same claims. Each relayer now sends first the claims whose turn there came first: those it is the first for, then those of a relayer that did not send them in time. A step, which is cut after 20 s, sends for the depositors whose turn has come reading and sending one after the other, gives the new ones their turn, then sweeps, each part for its share of the time: reading all of them before the first send left no time to send under load (load run of revision 9.29, every run of `Deliver` cut). The turns, their times, the 16 a step and the thresholds are unchanged |
 | 9.28 | 2026-12-27 | Relayer only. A paid read a relayer makes before it signs (`getConditions`, `getApplication`) or a call of its admission and flag steps (`updateStatus`, `activate`) that a transient error stopped is made again after a wait, at most 8 times a day per subject. The conditions of the relayers a `ConditionsDay` lists are read over as many runs as they take, each once. No check before a signature and no contract changes (§5.8) |
 | 9.27 | 2026-12-27 | **Claims delivered earlier** (§5.7.3, §7.6, §9, §11; relayers only, no contract change). In a second load run the claims table stood at 700 to 799 for 5.5 minutes and a conversion found no room: with the thresholds of 9.21 a wave's claims, all younger than 10 minutes, had 68 places between 700 and 768. Early delivery now starts at 128 claims, not 512, and the 10 minutes' minimum ends at 256, not 700, so that a table at rest below 128 and a wave of 600 new claims stay below 768. The cost: relayers pay the delivery, about 0.02 CS each, of more of the buyers' claims, those above 127 that their owners have not collected. |
@@ -2055,7 +2055,10 @@ executed in the call that applies the credit, and every csUSDC it pays is a debi
 kind 2** against the slice's own credit (it was a contradiction between §5.7.2 and §5.4), a slice is capped at
 `SLICE_MAX`, and the buyback epoch is the **clock hour** (H2). A **forced closure** of an epoch (no claim slot for about 4
 weeks) drops its pending payout entries into the current pot, accepted.
-`getCreditWindow` answers the current hour. The lowest-priced ask is first and the order book holds 1,000 asks (asks only).
+`getCreditWindow` answers at the hour of the contract's last recorded call (revision 9.30): no block time is read, so
+hours that passed since then are not rolled out, the applied volume answered is the real one or more and the room the
+real one or less. The lowest-priced ask is first and the order book holds 1,000 asks (asks only); `getAsks(count)` reads
+the first of them and `getAsksFrom(from, count)` any page of the same order, at most 100 a call.
 
 **Applied record hashes (revision 9.22).** Every applied credit (one that buys nothing included), by `relay` or
 `relayMany`, keeps its `recordHash` of the `credits` channel, `hashStruct(ExchangeCredit)`, at slot `creditId mod 256`
@@ -3475,7 +3478,7 @@ The relayers' operator console shows every pending certificate with its signers.
 
 **Reading the contracts on a real node** (revision 9.9, Task 37). A getter that reads `getBlockchainTimeMills()`
 (`getTime`, `getBandDay`, `getCertDone`, and the getters that run lazy work; `getMarket` and Token's `getPause` read none
-since revision 9.30) fails as a plain getter on a
+since revision 9.30, nor `getCreditWindow`) fails as a plain getter on a
 real node: the node answers status 0 and the value `Credits Node error: Failure: `. A relayer sends such a getter as a
 **signed call** (`forgetNewState` false) or computes the value from its own clock; the executor harness does not show the
 difference. A wallet credited only by relays (`MintOrder`, `ExchangeDebits`) is not in the node's token holder list

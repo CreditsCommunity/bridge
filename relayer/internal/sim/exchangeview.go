@@ -98,13 +98,12 @@ func (v *exchangeView) CreditApplied(_ context.Context, id uint64) (out contract
 	return out, err
 }
 
-func (v *exchangeView) CreditWindow(context.Context) (contracts.CreditWindow, error) {
-	defer v.lock()()
-	if err := v.timed("getCreditWindow"); err != nil {
-		return contracts.CreditWindow{}, err
-	}
-	s := v.w.exchange().applied24h(v.w.headTimeMs() / hourMs)
-	return contracts.CreditWindow{Applied24h: units.CsUSDC(s), Room: units.CsUSDC(maxCredit - s)}, nil
+func (v *exchangeView) CreditWindow(context.Context) (out contracts.CreditWindow, err error) {
+	v.read(func(m *exchangeModel) {
+		s := m.applied24h(m.core().lastTime / hourMs)
+		out = contracts.CreditWindow{Applied24h: units.CsUSDC(s), Room: units.CsUSDC(maxCredit - s)}
+	})
+	return out, err
 }
 
 func (v *exchangeView) Claims(_ context.Context, from, count int) (out []contracts.Claim, err error) {

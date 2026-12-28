@@ -19,7 +19,7 @@ import (
 var TimedGetters = map[cert.Target][]string{
 	cert.TargetToken:    {"getTime"},
 	cert.TargetCustody:  {"getTime"},
-	cert.TargetExchange: {"getTime", "getBandDay", "getCreditWindow", "getEpoch", "getCertDone:BandDay"},
+	cert.TargetExchange: {"getTime", "getBandDay", "getEpoch", "getCertDone:BandDay"},
 	cert.TargetRegistry: {"getTime"},
 	cert.TargetAttest:   {"getTime", "getConditions", "getTrust", "getReportDays"},
 	cert.TargetTally:    {"getTime", "getApplication"},

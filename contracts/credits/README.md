@@ -316,7 +316,8 @@ pots). **Ids start at 0:** Exchange applies `ExchangeCredit` ids from 0 (the `Do
 its debits from 0; Token (Task 17) numbers its credits from 0 and its strict `ExchangeDebits` `fromId` starts at 0.
 **A slice's unspent rest**, and the whole of a slice above `SLICE_MAX`, is one debit of kind 2 (Token pays kind 2 to
 `buybackFund`): the fund's csUSDC goes back to the fund, never to a wallet; buys and conversions record kinds 0 and 1
-only. `getCreditWindow` answers at the current hour (buckets rolled out are not counted, without a call); a slice that
+only. `getCreditWindow` answers at the hour of the contract's last recorded call (the hours that passed since are not
+rolled out, so the room is the real one or less); a slice that
 buys nothing adds no pot entry.
 Task 11 (+6,941 B; **Exchange complete**, 81.4 % of the target, 74.8 % of the gate): `relay BandDay` (majority; a day
 newer than the held one, today or yesterday; the compounding ratchet of `BAND_DOWN_MAX`/`BAND_UP_MAX`, `cap`; no
@@ -1220,11 +1221,12 @@ getters in `gen/`; the spec (§5, §7) is the rule when they differ.
   (a node wallet or an EVM address) and base58 in the certificate keys; list getters take `count` at most 100.
 - **Block time.** A getter that reads `getBlockchainTimeMills()` fails as a plain getter on a real node: the node answers
   status 0 and the value `Credits Node error: Failure: ` (Task 37, run 50688599645). These are `getTime` in every contract;
-  Exchange `getBandDay`, `getCreditWindow`, `getEpoch`, and `getCertDone` for `BandDay` only;
+  Exchange `getBandDay`, `getEpoch`, and `getCertDone` for `BandDay` only;
   Attest `getConditions`, `getTrust`, `getReportDays`; Tally `getApplication`; Gov `getProposal`, `getSlash`. Send such a call
   as a signed call (`forgetNewState` false; it is a paid transaction), or derive the value from getters that do not read the
   time and the block time of the node; the executor harness does not show this. Every other getter works as a plain getter:
-  Token `getPause` and Exchange `getMarket` too, which take the time of the contract's last recorded call (revision 9.30).
+  Token `getPause` and Exchange `getMarket` and `getCreditWindow` too, which take the time of the contract's last recorded
+  call (revision 9.30).
 - **Errors.** A refused call throws an error whose text starts with the word of [spec §5.13](../../docs/spec.md#513-errors)
   (`state`, `time`, `limit`, `done`, `mismatch`, `signature`, `threshold`, ...); a `relay` that is not an error answers the
   word of the answer set (`applied`, `pending <ms>`, `late`, ...).
@@ -1379,6 +1381,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getAccounts()` | `String` | Exchange's CS: asksEscrow\|claims\|dust\|pots (§10 I4). |
 | `getParams()` | `String` | No parameters (no Decision): the hard caps MAX_CREDIT\|SLICE_MAX\|CONVERSION_MAX_HARD\|BAND_DOWN_MAX\|BAND_UP_MAX. |
 | `getAsks(int count)` | `String` | The open asks, lowest price then oldest: id\|owner\|price\|remaining\|at lines, at most count (≤ 100). |
+| `getAsksFrom(int from, int count)` | `String` | The open asks from index `from` of that order (lowest price, then oldest), lines as `getAsks`, at most count (≤ 100); "" beyond the end and for a negative `from` or `count`. Offers below the floor are in it. |
 | `getAsk(long id)` | `String` | One ask `id\|owner\|price\|remaining\|at`, "" for none. |
 | `getMarket()` | `String` | ref\|floor\|ceil\|day\|lastPrice\|vwap7. A free getter: `vwap7` is that of the 7 days before the day of the contract's last recorded call. |
 | `getBand()` | `String` | day\|ref\|floor\|ceil of the held band, in `getMarket`'s formats; reads no block time, so a free getter. `day` is that of the last applied `BandDay` (or of the genesis): an earlier day than today's does not put the range out of force, it holds until a newer `BandDay` is applied ([§5.7.3](../../docs/spec.md#573-asks-and-band)). -1 and zeros before the genesis. |
@@ -1390,7 +1393,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getNextDebitId()` | `long` | The id the next debit takes (the next `ExchangeDebits` `fromId` Token must apply). |
 | `getCreditApplied(long creditId)` | `String` | amount\|spent\|fromDebit\|toDebit of an applied credit still kept, or "". |
 | `getApplied(long id, int n)` | `String` | For each of the ids `id` to `id` + min(n, 256) − 1, one line joined by \n: the record hash (0x hex) of the applied credit, `hashStruct(ExchangeCredit)`, or `-` when its slot does not hold that id (never applied, or `id` + 256 was applied): the last 256 are kept (spec §7.11). |
-| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. A buy (kind 0) can spend `room` − 50,000 csUSDC, a conversion all of it (`BUY_WINDOW`). |
+| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the hour of the contract's last recorded call: no block time is read, so hours that passed since are not rolled out; `applied24h` is the real volume or more, `room` the real room or less. A buy (kind 0) can spend `room` − 50,000 csUSDC, a conversion all of it (`BUY_WINDOW`). |
 | `getPot(long epoch)` | `String` | epoch\|pot\|paid\|parts\|closed. |
 | `getEpoch()` | `long` | The current reward epoch (a number). |
 

@@ -418,7 +418,7 @@ func Read(ctx context.Context, chain Chain, subject Party, others []Party, l Lim
 		if err != nil || len(source) != 32 || isMine([32]byte(source)) {
 			continue
 		}
-		x.ManyWallets, x.Contract, x.ManyUnread = r.many([32]byte(source))
+		x.ManyWallets, x.Contract, x.ManyUnread = r.many([32]byte(source), x.CS/units.CS(10*max(1, len(x.Wallets))))
 	}
 	slices.SortStableFunc(out.Links, func(a, b Link) int {
 		return cmp.Or(cmp.Compare(kindOrder(a.Kind), kindOrder(b.Kind)), cmp.Compare(b.ShareBps, a.ShareBps))
@@ -524,21 +524,27 @@ func (r *reader) across(subject Party, others []Party, mine []*donor, sources []
 }
 
 // many tells whether a source pays many wallets or is a contract; unread is that the part read does not tell.
-func (r *reader) many(source [32]byte) (many, contract, unread bool) {
+func (r *reader) many(source [32]byte, least units.CS) (many, contract, unread bool) {
 	h, ok := r.seen[source]
 	if !ok {
 		h = r.pages(source, manyPages)
 	}
-	paid := map[[32]byte]bool{}
+	paid := map[[32]byte]units.CS{}
 	for _, m := range h.rows {
 		if m.Source != source || m.Target == source {
 			continue
 		}
 		contract = contract || m.Emitted
 		if m.Funds {
-			paid[m.Target] = true
+			paid[m.Target] += m.Amount
 		}
 	}
-	many = len(paid) >= r.l.Many
+	n := 0
+	for _, sum := range paid {
+		if sum >= max(1, least) {
+			n++
+		}
+	}
+	many = n >= r.l.Many
 	return many, contract, !many && h.gap != nil
 }

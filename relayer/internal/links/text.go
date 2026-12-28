@@ -17,16 +17,15 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 func date(ms int64) string { return time.UnixMilli(ms).UTC().Format("2006-01-02") }
 
-// count is the links that say something, and those through a wallet that pays many.
+// count is all the links, and those of them through a wallet that pays many: that is a remark, never a reason to leave
+// a link out, since anybody can pay many wallets on purpose.
 func (r Report) count() (n, many int) {
 	for _, l := range r.Links {
 		if l.ManyWallets {
 			many++
-		} else {
-			n++
 		}
 	}
-	return n, many
+	return len(r.Links), many
 }
 
 // Summary is one line.
@@ -44,7 +43,7 @@ func (r Report) Summary() string {
 		s = "no possible link found (one hop)"
 	}
 	if many > 0 {
-		s += fmt.Sprintf(", and %d through a wallet that sends to many", many)
+		s += fmt.Sprintf(", %d through a wallet that sends to many", many)
 	}
 	if len(r.Gaps) > 0 {
 		s += ": history not all read"
@@ -85,7 +84,7 @@ func (r Report) Lines() []string {
 			out = append(out, "  this wallet is a contract")
 		}
 		if l.ManyWallets {
-			out = append(out, "  this wallet sends to many wallets (an exchange or a service would): no sign on its own")
+			out = append(out, "  this wallet sends to many wallets (an exchange or a service would, and so can anybody on purpose)")
 		}
 		if l.ManyUnread {
 			out = append(out, "  whether this wallet sends to many wallets could not be told")

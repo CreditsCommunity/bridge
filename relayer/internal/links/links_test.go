@@ -284,18 +284,39 @@ func TestSourceThatSendsToMany(t *testing.T) {
 	f.send("x", "d1", 1000*cs, 2*time.Hour)
 	f.send("x", "d2", 2000*cs, time.Hour)
 	for i := range DefaultLimits.Many {
-		f.send("x", "o"+string(rune('a'+i)), cs, 3*time.Hour)
+		f.send("x", "o"+string(rune('a'+i)), 150*cs, 3*time.Hour)
 	}
 	r := read(t, f, s)
 	l := one(t, r, Common)
 	if !l.ManyWallets {
 		t.Errorf("%+v", l)
 	}
-	if got := r.Summary(); !strings.Contains(got, "no possible link") || !strings.Contains(got, "1 through a wallet that sends to many") {
+	if got := r.Summary(); !strings.Contains(got, "possible links: 1") || !strings.Contains(got, "1 through a wallet that sends to many") {
 		t.Errorf("%q", got)
 	}
 	if text := strings.Join(r.Lines(), "\n"); !strings.Contains(text, "sends to many wallets") || !strings.Contains(text, b58("x")) {
 		t.Error(text)
+	}
+}
+
+// Small amounts sent around do not make a source look like an exchange: a recipient counts from a tenth of what the
+// donors got on average.
+func TestDustDoesNotMakeASourceSendToMany(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		each units.CS
+		many bool
+	}{{"one short", 150*cs - 1, false}, {"exactly", 150 * cs, true}} {
+		f := newFake()
+		s := applicant(f)
+		f.send("x", "d1", 1000*cs, 2*time.Hour)
+		f.send("x", "d2", 2000*cs, time.Hour)
+		for i := range DefaultLimits.Many - 2 { // and the two donors
+			f.send("x", "o"+string(rune('a'+i)), c.each, 3*time.Hour)
+		}
+		if l := one(t, read(t, f, s), Common); l.ManyWallets != c.many {
+			t.Errorf("%s: %+v", c.name, l)
+		}
 	}
 }
 

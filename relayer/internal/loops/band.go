@@ -140,14 +140,14 @@ func BandDayOf(held contracts.Market, sums contracts.BandDaySums, params contrac
 	return f, err == nil
 }
 
-// bandInputs are the two paid reads of a day.
+// bandInputs are the two reads of a day.
 type bandInputs struct {
 	Held contracts.Market
 	Sums contracts.BandDaySums
 }
 
 // BandStep signs the BandDays Exchange still takes, yesterday's and today's, and has them relayed (spec 5.7.3). It
-// observes Gov's parameters every cycle; the held band and a day's sums are paid reads, made once and kept.
+// observes Gov's parameters every cycle; the held band and a day's sums are read once and kept, the sums paid.
 //
 // Yesterday's goes first: while it can land, the band today's is computed from is not fixed, and two relayers could
 // sign different structs for today. The cursor is the last day whose band Exchange holds, or a later one, at depth.

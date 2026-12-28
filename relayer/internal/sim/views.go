@@ -476,20 +476,18 @@ func (v *contractView) Channels(context.Context) ([]contracts.ChannelEnd, error)
 	return out, nil
 }
 
-// timed counts a paid read of a timed getter (Decision 31); essential reads go on above the budget.
-func (v *contractView) timed(method string, essential bool) error {
+// timed counts a paid read of a timed getter (Decision 31).
+func (v *contractView) timed(method string) error {
 	day := v.w.headTimeMs() / dayMs
 	k := dayKey{v.i, day}
 	if v.w.cs[v.me()] < maxFee {
 		v.w.lastRefusal = "balance: below the max fee"
 		return refusal()
 	}
-	if !essential { // an essential read has a count of its own
-		if v.w.timedDay[k] >= v.w.timedBudget {
-			return fmt.Errorf("%w: %s not read", contracts.ErrTimedBudget, method)
-		}
-		v.w.timedDay[k]++
+	if v.w.timedDay[k] >= v.w.timedBudget {
+		return fmt.Errorf("%w: %s not read", contracts.ErrTimedBudget, method)
 	}
+	v.w.timedDay[k]++
 	v.w.timed[v.i]++
 	v.w.cs[v.me()] -= callFee
 	v.w.record(v.t, v.me(), txInfo{method: method}, true, callFee)

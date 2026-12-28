@@ -579,10 +579,13 @@ public class CsUsdcExchange extends SmartContract {
         return i < 0 ? "" : Book.text(book.rec(i));
     }
 
-    /** ref|floor|ceil|day|lastPrice|vwap7. */
+    /**
+     * ref|floor|ceil|day|lastPrice|vwap7, without the block time: a free getter on a real node (spec §5.7.3, revision
+     * 9.30). vwap7 is that of the 7 days before the day of the contract's last recorded call.
+     */
     @Getter
     public String getMarket() {
-        return band.text(today());
+        return band.text(core.lastTime / Band.DAY_MS);
     }
 
     /**

@@ -1,6 +1,7 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.29 (2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
+Status: draft, revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
+time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
 §7.6; revision 9.28, 2026-12-27, relayer only: a paid read that fails does not give its subject up for the day,
 §5.8; revision 9.27, 2026-12-27: relayers deliver Exchange's claims from 128 claims up, at once from 256,
 §5.7.3, §7.6; revision 9.26, 2026-12-27, relayer only: the oldest withdrawals are signed first and a record Token no longer shows is read from the archive, §7.4; revision 9.25, 2026-12-27, approved by the owner: Exchange answers `getBand`, the held band without the block time, §5.7.3; revision 9.24, 2026-12-27, approved by the owner: a signer set Registry never made in any copy is a failure of the watchdog, §7.5, §7.11, I29; revision 9.23, 2026-12-26, approved by the owner: the watchdog fails when a target applied what its source never issued, §7.5, §7.11, I29; revision 9.22 (2026-12-26, owner: Token and Exchange keep the record hash of their last 256 applied records, `getApplied`, §5.5.3, §5.7.2, §7.11; revision 9.21, 2026-12-26: from 512 claims up relayers deliver Exchange's claims early, §5.7.3, §7.6; revision 9.20, 2026-12-26, owner: Mint takes a deposit id up to 4,096 above the vault view, §5.5b; revision 9.19, 2026-12-25, owner: several certificates in one call, the parking of small balances in Token, and the relayer's money lane, §5.4, §5.5.2, §7.5, §7.10; revision 9.18, 2026-12-25: the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
@@ -73,6 +74,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.30 | 2026-12-28 | Approved by the owner, 2026-12-28. Exchange **`getMarket`** and Token **`getPause`** no longer read the block time: they take the time of the contract's last recorded call, so both are free getters on a real node. Answer formats unchanged; every other getter and every state-changing method keep the block time. `vwap7` is that of the 7 days before the day of the last recorded call; `getPause` can still say `kind` 2 after `fullUntil` when no call came since, so the reader compares `fullUntil` with the time of the node's last block (§5.7.3, §5.10). The relayer believes a plain `getPause` only when it is no older than what it already knows (§5.10) |
 | 9.29 | 2026-12-27 | Relayer only (§7.6). In a load run 64 % of the `deliverCs` calls (2,959 of 4,614) were refused and paid: a call cannot be read before it is sealed (about 2.6 s), and every relayer went through the claims it might deliver in one order, so that those behind caught up with the first and paid for the same claims. Each relayer now sends first the claims whose turn there came first: those it is the first for, then those of a relayer that did not send them in time. A step, which is cut after 20 s, sends for the depositors whose turn has come reading and sending one after the other, gives the new ones their turn, then sweeps, each part for its share of the time: reading all of them before the first send left no time to send under load (load run of revision 9.29, every run of `Deliver` cut). The turns, their times, the 16 a step and the thresholds are unchanged |
 | 9.28 | 2026-12-27 | Relayer only. A paid read a relayer makes before it signs (`getConditions`, `getApplication`) or a call of its admission and flag steps (`updateStatus`, `activate`) that a transient error stopped is made again after a wait, at most 8 times a day per subject. The conditions of the relayers a `ConditionsDay` lists are read over as many runs as they take, each once. No check before a signature and no contract changes (§5.8) |
 | 9.27 | 2026-12-27 | **Claims delivered earlier** (§5.7.3, §7.6, §9, §11; relayers only, no contract change). In a second load run the claims table stood at 700 to 799 for 5.5 minutes and a conversion found no room: with the thresholds of 9.21 a wave's claims, all younger than 10 minutes, had 68 places between 700 and 768. Early delivery now starts at 128 claims, not 512, and the 10 minutes' minimum ends at 256, not 700, so that a table at rest below 128 and a wave of 600 new claims stay below 768. The cost: relayers pay the delivery, about 0.02 CS each, of more of the buyers' claims, those above 127 that their owners have not collected. |
@@ -2116,9 +2118,11 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
     BAND_UP_MAX))`; every price on the 10⁻⁶ tick. `BAND_DOWN_MAX` = 20 % and `BAND_UP_MAX` = 100 % are the hard caps
     of `bandDown` and `bandUp` ([§11](#11-parameters)). A missing day keeps the held band.
   - `lastPrice` and `vwap7` are display values only.
+  - **`getMarket()`** (`ref|floor|ceil|day|lastPrice|vwap7`) reads no block time (revision 9.30), so it is a free
+    getter on a real node. `vwap7` is that of the 7 days before the day of the contract's last recorded call.
   - **`getBand()`** (revision 9.25) answers `day|ref|floor|ceil` of the held band, in `getMarket`'s units and formats.
-    It reads no block time, rolls nothing and changes no state, so it is a free getter on a real node, where
-    `getMarket` needs a signed call ([§7](#7-relayer-process)): a wallet shows the accepted price range without paying.
+    It reads no block time, rolls nothing and changes no state, so it is a free getter on a real node: a wallet shows
+    the accepted price range without paying.
     `day` is the UTC day of the last applied `BandDay`, or of the genesis. Exchange has no expiry of its own (a later
     day moves only the accumulators, never `ref`, `floor` or `ceil`), so a caller whose today is later than `day` can
     conclude that `floor` to `ceil` is still the range of a new ask and of the matching, and that no `BandDay` of a
@@ -2448,6 +2452,16 @@ checked by the relayers before they sign its `BondClear` ([§5.4](#54-certificat
 - The other six contracts have no pause (Q6): Mint's orders need Token, Exchange moves csUSDC only through Token,
   whose pause stops both; Registry, Attest, Tally, Rewards and Gov hold no value. A decision that reaches a paused target
   waits unless it lowers risk ([§5.4](#54-certificates)).
+
+**`getPause()`** answers `kind|nonce|by|second|since|fullUntil` and reads no block time (revision 9.30), so it is a
+free getter on a real node. `nonce`, `by`, `second`, `since`, `fullUntil` and whether a pause is on are exact. `kind` is
+that at the contract's last recorded call: it can still say 2 after `fullUntil` when no call came since, so the reader
+compares `fullUntil` with the time of the node's last block. A plain getter answers from the node's current state, which
+may be behind the history the node has just given. So a relayer that reads `getPause` after it saw a `pause` or
+`approveUnpause` succeed believes the answer only if it is no older than the last one it believed (episode `nonce`, its
+end, `fullUntil`) and either shows that call (the pauser as `by` or `second`, or the approved episode ended) or was asked
+for when the node's last block was already past the call's outcome. Until then the pause state is unknown to it, and it
+reads again.
 
 The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-every-cycle)).
 
@@ -3459,7 +3473,8 @@ who could block governance anyway); one at a majority by `N − floor(N/2)`. Whi
 The relayers' operator console shows every pending certificate with its signers.
 
 **Reading the contracts on a real node** (revision 9.9, Task 37). A getter that reads `getBlockchainTimeMills()`
-(`getTime`, `getMarket`, `getBandDay`, `getCertDone`, and the getters that run lazy work) fails as a plain getter on a
+(`getTime`, `getBandDay`, `getCertDone`, and the getters that run lazy work; `getMarket` and Token's `getPause` read none
+since revision 9.30) fails as a plain getter on a
 real node: the node answers status 0 and the value `Credits Node error: Failure: `. A relayer sends such a getter as a
 **signed call** (`forgetNewState` false) or computes the value from its own clock; the executor harness does not show the
 difference. A wallet credited only by relays (`MintOrder`, `ExchangeDebits`) is not in the node's token holder list
@@ -3839,8 +3854,8 @@ false alarm never locks users out.
   a hash of their node wallet and the UTC day. As many as the failure needs pause at once: two for a critical failure, which wants the full
   level, one for any other. Each later one waits 30 seconds more, at most 2 minutes, and reads again before it pauses. A relayer that cannot read who can
   pause does not wait. While the vault is already in full pause no vault pause is signed. An operator's own pause has no order. The cost: if the first
-  ones are silent or colluding, the full pause comes up to 2 minutes later. The paid reads the pause needs have a daily count of their own
-  and are never refused.
+  ones are silent or colluding, the full pause comes up to 2 minutes later. The reads of Token's pause are free
+  getters (revision 9.30).
 - Cost of this choice: a pause does not stop a colluding threshold; it is paid small false claims at the normal
   rate (1,000 USDC per 24 h without a whitelist majority, the daily cap with one) until the unpause decision or
   the proofs act. In exchange, an honest pause never locks users out.
@@ -4370,7 +4385,7 @@ end-to-end tests nightly. Heavy jobs never run on the shared server.
 | Pruner saving, measured | Task 8b, `contracts/credits/README.md` (Pruning): source-level pruning keeps 75–94 % of ProGuard's shrink-only saving (base probe 42,816 → 37,324 B, Custody partial port 109,103 → 102,870 B, records half 63,441 → 54,587 B, Bonds half 93,116 → 87,195 B); lever 2 (`Eip712` and `Keccak` merged into `Enc`) a further 1.7–2.0 KB per contract |
 | Ten contract states on one executor heap | Split plan Task 36, CI run 50634159754 (commit `df88bbd`, both jars, `-Xmx768m`): the ten states at their bounds serialize to 2.72 MB (spec estimate 3.5–4 MB; the builders reach 16–99 % of the synthetic targets), slowest certificate call 255 ms at 43 signatures and 316 ms at 64, slowest call 447 ms, no call above 1 s, no `OutOfMemoryError`, 0 differing trace steps; the heap fills to the cap but a full collection leaves 34–62 MB live |
 | The ten contracts on a real network | Task 37, CI run 50688599645 (2026-12-20, commit `4a05985`): ten deploys verified by `verify_deploy.py`, `Genesis` equal on all ten and on all 5 nodes, a restarted node resynchronised to equal state hashes, a `BandDay` applied, 28 channels aligned; deploy fee 14.3039 CS each, relay 0.0176 CS, `SignerSet` to nine copies 0.158 CS, relay latency median 6.8 s and maximum 58.0 s |
-| Getters that read block time fail as plain getters | Task 37: a getter that calls `getBlockchainTimeMills()` (`getTime`, `getMarket`, `getBandDay`, `getCertDone`, ...) sent as a plain getter (`forgetNewState`) is answered with status 0 and the value `Credits Node error: Failure: `; sent as a **signed call** it answers with the value. Relayers send such getters as signed calls or use their own clock |
+| Getters that read block time fail as plain getters | Task 37: a getter that calls `getBlockchainTimeMills()` (`getTime`, `getBandDay`, `getCertDone`, ...; `getMarket` and `getPause` did until revision 9.30) sent as a plain getter (`forgetNewState`) is answered with status 0 and the value `Credits Node error: Failure: `; sent as a **signed call** it answers with the value. Relayers send such getters as signed calls or use their own clock |
 | csUSDC credited only by relay is not in the node's holder list | Task 37, node `api/src/tokens.cpp` (`initiateHolder` only on `transfer` and `transferFrom`): `TokenBalancesGet` lists a wallet only after a standard transfer; wallets credited only by `MintOrder` or `ExchangeDebits` are absent and `TokenInfoGet` undercounts holders, though `balanceOf` and `totalSupply` are right. Wallets and explorers that read the token cache will not show those balances (`register()` lists the caller) |
 | A refused call gives no reason | Task 37 run 50688599645, six cases, node `apihandler.cpp`: a call whose contract throws answers status 1 and `call to contract failed`; the exception's text never reaches the API. Returned answers are readable ([§7.10](#710-certificates-and-relays)) |
 | Amounts with six decimals through `sendTransaction` | Task 37: `deliverCs` of 2277.700020 CS paid exactly that amount |

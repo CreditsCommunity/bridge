@@ -463,11 +463,15 @@ func (t *token) pauseSource() PauseSource {
 			return out, err
 		},
 		Read: func(ctx context.Context) (PauseState, error) {
-			s, err := t.timed(ctx, mPause, true)
+			s, err := t.text(ctx, mPause)
 			if err != nil {
 				return PauseState{}, err
 			}
 			return pauseState(s)
+		},
+		Head: func(ctx context.Context) (int64, error) {
+			s, err := t.node.Sync(ctx)
+			return s.LastBlock, err
 		},
 		Now: t.Time,
 	}

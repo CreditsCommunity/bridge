@@ -332,6 +332,7 @@ func (p *pauseStub) add(method string, source [32]byte, state api.SmartOperation
 				StateTransaction: &api.TransactionId{PoolSeq: p.id, Index: 1}}}},
 	}
 	p.history = append([]*api.SealedTransaction{row}, p.history...)
+	p.head = p.id + 1 // the node's last block is past the call's outcome
 	return row
 }
 

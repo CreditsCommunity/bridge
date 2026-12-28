@@ -295,6 +295,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; the record hashes of the last 256 applied mint orders, `getApplied`; +492 on the build of the commit before) | applied ring | **92,771** | 26 | **94,712** (94,790 / 94,712) |
 | **`CsUsdcExchange`** (pruned; the record hashes of the last 256 applied credits, `getApplied`; +479) | applied ring | **75,953** | 23 | **77,795** (77,873 / 77,795) |
 | **`CsUsdcExchange`** (pruned; the free getter `getBand`, revision 9.25; +237) | free band getter | **76,190** | 23 | **78,032** (78,110 / 78,032) |
+| **`CsUsdcToken`** (pruned; `getPause` without the block time, revision 9.30; -7) | free getters | **92,764** | 26 | **94,705** (94,783 / 94,705) |
+| **`CsUsdcExchange`** (pruned; `getMarket` without the block time, revision 9.30; +7) | free getters | **76,197** | 23 | **78,039** (78,117 / 78,039) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -1218,10 +1220,11 @@ getters in `gen/`; the spec (§5, §7) is the rule when they differ.
   (a node wallet or an EVM address) and base58 in the certificate keys; list getters take `count` at most 100.
 - **Block time.** A getter that reads `getBlockchainTimeMills()` fails as a plain getter on a real node: the node answers
   status 0 and the value `Credits Node error: Failure: ` (Task 37, run 50688599645). These are `getTime` in every contract;
-  Token `getPause`; Exchange `getMarket`, `getBandDay`, `getCreditWindow`, `getEpoch`, and `getCertDone` for `BandDay` only;
+  Exchange `getBandDay`, `getCreditWindow`, `getEpoch`, and `getCertDone` for `BandDay` only;
   Attest `getConditions`, `getTrust`, `getReportDays`; Tally `getApplication`; Gov `getProposal`, `getSlash`. Send such a call
   as a signed call (`forgetNewState` false; it is a paid transaction), or derive the value from getters that do not read the
-  time and the block time of the node; the executor harness does not show this. Every other getter works as a plain getter.
+  time and the block time of the node; the executor harness does not show this. Every other getter works as a plain getter:
+  Token `getPause` and Exchange `getMarket` too, which take the time of the contract's last recorded call (revision 9.30).
 - **Errors.** A refused call throws an error whose text starts with the word of [spec §5.13](../../docs/spec.md#513-errors)
   (`state`, `time`, `limit`, `done`, `mismatch`, `signature`, `threshold`, ...); a `relay` that is not an error answers the
   word of the answer set (`applied`, `pending <ms>`, `late`, ...).
@@ -1279,7 +1282,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getParkedInfo()` | `String` | buckets\|8192\|firstKept\|parked (csUSDC). |
 | `getParked(long bucket)` | `String` | The bucket's root; for the last 4 buckets then 256 lines `wallet\|amount`, `-` for a leaf taken; "" for no such bucket. |
 | `getParams()` | `String` | bridgeFee\|minWithdrawal\|swapFee\|delayThreshold\|bridgeFeeRate. |
-| `getPause()` | `String` | getPause: kind\|nonce\|by\|second\|since\|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). |
+| `getPause()` | `String` | getPause: kind\|nonce\|by\|second\|since\|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). A free getter: `kind` is that at the contract's last recorded call, so it can still say 2 after `fullUntil` when no call came since; compare `fullUntil` with the time of the node's last block. The other fields are exact. |
 | `getFlag(String nodeWallet, int reason)` | `String` | on flags.token: seq\|on\|at, 0\|0\|0 for a flag never set (reason 16: unfounded pause). |
 | `getOrdersApplied()` | `String` | mintedBelow\|mintedAbove. |
 | `getApplied(long id, int n)` | `String` | For each of the ids `id` to `id` + min(n, 256) − 1, one line joined by \n: the record hash (0x hex) of the applied mint order, `hashStruct(MintOrder)`, or `-` when its slot does not hold that id (never applied, or `id` + 256 was applied): the last 256 are kept (spec §7.11). |
@@ -1377,7 +1380,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getParams()` | `String` | No parameters (no Decision): the hard caps MAX_CREDIT\|SLICE_MAX\|CONVERSION_MAX_HARD\|BAND_DOWN_MAX\|BAND_UP_MAX. |
 | `getAsks(int count)` | `String` | The open asks, lowest price then oldest: id\|owner\|price\|remaining\|at lines, at most count (≤ 100). |
 | `getAsk(long id)` | `String` | One ask `id\|owner\|price\|remaining\|at`, "" for none. |
-| `getMarket()` | `String` | ref\|floor\|ceil\|day\|lastPrice\|vwap7. |
+| `getMarket()` | `String` | ref\|floor\|ceil\|day\|lastPrice\|vwap7. A free getter: `vwap7` is that of the 7 days before the day of the contract's last recorded call. |
 | `getBand()` | `String` | day\|ref\|floor\|ceil of the held band, in `getMarket`'s formats; reads no block time, so a free getter. `day` is that of the last applied `BandDay` (or of the genesis): an earlier day than today's does not put the range out of force, it holds until a newer `BandDay` is applied ([§5.7.3](../../docs/spec.md#573-asks-and-band)). -1 and zeros before the genesis. |
 | `getBandDay(long day)` | `String` | `day\|cs10\|usdc10\|n10\|last10\|cs100\|...\|last10000` for a day in [today - 2, today] (the accumulators and the last qualifying day per threshold, -1 for none), "" outside it; a pure function of the fills up to that day's end. |
 | `getCsClaimable(String wallet)` | `BigDecimal` | The CS claim of a wallet, 6 decimals (a decimal, not text). |
@@ -1544,6 +1547,8 @@ snapshot existing for the period: a relayer uses the latest one at or before it.
 
 - **Pause.** `getPause()` (Token only; Mint, Custody, Bonds, Exchange, Registry, Attest, Tally, Rewards and Gov have no
   pause) answers `kind|nonce|by|second|since|fullUntil`; where there is no pauser (`kind` 0) `by` and `second` are `-1`.
+  It is a free getter: the full level ends at `fullUntil` by the time of the node's last block, whatever `kind` says
+  ([§5.10](../../docs/spec.md#510-pause)).
 - **Vault actions and the band.** `getApproved()` on Gov lists the executed vault actions ordered by `executedAt` then
   id, each with `seq`, its number among the executed ones of its kind (the relayer maps it to the vault nonce of that
   kind), and unused keys `""`. `getBandParams()` answers `bandDown`, `bandUp`, `bandMinTrade`, `bandIdleDays` and `price`,

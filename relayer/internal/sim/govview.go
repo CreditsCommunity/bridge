@@ -92,7 +92,7 @@ func (v *govView) AttachReserveList(_ context.Context, id uint64, payload string
 
 func (v *govView) Proposal(_ context.Context, id uint64) (out contracts.Proposal, ok bool, err error) {
 	defer v.lock()()
-	if err := v.timed("getProposal", false); err != nil {
+	if err := v.timed("getProposal"); err != nil {
 		return out, false, err
 	}
 	m := v.w.gov()
@@ -181,7 +181,7 @@ func (v *govView) BandParams(context.Context) (out contracts.BandParams, err err
 
 func (v *govView) Slash(_ context.Context, id uint64) (out contracts.GovSlash, ok bool, err error) {
 	defer v.lock()()
-	if err := v.timed("getSlash", false); err != nil {
+	if err := v.timed("getSlash"); err != nil {
 		return out, false, err
 	}
 	m := v.w.gov()

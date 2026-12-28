@@ -425,6 +425,17 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	if err := seeOpen(func(t cert.Type) error { return waitEpoch(ctx, e, 12*time.Minute, t, ep) }); err != nil {
 		return "", err
 	}
+	// one source's Participation applied is not yet the other's
+	if err := e.Wait(ctx, 12*time.Minute, "Rewards to have Attest's and Mint's participation", func() (bool, error) {
+		a, err := e.Ten.Rewards.Accounting(ctx, ep)
+		if err != nil {
+			return false, err
+		}
+		sources |= a.Sources
+		return sources&attestAndMint == attestAndMint, fmt.Errorf("the accounting is %+v", a)
+	}); err != nil {
+		return "", err
+	}
 	stayed, held, err := members(ctx, e)
 	if err != nil {
 		return "", err
@@ -500,10 +511,12 @@ func seeOpen(wait func(cert.Type) error) error {
 	return nil
 }
 
+// attestAndMint are the bits of those sources in Rewards' accounting.
+const attestAndMint = 1 | 2
+
 // paidOut is why an epoch's accounting and pot are not those of a payout to the stayed members: all of them eligible,
 // Attest and Mint among the sources seen, and the pot credited but for the floors of the shares.
 func paidOut(a contracts.Accounting, sources uint8, pot contracts.Pot, stayed int) error {
-	const attestAndMint = 1 | 2
 	// 10^9/eligible leaves at most eligible parts in 10^9, and each of the at most 64 lines of a part one unit
 	rounding := pot.Pot/1_000_000_000*units.CS(a.Eligible) + units.CS(a.Eligible) + 64
 	switch {

@@ -17,8 +17,10 @@ import (
 // succeeded. The adapter and the simulated Token follow Token's call history with the same PauseWatch.
 //
 // A plain read answers from the state the node holds, which can be older than the history it just gave. So an answer is
-// believed only when it is no older than the last one believed and, for every call that asked for it, shows that call,
-// or the node's last block was already past the call's outcome when it was asked for.
+// believed only when it is no older than the last one believed and, for every pause call that asked for it, shows that
+// call, or the node's last block was already past the call's outcome when it was asked for. An approveUnpause only makes
+// the pause less strict, and members can send one in every block: an answer of its episode or a later one is believed,
+// and while it may not include the approval it is read again, so that the episode's end is seen.
 
 const (
 	pageTransactions = 100
@@ -78,15 +80,17 @@ type PauseWatch struct {
 	backlog  *credits.Scanner
 	backFrom credits.Position
 	// openBehind are the calls the second range found without an outcome: their state row, when it comes, is a new row
-	openBehind map[credits.TxID]bool
+	openBehind map[credits.TxID]credits.ContractTx
 	readMs     int64 // the node's time at the last read
 	// after failed reads
 	failures  int
 	retryAtMs int64
 	failedFor map[credits.TxID]bool // the calls those reads were made for
 	failure   error
-	// awaited are the calls that no believed reading is known to hold yet
+	// awaited are the pause calls that no believed reading is known to hold yet
 	awaited map[credits.TxID]credits.ContractTx
+	// approvals are, of each episode with an approveUnpause no reading is known to hold, the block of the last outcome
+	approvals map[uint64]int64
 }
 
 // State is the pause as last read, its full level ended by itself when its time has passed. A pause or unpause that
@@ -174,10 +178,7 @@ func (w *PauseWatch) look(ctx context.Context, src PauseSource) (PauseState, err
 	for _, r := range history.landed {
 		if !w.seen[r.ID] {
 			triggers = append(triggers, r.ID)
-			// only its state row was read: nothing but the block it is in says what an answer must hold
-			if _, ok := w.awaited[r.ID]; !ok {
-				w.await(r)
-			}
+			w.await(r)
 		}
 		delete(w.openBehind, r.ID)
 	}
@@ -196,7 +197,7 @@ func (w *PauseWatch) look(ctx context.Context, src PauseSource) (PauseState, err
 	// state may be up to lateReadEvery old under a flood, by choice: refusing it then would let a cheap flood stop the
 	// bridge, and the contracts themselves refuse what a pause forbids.
 	slow := late && now-w.readMs >= lateReadEvery.Milliseconds()
-	if w.state == nil || len(triggers) > 0 || overrun || slow || w.owed {
+	if w.state == nil || len(triggers) > 0 || overrun || slow || w.owed || len(w.approvals) > 0 {
 		w.owed = true
 		if err := w.read(ctx, src, triggers, now); err != nil {
 			return PauseState{}, err
@@ -214,11 +215,11 @@ func (w *PauseWatch) look(ctx context.Context, src PauseSource) (PauseState, err
 		// a call first found open here has the range read once more: its state row may be above what was read
 		again := false
 		for _, r := range behind.Pending {
-			if !w.openBehind[r.ID] {
+			if _, ok := w.openBehind[r.ID]; !ok {
 				if w.openBehind == nil {
-					w.openBehind = map[credits.TxID]bool{}
+					w.openBehind = map[credits.TxID]credits.ContractTx{}
 				}
-				w.openBehind[r.ID], again = true, true
+				w.openBehind[r.ID], again = r, true
 			}
 		}
 		next := *w.backlog
@@ -270,8 +271,8 @@ func (w *PauseWatch) look(ctx context.Context, src PauseSource) (PauseState, err
 // stateRows notes, as a history is read, the calls of `of` whose state row says they succeeded.
 type stateRows struct {
 	History
-	of map[credits.TxID]bool
-	// landed are those calls, each with its ID and the place of its state row alone
+	of map[credits.TxID]credits.ContractTx
+	// landed are those calls, with the place of their state row
 	landed []credits.ContractTx
 }
 
@@ -279,9 +280,11 @@ func (h *stateRows) ContractTxs(ctx context.Context, contract [32]byte, offset, 
 	error) {
 	rows, err := h.History.ContractTxs(ctx, contract, offset, limit)
 	for _, r := range rows {
-		if r.Kind == credits.KindState && r.Success && h.of[r.StartTx] &&
+		c, open := h.of[r.StartTx]
+		if r.Kind == credits.KindState && r.Success && open &&
 			!slices.ContainsFunc(h.landed, func(x credits.ContractTx) bool { return x.ID == r.StartTx }) {
-			h.landed = append(h.landed, credits.ContractTx{ID: r.StartTx, StateTx: r.ID})
+			c.StateTx = r.ID
+			h.landed = append(h.landed, c)
 		}
 	}
 	return rows, err
@@ -306,6 +309,14 @@ func (w *PauseWatch) goBack(ctx context.Context, bound func(context.Context) (co
 }
 
 func (w *PauseWatch) await(c credits.ContractTx) {
+	if c.Method == mApproveUnpause {
+		if w.approvals == nil {
+			w.approvals = map[uint64]int64{}
+		}
+		n := episodeOf(c)
+		w.approvals[n] = max(w.approvals[n], c.StateTx.Seq)
+		return
+	}
 	if w.awaited == nil {
 		w.awaited = map[credits.TxID]credits.ContractTx{}
 	}
@@ -322,7 +333,31 @@ func (w *PauseWatch) holds(p PauseState, head int64) bool {
 			return false
 		}
 	}
+	for n, seq := range w.approvals {
+		if head <= seq && p.Nonce < n {
+			return false
+		}
+	}
 	return true
+}
+
+// settle drops what the believed answer p, asked for at head, is known to hold: every pause call, and the approvals of
+// the episodes that are over or whose last outcome is below head.
+func (w *PauseWatch) settle(p PauseState, head int64) {
+	w.awaited = nil
+	for n, seq := range w.approvals {
+		if head > seq || p.Nonce > n || p.Nonce == n && p.Kind == 0 {
+			delete(w.approvals, n)
+		}
+	}
+}
+
+// episodeOf is the nonce an approveUnpause names, 0 if it cannot be read.
+func episodeOf(c credits.ContractTx) uint64 {
+	if len(c.Params) == 0 || c.Params[0] == nil || c.Params[0].VLong == nil {
+		return 0
+	}
+	return uint64(*c.Params[0].VLong)
 }
 
 // older reports that a is of a state before that of b: episodes are numbered, an open one ends once, and its full level
@@ -339,21 +374,10 @@ func older(a, b PauseState) bool {
 	return a.FullUntilMs < b.FullUntilMs
 }
 
-// shows reports that p can only be of a state with the call c in it. A pauser is shown as the first or the second of an
-// open episode, an approval by its episode's end. Nothing shows a further pauser or an approval short of U, which
-// succeed without changing who the answer names or its nonce.
+// shows reports that p can only be of a state with the pause call c in it: a pauser is shown as the first or the second
+// of an open episode. Nothing shows a further pauser, who succeeds without changing whom the answer names or its nonce.
 func shows(p PauseState, c credits.ContractTx) bool {
-	switch c.Method {
-	case mPauseCall:
-		return p.Kind != 0 && (p.HasBy && p.By == c.Source || p.HasSecond && p.Second == c.Source)
-	case mApproveUnpause:
-		if len(c.Params) == 0 || c.Params[0] == nil || c.Params[0].VLong == nil {
-			return false
-		}
-		n := uint64(*c.Params[0].VLong)
-		return p.Nonce > n || p.Nonce == n && p.Kind == 0
-	}
-	return false
+	return c.Method == mPauseCall && p.Kind != 0 && (p.HasBy && p.By == c.Source || p.HasSecond && p.Second == c.Source)
 }
 
 // read makes the read, unless a failed one is being waited out: a call that no failed read was made for is news
@@ -378,7 +402,8 @@ func (w *PauseWatch) read(ctx context.Context, src PauseSource, triggers []credi
 		if !w.holds(p, head) {
 			return ErrPauseNotShown
 		}
-		w.state, w.awaited = &p, nil
+		w.state = &p
+		w.settle(p, head)
 		return nil
 	}
 	if ctx.Err() != nil {

@@ -2459,9 +2459,10 @@ that at the contract's last recorded call: it can still say 2 after `fullUntil` 
 compares `fullUntil` with the time of the node's last block. A plain getter answers from the node's current state, which
 may be behind the history the node has just given. So a relayer that reads `getPause` after it saw a `pause` or
 `approveUnpause` succeed believes the answer only if it is no older than the last one it believed (episode `nonce`, its
-end, `fullUntil`) and either shows that call (the pauser as `by` or `second`, or the approved episode ended) or was asked
-for when the node's last block was already past the call's outcome. Until then the pause state is unknown to it, and it
-reads again.
+end, `fullUntil`) and, after a `pause`, either names the pauser as `by` or `second` or was asked for when the node's last
+block was already past the call's outcome. Until then the pause state is unknown to it, and it reads again. An approval
+only makes the pause less strict, and a member can repeat one in every block: an answer of the approved episode or a later
+one is believed, and while it may not include the approval it is read again, so that the end of the episode is seen.
 
 The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-every-cycle)).
 

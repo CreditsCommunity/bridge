@@ -113,37 +113,31 @@ func TestStalePlainAnswerAfterAPauseIsNotBelieved(t *testing.T) {
 	}
 }
 
-func TestStalePlainAnswerAfterAnUnpauseIsNotBelieved(t *testing.T) {
+// After an unpause the old answer says paused, the safe direction: it is believed, and read again until it shows the end.
+func TestStalePlainAnswerAfterAnUnpauseIsReadAgain(t *testing.T) {
 	w, watch := freshWatch(t, single)
 	w.call(mApproveUnpause, member, credits.VLong(1), credits.VBool(false))
-	notShown(t, w, watch)
+	for range 2 {
+		if p := readNow(t, w, watch); p.Kind != 1 {
+			t.Fatalf("%+v", p)
+		}
+	}
 	w.state = PauseState{Nonce: 1, SinceMs: -1, FullUntilMs: -1}
 	if p := shown(t, w, watch); p.Kind != 0 {
 		t.Fatalf("%+v", p)
 	}
 }
 
-// A third pauser and an approval short of U succeed with nothing in the answer that names them: it is believed once
-// the node's last block is past the call's outcome.
-func TestCallsTheAnswerCannotShowWaitForTheNextBlock(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		after PauseState
-		call  func(w *watched)
-	}{
-		{"a third pauser", full(2000), func(w *watched) { w.call(mPauseCall, member) }},
-		{"an approval short of U", full(1000), func(w *watched) {
-			w.call(mApproveUnpause, member, credits.VLong(1), credits.VBool(false))
-		}},
-	} {
-		w, watch := freshWatch(t, full(1000))
-		c.call(w)
-		notShown(t, w, watch)
-		w.head++
-		w.state = c.after
-		if p := shown(t, w, watch); p.Kind != 2 || p.FullUntilMs != c.after.FullUntilMs {
-			t.Fatalf("%s: %+v", c.name, p)
-		}
+// A third pauser succeeds with nothing in the answer that names it: the answer is believed once the node's last block
+// is past the call's outcome.
+func TestAThirdPauserWaitsForTheNextBlock(t *testing.T) {
+	w, watch := freshWatch(t, full(1000))
+	w.call(mPauseCall, member)
+	notShown(t, w, watch)
+	w.head++
+	w.state = full(2000)
+	if p := shown(t, w, watch); p.Kind != 2 || p.FullUntilMs != 2000 {
+		t.Fatalf("%+v", p)
 	}
 }
 

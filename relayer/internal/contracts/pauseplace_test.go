@@ -9,7 +9,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 )
 
-// getPause, which Token's pause needs, waits neither for the paid reads that hold the only place nor for a hold.
+// An essential read waits neither for the paid reads that hold the only place nor for a hold.
 func TestPauseReadDoesNotWaitForASlowPaidRead(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		h, n := newStub(t)
@@ -19,7 +19,7 @@ func TestPauseReadDoesNotWaitForASlowPaidRead(t *testing.T) {
 		slow := make(chan struct{})
 		in := make(chan struct{})
 		h.setFlow(func(tx *api.Transaction) *api.TransactionFlowResult_ {
-			if tx.SmartContract.Method == "getMarket" {
+			if tx.SmartContract.Method == "getBandDay" {
 				close(in)
 				<-slow
 			}
@@ -28,7 +28,7 @@ func TestPauseReadDoesNotWaitForASlowPaidRead(t *testing.T) {
 		tr := NewTimedReader(n, signer, maxFee(), &memStore{}, 500, nil)
 		done := make(chan struct{}, 2)
 		go func() {
-			_, _ = tr.read(ctx, address0, "getMarket", false)
+			_, _ = tr.read(ctx, address0, "getBandDay", false)
 			done <- struct{}{}
 		}()
 		<-in

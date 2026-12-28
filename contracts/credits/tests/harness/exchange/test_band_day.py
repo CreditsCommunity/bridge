@@ -222,11 +222,14 @@ def test_get_band_is_the_held_band_and_reads_no_time(deploy, clock):
     x = setup(deploy, clock)
     g = x.g
     assert band(x) == f"{g}|0.050000|0.047500|0.060000"
-    # the control: the timed getter is seen by the same count
+    # the control: a timed getter is seen by the same count; getMarket (revision 9.30) reads none either
     calls = x.c.contract.ex.stub.calls
     before = calls.count("GetDateTime")
-    r, f, c, d = x.c.get("getMarket").split("|")[:4]
+    x.c.get("getBandDay", cm.L(g))
     assert calls.count("GetDateTime") > before
+    before = calls.count("GetDateTime")
+    r, f, c, d = x.c.get("getMarket").split("|")[:4]
+    assert calls.count("GetDateTime") == before
     assert band(x) == f"{d}|{r}|{f}|{c}"                            # same units and formatting
     at_day(clock, g + 1)
     assert relay(x, [g + 1, 60_000, 48_000, 120_000]) == "applied"

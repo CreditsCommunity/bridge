@@ -120,7 +120,8 @@ func (w *watchedToken) Pause(ctx context.Context) (contracts.PauseState, error) 
 			}
 			return read(ctx)
 		},
-		Now: func(context.Context) (int64, error) { return 1 << 40, nil }})
+		Head: func(context.Context) (int64, error) { return 1 << 62, nil },
+		Now:  func(context.Context) (int64, error) { return 1 << 40, nil }})
 }
 
 func TestACriticalPauseDoesNotWaitForTheHistory(t *testing.T) {

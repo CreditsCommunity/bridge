@@ -231,8 +231,8 @@ func TestBondDecisionBarCountsAtStake(t *testing.T) {
 
 func TestTimedGetterFailsPlain(t *testing.T) {
 	w := world(3, 0)
-	if _, err := w.Read(0, cert.TargetToken, "getPause"); !errors.Is(err, credits.ErrGetterFailed) {
-		t.Fatalf("plain getPause: %v", err)
+	if _, err := w.Read(0, cert.TargetToken, "getTime"); !errors.Is(err, credits.ErrGetterFailed) {
+		t.Fatalf("plain getTime: %v", err)
 	}
 	if _, err := w.Read(0, cert.TargetToken, "getState"); err != nil {
 		t.Fatalf("plain getState: %v", err)
@@ -240,24 +240,24 @@ func TestTimedGetterFailsPlain(t *testing.T) {
 	if w.TimedReads(0) != 0 {
 		t.Fatal("a plain read counted")
 	}
-	tk := w.Token(0)
+	tk, reads := w.OwnToken(0)
 	p, err := tk.Pause(ctx)
 	must(t, err)
-	if p.Kind != 0 || w.TimedReads(0) != 1 {
-		t.Fatalf("pause %+v, %d reads", p, w.TimedReads(0))
+	if p.Kind != 0 || reads() != 1 {
+		t.Fatalf("pause %+v, %d reads", p, reads())
 	}
 	w.Advance(time.Hour)
 	_, err = tk.Pause(ctx)
 	must(t, err)
-	if w.TimedReads(0) != 1 {
+	if reads() != 1 {
 		t.Fatal("read again without a pause call")
 	}
 	must(t, w.Token(1).PauseCall(ctx, "test"))
 	w.AdvanceCreditsBlocks(1)
 	p, err = tk.Pause(ctx)
 	must(t, err)
-	if p.Kind != 1 || !p.HasBy || p.By != w.Identities[1].NodeWallet || w.TimedReads(0) != 2 {
-		t.Fatalf("pause %+v, %d reads", p, w.TimedReads(0))
+	if p.Kind != 1 || !p.HasBy || p.By != w.Identities[1].NodeWallet || reads() != 2 {
+		t.Fatalf("pause %+v, %d reads", p, reads())
 	}
 	must(t, w.Token(2).PauseCall(ctx, "second"))
 	w.AdvanceCreditsBlocks(1)
@@ -269,8 +269,11 @@ func TestTimedGetterFailsPlain(t *testing.T) {
 	w.Advance(73 * time.Hour)
 	p, err = tk.Pause(ctx)
 	must(t, err)
-	if p.Kind != 1 || w.TimedReads(0) != 3 {
-		t.Fatalf("after the full level: %+v, %d reads", p, w.TimedReads(0))
+	if p.Kind != 1 || reads() != 3 {
+		t.Fatalf("after the full level: %+v, %d reads", p, reads())
+	}
+	if w.TimedReads(0) != 0 {
+		t.Fatal("a read of the pause was paid")
 	}
 }
 
@@ -299,17 +302,17 @@ func TestBandDayRatchet(t *testing.T) {
 	}
 	m, err := x.Market(ctx)
 	must(t, err)
-	if m.Ref != 2*ref || m.Day != int64(day) || w.TimedReads(0) != 1 {
+	if m.Ref != 2*ref || m.Day != int64(day) || w.TimedReads(0) != 0 {
 		t.Fatalf("market %+v", m)
 	}
 	held, err := x.HeldBand(ctx) // the free getter: the same held values, no timed read
 	must(t, err)
-	if held != (contracts.HeldBand{Day: m.Day, Ref: m.Ref, Floor: m.Floor, Ceil: m.Ceil}) || w.TimedReads(0) != 1 {
+	if held != (contracts.HeldBand{Day: m.Day, Ref: m.Ref, Floor: m.Floor, Ceil: m.Ceil}) || w.TimedReads(0) != 0 {
 		t.Fatalf("held %+v", held)
 	}
 	cd, err := x.CertDone(ctx, cert.BandDay, itoa(day))
 	must(t, err)
-	if cd.State != "applied" || w.TimedReads(0) != 1 {
+	if cd.State != "applied" || w.TimedReads(0) != 0 {
 		t.Fatalf("certDone %+v", cd)
 	}
 }

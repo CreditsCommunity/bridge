@@ -335,9 +335,9 @@ func (p *pauseStub) add(method string, source [32]byte, state api.SmartOperation
 	return row
 }
 
-func (p *pauseStub) timedReads() int {
+func (p *pauseStub) pauseReads() int {
 	n := 0
-	for _, tx := range p.sentCalls() {
+	for _, tx := range p.readCalls() {
 		if tx.SmartContract.Method == "getPause" {
 			n++
 		}
@@ -356,8 +356,8 @@ func TestPauseReadOnlyAfterMemberPauseCall(t *testing.T) {
 	check := func(reads int, kind uint8) PauseState {
 		t.Helper()
 		got, err := token.Pause(ctx)
-		if err != nil || got.Kind != kind || p.timedReads() != reads {
-			t.Fatalf("kind %d reads %d err %v, want kind %d reads %d", got.Kind, p.timedReads(), err, kind, reads)
+		if err != nil || got.Kind != kind || p.pauseReads() != reads {
+			t.Fatalf("kind %d reads %d err %v, want kind %d reads %d", got.Kind, p.pauseReads(), err, kind, reads)
 		}
 		return got
 	}
@@ -404,7 +404,7 @@ func TestPauseReadOnlyAfterMemberPauseCall(t *testing.T) {
 	}
 }
 
-func TestPauseFailedTimedReadIsTriedAgain(t *testing.T) {
+func TestPauseFailedReadIsTriedAgain(t *testing.T) {
 	p, token, _ := newPauseStub(t)
 	if _, err := token.Pause(ctx); err != nil {
 		t.Fatal(err)
@@ -418,8 +418,8 @@ func TestPauseFailedTimedReadIsTriedAgain(t *testing.T) {
 	p.set("1|1|" + wallet + "|-1|1700000000000|-1")
 	p.later(time.Minute)
 	got, err := token.Pause(ctx)
-	if err != nil || got.Kind != 1 || p.timedReads() != 3 {
-		t.Fatal(got, err, p.timedReads())
+	if err != nil || got.Kind != 1 || p.pauseReads() != 3 {
+		t.Fatal(got, err, p.pauseReads())
 	}
 }
 
@@ -457,10 +457,15 @@ func (m *memStore) AddTimedRead(_ uint64, fee units.CS) (int, error) {
 
 func TestTimedBudget(t *testing.T) {
 	h, n := newStub(t)
+	sums := ret(answers(t, "exchange", "getBandDay")[0])
+	day, err := strconv.ParseUint(strings.Split(sums, "|")[0], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.setFlow(func(tx *api.Transaction) *api.TransactionFlowResult_ {
 		r := success(str("1|0|0|0|0|0"))
-		if tx.SmartContract.Method == "getMarket" {
-			r = success(str("0.050000|0.047500|0.060000|19675|0.000000|0.000000"))
+		if tx.SmartContract.Method == "getBandDay" {
+			r = success(str(sums))
 		}
 		r.Fee = &general.Amount{Fraction: 20_000_000_000_000_000}
 		return r
@@ -469,24 +474,24 @@ func TestTimedBudget(t *testing.T) {
 	var alarms []string
 	tr := NewTimedReader(n, signer, maxFee(), st, 500, func(a string) { alarms = append(alarms, a) })
 	e := NewExchange(n, signer, address0, maxFee(), WithTimed(tr))
-	if _, err := e.Market(ctx); err != nil { // read 500
+	if _, err := e.BandDay(ctx, day); err != nil { // read 500
 		t.Fatal(err)
 	}
 	if st.count != 500 || st.fee != 20_000 || len(alarms) != 0 {
 		t.Fatal(st.count, st.fee, alarms)
 	}
-	if _, err := e.Market(ctx); !errors.Is(err, ErrTimedBudget) { // read 501
+	if _, err := e.BandDay(ctx, day); !errors.Is(err, ErrTimedBudget) { // read 501
 		t.Fatal(err)
 	}
 	if st.count != 500 || len(alarms) != 1 || alarms[0] != "timed-reads" || len(h.sentCalls()) != 1 {
 		t.Fatal(st.count, alarms)
 	}
-	// getPause is still read above the budget
+	// an essential read is still made above the budget
 	v, err := tr.read(ctx, address0, "getPause", true)
 	if err != nil || *v.VString != "1|0|0|0|0|0" || st.count != 501 || len(alarms) != 2 {
 		t.Fatal(err, st.count, alarms)
 	}
-	if _, err := NewExchange(n, signer, address0, maxFee()).Market(ctx); !errors.Is(err, ErrNoTimedReader) {
+	if _, err := NewExchange(n, signer, address0, maxFee()).BandDay(ctx, day); !errors.Is(err, ErrNoTimedReader) {
 		t.Fatal(err)
 	}
 }
@@ -499,7 +504,7 @@ func TestPlainReadOfTimedGetterPanics(t *testing.T) {
 			t.Fatal("no panic")
 		}
 	}()
-	_, _ = c.text(ctx, "getPause")
+	_, _ = c.text(ctx, "getTime")
 }
 
 func TestCertDoneDecodes(t *testing.T) {

@@ -58,6 +58,7 @@ func (w *scanned) pause() (PauseState, error) {
 		},
 		Members: func(context.Context) ([][32]byte, error) { return [][32]byte{pauser}, nil },
 		Read:    func(context.Context) (PauseState, error) { w.reads++; return w.state, nil },
+		Head:    func(context.Context) (int64, error) { return 1 << 62, nil },
 		Now: func(context.Context) (int64, error) {
 			if w.noClock {
 				return 0, errors.New("no time")

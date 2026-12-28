@@ -113,7 +113,7 @@ func TestStateRowInALaterBlock(t *testing.T) {
 // G2 I-5: the sim's Token follows the adapter's rule, so that a pause by a member that has left is seen.
 func TestSimPauseSeenAfterItsCallerLeft(t *testing.T) {
 	w := world(3, 0)
-	token := w.Token(1)
+	token, reads := w.OwnToken(1)
 	kind := func(want uint8) {
 		t.Helper()
 		p, err := token.Pause(ctx)
@@ -125,8 +125,8 @@ func TestSimPauseSeenAfterItsCallerLeft(t *testing.T) {
 	kind(0)
 	must(t, w.Token(0).PauseCall(ctx, "going"))
 	kind(0) // the state row is not on the chain yet
-	if w.TimedReads(1) != 1 {
-		t.Fatalf("%d reads", w.TimedReads(1))
+	if reads() != 1 {
+		t.Fatalf("%d reads", reads())
 	}
 	f := w.SignerSetFact(1, []int{1, 2}, true)
 	r, err := w.Token(0).Relay(ctx, w.Sign(f, 0, 1))
@@ -135,7 +135,7 @@ func TestSimPauseSeenAfterItsCallerLeft(t *testing.T) {
 	kind(1)
 	w.Advance(time.Minute)
 	kind(1)
-	if w.TimedReads(1) != 2 {
-		t.Fatalf("%d reads", w.TimedReads(1))
+	if reads() != 2 {
+		t.Fatalf("%d reads", reads())
 	}
 }

@@ -296,8 +296,8 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
             get("Bonds", "getSlash", cm.L(i))
 
     def exchange_state():
-        for n in ("getState", "getBounds", "getAccounts", "getParams", "getMarket", "getNextDebitId", "getCreditWindow",
-                  "getEpoch"):
+        for n in ("getState", "getBounds", "getAccounts", "getParams", "getMarket", "getBand", "getNextDebitId",
+                  "getCreditWindow", "getEpoch"):
             get("Exchange", n)
         get("Exchange", "getAsks", cm.I(3))
         for start, count in ((0, 3), (1, 100), (NONE_ID, 3)):

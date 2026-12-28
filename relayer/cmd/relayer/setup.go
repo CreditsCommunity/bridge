@@ -236,19 +236,31 @@ func (w *walk) isolated() (*keys.NodeKey, error) {
 		return nil, fmt.Errorf("%w\nWhat to do: %s", err, w.remedy(files))
 	}
 	if _, err := os.Lstat(c.Credits.NodeKeyFile); errors.Is(err, fs.ErrNotExist) {
-		// no command that copies it is printed: as root by path, it would follow a link of the node's user
-		w.say("The relayer's copy of the node key is missing. setup never copies it: run the installer again:\n\n" +
-			"  sudo ./relayer/install-relayer.sh\n\nfrom the node's folder (installed without the node's package: " +
-			"see \"Process and key isolation\" in relayer/README.md), then setup again.\n" +
-			"The key then exists in two places on this machine: never run it in a second node.")
+		w.say("The relayer's copy of the node key is missing. setup never copies it: run this, then setup again.\n\n%s\n\n"+
+			"The key then exists in two places on this machine: never run it in a second node.", w.copyNodeKey())
 		return nil, fmt.Errorf("no node key at %s", c.Credits.NodeKeyFile)
 	}
 	node, err := keys.LoadNodeKey(c.Credits.NodeKeyFile)
 	if err != nil {
+		w.say("%s is not a node key (a copy that failed leaves it empty). Remove it, then copy it again and run setup:\n\n"+
+			"  %s\n%s", c.Credits.NodeKeyFile, w.asMe("rm "+quote(c.Credits.NodeKeyFile)), w.copyNodeKey())
 		return nil, err
 	}
 	w.say("ok")
 	return node, nil
+}
+
+// copyNodeKey is the command that copies the node key: read with the rights of the node's user and written with the
+// relayer's, never over a file. Nothing of it runs as root by path, where a link of the node's user would be followed.
+func (w *walk) copyNodeKey() string {
+	c := w.cfg
+	user := c.Keys.NodeUser
+	if user == "" {
+		user = "NODE_USER" // keys.node_user is not set
+	}
+	write := "umask 077; set -C; cat > " + quote(c.Credits.NodeKeyFile)
+	return fmt.Sprintf("  sudo -u %s cat -- %s | %s", quote(user), quote(filepath.Join(c.Keys.NodeDataDir,
+		"NodePrivate.txt")), w.asMe("sh -c "+quote(write)))
 }
 
 // remedy says what to do about the first rule of keys.CheckIsolation that does not hold.
@@ -308,8 +320,8 @@ func (w *walk) asMe(command string) string { return "sudo -u " + w.me + " " + co
 
 // ownerRemedy is what to do about a key file of another user.
 func (w *walk) ownerRemedy(path string) string {
-	return fmt.Sprintf("%s belongs to another user: remove it with %s, then restore it from your backup as %s (node.key: "+
-		"run the installer again)", path, w.asMe("rm "+quote(path)), w.me)
+	return fmt.Sprintf("%s belongs to another user: remove it with %s, then restore it from your backup as %s (for node.key, "+
+		"setup then shows the command that copies it)", path, w.asMe("rm "+quote(path)), w.me)
 }
 
 // makeKeys makes the signer and gas keys that are missing, keeps their public files, and shows the addresses.

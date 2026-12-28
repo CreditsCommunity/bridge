@@ -80,8 +80,8 @@ install -d -o credits-relayer -g credits-relayer -m 0700 /var/lib/credits-relaye
   data directory and never readable by the node's user.
 - The node wallet key is the node's own key (D14). The relayer keeps its own
   `0600` copy in its key directory (`credits.node_key_file`), in the format of
-  `NodePrivate.txt`. With the node's package, its installer makes the copy (`sudo ./relayer/install-relayer.sh` from
-  the node's folder). By hand, read it as the node's user and write it as the relayer's, never over an existing file:
+  `NodePrivate.txt`. With the node's package, its installer offers the copy (run it only from a freshly
+  unpacked, checked package, with `--node-dir`: see the operator's guide). By hand, read it as the node's user and write it as the relayer's, never over an existing file:
 
   ```sh
   sudo -u <node user> cat -- <NodePrivate.txt> | sudo -u credits-relayer sh -c 'umask 077; set -C; cat > /var/lib/credits-relayer/keys/node.key'

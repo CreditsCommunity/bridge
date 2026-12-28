@@ -21,12 +21,22 @@ installare e preparare le chiavi; la cauzione e la candidatura arrivano con una 
 
 ## 1. Installazione
 
-Si aggiorna il nodo a un pacchetto che contiene il relayer, poi:
+Installare, e in seguito aggiornare, il relayer solo da un pacchetto del nodo appena scompattato, di cui si è
+controllato lo SHA-256, in una cartella in cui solo l'amministratore può scrivere. **Non lanciare mai l'installer
+dalla cartella di un nodo che ha già girato:** il nodo esegue codice di contratti scritto da altri, e un nodo
+compromesso potrebbe avere modificato lo script, che si esegue da root. Con `PACKAGE` il file del pacchetto
+scaricato:
 
 ```sh
-cd csnode
-sudo ./relayer/install-relayer.sh
+sudo mkdir /opt/credits-package                       # deve essere nuova: prima rimuovere la vecchia
+sudo cp PACKAGE /opt/credits-package/
+sudo sha256sum /opt/credits-package/*.tar.gz          # proseguire solo se è lo SHA-256 pubblicato
+sudo tar -xzf /opt/credits-package/*.tar.gz -C /opt/credits-package
+cd /opt/credits-package/csnode
+sudo ./relayer/install-relayer.sh --node-dir <cartella del nodo>
 ```
+
+`<cartella del nodo>` è la cartella in cui gira il nodo.
 
 Mostra cosa farà e chiede conferma. Chiede anche se copiare la chiave del nodo: al relayer serve. Da quel momento
 la chiave è in due punti della stessa macchina. **Non usarla mai in un secondo nodo.**

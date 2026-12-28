@@ -21,12 +21,21 @@ prepare the keys now; the bond and the application come with a signed release.
 
 ## 1. Install
 
-Update your node to a package that contains the relayer, then:
+Install, and later update, the relayer only from a freshly unpacked node package whose SHA-256 you checked, in a
+folder that only the administrator can write. **Never run the installer from the folder of a node that has been
+running:** the node runs other people's contract code, and a compromised node could have changed the script, which
+you run as root. With `PACKAGE` the package file you downloaded:
 
 ```sh
-cd csnode
-sudo ./relayer/install-relayer.sh
+sudo mkdir /opt/credits-package                       # must be new: remove the old one first
+sudo cp PACKAGE /opt/credits-package/
+sudo sha256sum /opt/credits-package/*.tar.gz          # go on only if it is the published SHA-256
+sudo tar -xzf /opt/credits-package/*.tar.gz -C /opt/credits-package
+cd /opt/credits-package/csnode
+sudo ./relayer/install-relayer.sh --node-dir <node folder>
 ```
+
+`<node folder>` is the folder your node runs in.
 
 It shows what it will do and asks. It also asks whether to copy your node's key: the relayer needs it. From
 then on the key is in two places on this machine. **Never run that key in a second node.**

@@ -11,6 +11,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -58,17 +59,17 @@ func (f *fake) Delegations(_ context.Context, wallet [32]byte) ([]credits.Delega
 	return f.delegations[wallet], f.fail[wallet]
 }
 
-func (f *fake) History(c context.Context, wallet [32]byte, offset, limit int64) (credits.History, error) {
+func (f *fake) History(c context.Context, wallet [32]byte, offset, limit int64) (credits.WalletHistory, error) {
 	if f.block != nil {
 		select {
 		case <-f.block:
 		case <-c.Done():
-			return credits.History{}, c.Err()
+			return credits.WalletHistory{}, c.Err()
 		}
 	}
 	f.reads = append(f.reads, strings.TrimRight(string(wallet[:]), "\x00"))
 	if err := f.fail[wallet]; err != nil {
-		return credits.History{}, err
+		return credits.WalletHistory{}, err
 	}
 	rows := f.history[wallet]
 	total := int64(len(rows))
@@ -77,7 +78,7 @@ func (f *fake) History(c context.Context, wallet [32]byte, offset, limit int64) 
 	}
 	a := min(offset, int64(len(rows)))
 	b := min(a+limit, int64(len(rows)))
-	return credits.History{Rows: rows[a:b], Total: total}, nil
+	return credits.WalletHistory{Rows: rows[a:b], Total: total}, nil
 }
 
 // send moves CS from one wallet to another, ago before the delegations start.
@@ -528,5 +529,33 @@ func TestCache(t *testing.T) {
 	c.Wait()
 	if got := c.Line(s, nil); !strings.Contains(got, "not checked") {
 		t.Errorf("%q", got)
+	}
+}
+
+// The subject and the others are taken from Registry's list: the live records, the newest of a wallet.
+func TestSelect(t *testing.T) {
+	list := []contracts.Relayer{
+		{ID: 1, NodeWallet: w("node"), CsReturn: w("old"), Status: contracts.RelayerCancelled},
+		{ID: 2, NodeWallet: w("other"), CsReturn: w("otherReturn"), Status: contracts.RelayerActive},
+		{ID: 3, NodeWallet: w("gone"), Status: contracts.RelayerSlashed},
+		{ID: 4, NodeWallet: w("node"), CsReturn: w("return"), Status: contracts.RelayerApplied, NodeAPI: "n:9090"},
+	}
+	others := []Party{{ID: 2, Wallet: w("other"), CsReturn: w("otherReturn")}, {ID: 4, Wallet: w("node"), CsReturn: w("return")}}
+	for _, s := range []struct {
+		id     uint64
+		wallet [32]byte
+	}{{id: 4}, {wallet: w("node")}} {
+		p, o, rec, err := Select(list, s.id, s.wallet)
+		if err != nil || p != (Party{ID: 4, Wallet: w("node"), CsReturn: w("return")}) || !slices.Equal(o, others) ||
+			rec == nil || rec.NodeAPI != "n:9090" {
+			t.Errorf("%+v: %+v %+v %+v %v", s, p, o, rec, err)
+		}
+	}
+	p, o, rec, err := Select(list, 0, w("nobody"))
+	if err != nil || p != (Party{Wallet: w("nobody")}) || rec != nil || len(o) != 2 {
+		t.Errorf("%+v %+v %+v %v", p, o, rec, err)
+	}
+	if _, _, _, err := Select(list, 9, [32]byte{}); err == nil {
+		t.Error("an id not listed")
 	}
 }

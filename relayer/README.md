@@ -393,14 +393,15 @@ which fills `Env.Records`.
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
-- **Delivery.** `deliverCs` at most 16 times a cycle: depositors with a claim and no CS, then claims of at least
+- **Delivery.** `deliverCs` at most 16 times a cycle: depositors with a claim and less than 0.1 CS, then claims of at least
   0.001 CS untouched for 30 days, and from 128 claims up younger ones until the table is below 128 (from 10 minutes
   after their last change; at once from 256 up), each in turn among Exchange's members (as a certificate to
   Credits, by the wallet and the credit awaited, or the time the claim is untouched since; the step that first finds a
   claim sends nothing) and after a fresh read of the claim. Of those whose turn has come the longest due go first (the
   read does not show a call not yet sealed, so relayers that went in one order would pay for the same claims). The step
   sends for the depositors whose turn has come, then gives the new ones their turn, then sweeps, each for its share of
-  the 20 s; a depositor with CS of its own is dropped when its turn comes. A depositor is queued before its credit is signed. A refused one waits 10 minutes, 1 hour, then a day,
+  the 20 s; a depositor with 0.1 CS or more of its own (the highest fee of claimCs) is dropped when its turn comes. A depositor is queued before its credit is signed. The queue turns nobody away: a depositor leaves it when the claim is gone or the wallet has 0.1 CS. A refused one waits 10
+  minutes, 1 hour, then a day,
   and under pressure goes after those never tried. A claim costs about 0.02 CS to deliver: from 128 claims up the relayers pay it
   for buyers' claims that nobody has collected.
 ## Burn relays

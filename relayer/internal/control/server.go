@@ -57,6 +57,10 @@ func readSecret(path string) (string, error) {
 	return secret, nil
 }
 
+// MakeSecret makes the secret file of a key directory unless there is one: for a key directory the relayer cannot
+// write.
+func MakeSecret(path string) error { return makeSecret(path) }
+
 // makeSecret writes a new secret to path unless there is one.
 func makeSecret(path string) error {
 	var raw [secretBytes]byte

@@ -477,6 +477,12 @@ func TestKeysCommand(t *testing.T) {
 	if _, err := r.run("keys"); err == nil {
 		t.Fatal("an open key file taken")
 	}
+	// the rules of the start, not only of each file
+	must(t, os.Chmod(r.cfg.Polygon.SignerKeyFile, 0o600))
+	must(t, os.Chmod(r.cfg.Keys.Dir, 0o755))
+	if _, err := r.run("keys"); err == nil {
+		t.Fatal("an open key directory taken")
+	}
 }
 
 // The example configuration serves setup before the signed release: no contracts, no wallet.

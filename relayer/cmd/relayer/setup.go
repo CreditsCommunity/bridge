@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -206,6 +207,10 @@ func (w *walk) steps(ctx context.Context) error {
 	signer, gas, err := w.makeKeys()
 	if err != nil {
 		w.missing = append(w.missing, "the signer and gas keys")
+		return err
+	}
+	// the unit keeps the key folder read-only: `relayer ctl` needs its secret there before the first start
+	if err := control.MakeSecret(filepath.Join(w.cfg.Keys.Dir, control.SecretFile)); err != nil {
 		return err
 	}
 	w.done = append(w.done, "node key, signer key and gas key")

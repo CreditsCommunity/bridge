@@ -273,6 +273,12 @@ func (w *walk) remedy(files []string) string {
 		return "set keys.node_user in " + w.path + " to the user the node runs as"
 	}
 	data, err := os.Stat(c.NodeDataDir)
+	if errors.Is(err, fs.ErrPermission) {
+		folder := blocking(c.NodeDataDir)
+		return fmt.Sprintf("the relayer's user cannot pass through %s. Run:\n\n  sudo chmod o+x %s\n\n"+
+			"It lets others pass through that folder, not list or read it; files inside that are readable by all become "+
+			"reachable. Then run setup again.", folder, quote(folder))
+	}
 	if err != nil || !data.IsDir() {
 		return "set keys.node_data_dir in " + w.path + " to the node's folder, and let the relayer's user pass through " +
 			"the folders above it"
@@ -306,6 +312,16 @@ func (w *walk) remedy(files []string) string {
 		}
 	}
 	return "see the rules in relayer-guide.md: keys.dir outside the node's folder, every key file inside keys.dir"
+}
+
+// blocking is the highest folder above path that the running user cannot pass through.
+func blocking(path string) string {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		// the first folder, going up, that can be looked at: what is in it cannot, so it gives no search permission
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrPermission) {
+			return dir
+		}
+	}
 }
 
 func ownerOf(info fs.FileInfo) int {

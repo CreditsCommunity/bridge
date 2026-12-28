@@ -31,12 +31,15 @@ scaricato:
 sudo mkdir /opt/credits-package                       # deve essere nuova: prima rimuovere la vecchia
 sudo cp PACKAGE /opt/credits-package/
 sudo sha256sum /opt/credits-package/*.tar.gz          # proseguire solo se è lo SHA-256 pubblicato
-sudo tar -xzf /opt/credits-package/*.tar.gz -C /opt/credits-package
+sudo tar --no-same-owner --no-same-permissions -xzf /opt/credits-package/*.tar.gz -C /opt/credits-package
 cd /opt/credits-package/csnode
 sudo ./relayer/install-relayer.sh --node-dir <cartella del nodo>
 ```
 
-`<cartella del nodo>` è la cartella in cui gira il nodo.
+`<cartella del nodo>` è la cartella in cui gira il nodo. Se sta sotto una home in cui gli altri non possono
+entrare (permessi 0750, quelli predefiniti di Ubuntu), `setup` indica la cartella che blocca: eseguire
+`sudo chmod o+x <quella cartella>`. Permette agli altri di attraversarla, non di elencarla né di leggerla; i file al
+suo interno leggibili da tutti diventano raggiungibili.
 
 Mostra cosa farà e chiede conferma. Chiede anche se copiare la chiave del nodo: al relayer serve. Da quel momento
 la chiave è in due punti della stessa macchina. **Non usarla mai in un secondo nodo.**

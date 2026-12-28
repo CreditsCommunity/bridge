@@ -30,12 +30,14 @@ you run as root. With `PACKAGE` the package file you downloaded:
 sudo mkdir /opt/credits-package                       # must be new: remove the old one first
 sudo cp PACKAGE /opt/credits-package/
 sudo sha256sum /opt/credits-package/*.tar.gz          # go on only if it is the published SHA-256
-sudo tar -xzf /opt/credits-package/*.tar.gz -C /opt/credits-package
+sudo tar --no-same-owner --no-same-permissions -xzf /opt/credits-package/*.tar.gz -C /opt/credits-package
 cd /opt/credits-package/csnode
 sudo ./relayer/install-relayer.sh --node-dir <node folder>
 ```
 
-`<node folder>` is the folder your node runs in.
+`<node folder>` is the folder your node runs in. If it is under a home directory that others cannot enter (mode
+0750, Ubuntu's default), `setup` names the folder that blocks: run `sudo chmod o+x <that folder>`. It lets others
+pass through, not list or read; files inside that are readable by all become reachable.
 
 It shows what it will do and asks. It also asks whether to copy your node's key: the relayer needs it. From
 then on the key is in two places on this machine. **Never run that key in a second node.**

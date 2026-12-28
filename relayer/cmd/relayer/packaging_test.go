@@ -32,7 +32,10 @@ func TestGuidesOfTheInstall(t *testing.T) {
 		text, err := os.ReadFile("../../packaging/" + name)
 		must(t, err)
 		step1, _, _ := strings.Cut(string(text), "## 2.")
-		for _, want := range []string{"sudo tar --no-same-owner --no-same-permissions -xzf ", "sudo chmod o+x "} {
+		if strings.Contains(string(text), "chmod o+x") {
+			t.Errorf("%s: opens a folder to everybody", name)
+		}
+		for _, want := range []string{"sudo tar --no-same-owner --no-same-permissions -xzf ", "setfacl -m u:credits-relayer:x -- ", "`acl`"} {
 			if !strings.Contains(step1, want) {
 				t.Errorf("%s: step 1 without %q", name, want)
 			}

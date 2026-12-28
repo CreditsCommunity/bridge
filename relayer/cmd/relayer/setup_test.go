@@ -608,25 +608,73 @@ func TestSetupRemedyForAWrongOwner(t *testing.T) {
 	}
 }
 
-// A node under a home directory of mode 0750: setup names the folder that blocks and the command that lets through.
+// A node under a home directory of mode 0750: setup names the folder that blocks, through any link, and the command
+// that lets the relayer's user alone pass, run as the folder's owner.
 func TestSetupNamesTheFolderThatBlocks(t *testing.T) {
 	t.Parallel()
 	_, r := setupRig(t)
-	home := filepath.Join(t.TempDir(), "a home; $x")
-	data := filepath.Join(home, "credits", "node")
-	must(t, os.MkdirAll(data, 0o700))
-	r.cfg.Keys.NodeDataDir = data
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	home := filepath.Join(root, "a home; $x")
+	must(t, os.MkdirAll(filepath.Join(home, "credits", "node"), 0o700))
+	link := filepath.Join(root, "link")
+	must(t, os.Symlink("a home; $x/credits", link))
 	must(t, os.Chmod(home, 0o600)) // no search permission, as a 0750 home gives another user
 	t.Cleanup(func() { os.Chmod(home, 0o700) })
-	_, err := r.setup()
-	if err == nil {
-		t.Fatal("no error")
+	u, err := user.Current()
+	must(t, err)
+	for _, data := range []string{filepath.Join(home, "credits", "node"), filepath.Join(link, "node")} {
+		r.cfg.Keys.NodeDataDir = data
+		_, err = r.setup()
+		if err == nil {
+			t.Fatal("no error")
+		}
+		contains(t, err.Error(), "sudo -u "+u.Username+" setfacl -m u:"+u.Username+":x -- "+quote(home)+"\n",
+			"install the acl package", "not list or read", "readable by all")
+		if strings.Contains(err.Error(), "chmod") {
+			t.Error(err)
+		}
 	}
-	contains(t, err.Error(), "sudo chmod o+x "+quote(home)+"\n", "not list or read", "readable by all")
 	// a folder that is not there is not a matter of permissions
 	r.cfg.Keys.NodeDataDir = filepath.Join(t.TempDir(), "none")
 	_, err = r.setup()
-	if err == nil || strings.Contains(err.Error(), "chmod o+x") || !strings.Contains(err.Error(), "node_data_dir") {
+	if err == nil || strings.Contains(err.Error(), "setfacl") || !strings.Contains(err.Error(), "node_data_dir") {
 		t.Fatal(err)
+	}
+}
+
+// Whose command it is follows the folder's owner; root changes a folder only when nobody else could have put
+// something else in its place.
+func TestAccessCommand(t *testing.T) {
+	t.Parallel()
+	type folder struct {
+		uid  int
+		mode fs.FileMode
+	}
+	tree := func(m map[string]folder) func(string) (int, fs.FileMode, error) {
+		return func(p string) (int, fs.FileMode, error) {
+			f, ok := m[p]
+			if !ok {
+				return 0, 0, fs.ErrNotExist
+			}
+			return f.uid, f.mode, nil
+		}
+	}
+	name := func(uid int) string { return map[int]string{1000: "the owner"}[uid] }
+	ok := map[string]folder{"/": {0, 0o755}, "/srv": {0, 0o755}, "/srv/n o": {0, 0o750}}
+	got := accessRemedy("credits-relayer", "/srv/n o", tree(ok), name)
+	contains(t, got, "  sudo setfacl -m u:credits-relayer:x -- '/srv/n o'\n")
+	got = accessRemedy("credits-relayer", "/home/a", tree(map[string]folder{"/home/a": {1000, 0o750}}), name)
+	contains(t, got, "  sudo -u 'the owner' setfacl -m u:credits-relayer:x -- /home/a\n")
+	got = accessRemedy("credits-relayer", "/home/b", tree(map[string]folder{"/home/b": {1001, 0o750}}), name)
+	contains(t, got, "  sudo -u '#1001' setfacl ")
+	for what, above := range map[string]folder{"another's": {1000, 0o755}, "group writable": {0, 0o775},
+		"writable by others": {0, 0o757}} {
+		got = accessRemedy("credits-relayer", "/srv/n o", tree(map[string]folder{"/": {0, 0o755}, "/srv": above,
+			"/srv/n o": {0, 0o750}}), name)
+		contains(t, got, "/srv", "fixed first")
+		if strings.Contains(got, "setfacl -m") {
+			t.Error(what, got)
+		}
 	}
 }

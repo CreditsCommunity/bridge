@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/mr-tron/base58"
@@ -275,7 +276,18 @@ func (w *walk) remedy(files []string) string {
 	}
 	data, err := os.Stat(c.NodeDataDir)
 	if errors.Is(err, fs.ErrPermission) {
-		return accessRemedy(w.me, blocking(c.NodeDataDir), folderOwner, userName)
+		folder, link := blocking(c.NodeDataDir)
+		why := ""
+		switch {
+		case strings.ContainsFunc(c.NodeDataDir, unicode.IsControl):
+			why = "has a control character"
+		case link:
+			why = "goes through a link"
+		default:
+			return accessRemedy(w.me, folder, folderOwner, userName)
+		}
+		return fmt.Sprintf("the relayer's user cannot read keys.node_data_dir %q, which %s. Set keys.node_data_dir in "+
+			"the config to the real folder of the node, then run setup again.", c.NodeDataDir, why)
 	}
 	if err != nil || !data.IsDir() {
 		return "set keys.node_data_dir in " + w.path + " to the node's folder, and let the relayer's user pass through " +
@@ -312,32 +324,25 @@ func (w *walk) remedy(files []string) string {
 	return "see the rules in relayer-guide.md: keys.dir outside the node's folder, every key file inside keys.dir"
 }
 
-// blocking is the folder of path that the running user cannot pass through, by its real name: links are followed.
-func blocking(path string) string {
-	done := string(filepath.Separator)
-	rest := strings.Split(filepath.Clean(path), string(filepath.Separator))
-	for links := 0; len(rest) > 0; {
-		next := filepath.Join(done, rest[0])
-		info, err := os.Lstat(next)
-		switch {
-		case err != nil: // what is in done cannot be looked at
-			return done
-		case info.Mode()&fs.ModeSymlink != 0 && links < 40:
-			links++
-			target, err := os.Readlink(next)
-			if err != nil {
-				return done
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(done, target)
-			}
-			done = string(filepath.Separator)
-			rest = append(strings.Split(filepath.Clean(target), string(filepath.Separator)), rest[1:]...)
-		default:
-			done, rest = next, rest[1:]
-		}
+// blocking is the folder of path that the running user cannot pass through, or link true when the path goes through a
+// link as far as that user can see.
+func blocking(path string) (folder string, link bool) {
+	folder = "."
+	if filepath.IsAbs(path) {
+		folder = string(filepath.Separator)
 	}
-	return done
+	for _, name := range strings.Split(path, string(filepath.Separator)) {
+		next := filepath.Join(folder, name)
+		info, err := os.Lstat(next)
+		if err != nil { // what is in folder cannot be looked at
+			break
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return next, true
+		}
+		folder = next
+	}
+	return folder, false
 }
 
 // accessRemedy says how to let the relayer's user, and nobody else, pass through folder. The command runs as the

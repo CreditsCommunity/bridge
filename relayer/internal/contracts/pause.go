@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"slices"
@@ -49,7 +50,15 @@ var ErrPauseBackoff = errors.New("contracts: getPause not read again yet after a
 type History = credits.History
 
 // PauseSource is what a PauseWatch reads of Token.
+// rolledBackBlocks is how far past the block a believed reading was asked at an older answer is still refused. A node's
+// state at a block holds everything up to it: later an older answer can only mean that the believed block is gone.
+// (A node that lacks a contract's state content may answer older for longer: accepted, as the contracts themselves
+// refuse what a pause forbids.)
+const rolledBackBlocks = 10
+
 type PauseSource struct {
+	// Log takes the warning of a rolled-back reading; nil: slog.Default.
+	Log     *slog.Logger
 	Address [32]byte
 	History History
 	// Limit bounds the reading of the history before a read is made instead; nil: 2 s.
@@ -68,6 +77,7 @@ type PauseSource struct {
 type PauseWatch struct {
 	mu    sync.Mutex
 	state *PauseState
+	head  int64 // the node's last block when state was asked for
 	// pos is how far the history is dealt with; seen are the calls above it that already caused a read; held the calls
 	// without a sure outcome at the last reading
 	pos     credits.Position
@@ -325,7 +335,7 @@ func (w *PauseWatch) await(c credits.ContractTx) {
 
 // holds reports whether p, asked for when the node's last block was head, is of a state no older than what is known.
 func (w *PauseWatch) holds(p PauseState, head int64) bool {
-	if w.state != nil && older(p, *w.state) {
+	if w.state != nil && older(p, *w.state) && head <= w.head+rolledBackBlocks {
 		return false
 	}
 	for _, c := range w.awaited {
@@ -402,7 +412,15 @@ func (w *PauseWatch) read(ctx context.Context, src PauseSource, triggers []credi
 		if !w.holds(p, head) {
 			return ErrPauseNotShown
 		}
-		w.state = &p
+		if w.state != nil && older(p, *w.state) {
+			log := src.Log
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Warn("pause: the node no longer has the state read before, a block was rolled back",
+				"nonce", p.Nonce, "was", w.state.Nonce, "block", head, "readAt", w.head)
+		}
+		w.state, w.head = &p, head
 		w.settle(p, head)
 		return nil
 	}

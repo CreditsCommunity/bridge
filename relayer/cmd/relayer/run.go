@@ -248,7 +248,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 	// two readers of the paid getters: the watchdog and the pause wait for no loop's read
 	tenOf := func() (contracts.Ten, error) {
 		timed := contracts.NewTimedReader(node, nodeKey, maxFee, reads, cfg.Relayer.TimedReadsPerDay, raise)
-		return buildTen(cfg, node, nodeKey, maxFee, contracts.WithTimed(timed))
+		return buildTen(cfg, node, nodeKey, maxFee, contracts.WithTimed(timed), contracts.WithLog(log))
 	}
 	ten, err := tenOf()
 	if err != nil {

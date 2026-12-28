@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/big"
 	"strings"
@@ -119,6 +120,9 @@ type Option func(*conn)
 // WithTimed gives the reader of the timed getters; without it they fail with ErrNoTimedReader.
 func WithTimed(t *TimedReader) Option { return func(c *conn) { c.timedReader = t } }
 
+// WithLog gives the logger of the few warnings an adapter makes itself; without it slog.Default.
+func WithLog(l *slog.Logger) Option { return func(c *conn) { c.log = l } }
+
 // conn is one contract as one identity calls it.
 type conn struct {
 	node        *credits.Node
@@ -128,6 +132,7 @@ type conn struct {
 	target      cert.Target
 	params      []string // the names of the fields of a text getParams
 	timedReader *TimedReader
+	log         *slog.Logger
 }
 
 // checkFee panics on a max fee below EncodeMaxFee(0.03): a configuration that would fail every call.

@@ -452,6 +452,7 @@ func (t *token) WarmPause(ctx context.Context) error { return t.watch.Warm(ctx, 
 
 func (t *token) pauseSource() PauseSource {
 	return PauseSource{
+		Log:     t.log,
 		Address: t.addr,
 		History: t.node,
 		Members: func(ctx context.Context) ([][32]byte, error) {

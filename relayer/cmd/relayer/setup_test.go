@@ -607,3 +607,26 @@ func TestSetupRemedyForAWrongOwner(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// A node under a home directory of mode 0750: setup names the folder that blocks and the command that lets through.
+func TestSetupNamesTheFolderThatBlocks(t *testing.T) {
+	t.Parallel()
+	_, r := setupRig(t)
+	home := filepath.Join(t.TempDir(), "a home; $x")
+	data := filepath.Join(home, "credits", "node")
+	must(t, os.MkdirAll(data, 0o700))
+	r.cfg.Keys.NodeDataDir = data
+	must(t, os.Chmod(home, 0o600)) // no search permission, as a 0750 home gives another user
+	t.Cleanup(func() { os.Chmod(home, 0o700) })
+	_, err := r.setup()
+	if err == nil {
+		t.Fatal("no error")
+	}
+	contains(t, err.Error(), "sudo chmod o+x "+quote(home)+"\n", "not list or read", "readable by all")
+	// a folder that is not there is not a matter of permissions
+	r.cfg.Keys.NodeDataDir = filepath.Join(t.TempDir(), "none")
+	_, err = r.setup()
+	if err == nil || strings.Contains(err.Error(), "chmod o+x") || !strings.Contains(err.Error(), "node_data_dir") {
+		t.Fatal(err)
+	}
+}

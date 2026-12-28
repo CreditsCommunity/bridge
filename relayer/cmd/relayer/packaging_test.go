@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,22 @@ func TestLinesTheInstallerEdits(t *testing.T) {
 		must(t, err)
 		if n := len(regexp.MustCompile(`(?m)^`+x.line+`$`).FindAll(text, -1)); n != 1 {
 			t.Errorf("%s: %d lines %q, want 1", x.file, n, x.line)
+		}
+	}
+}
+
+// Step 1 of the guides: the package is unpacked with no owner or mode of its own, and the folder that blocks a node
+// under a home directory is explained.
+func TestGuidesOfTheInstall(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"relayer-guide.md", "relayer-guide.it.md"} {
+		text, err := os.ReadFile("../../packaging/" + name)
+		must(t, err)
+		step1, _, _ := strings.Cut(string(text), "## 2.")
+		for _, want := range []string{"sudo tar --no-same-owner --no-same-permissions -xzf ", "sudo chmod o+x "} {
+			if !strings.Contains(step1, want) {
+				t.Errorf("%s: step 1 without %q", name, want)
+			}
 		}
 	}
 }

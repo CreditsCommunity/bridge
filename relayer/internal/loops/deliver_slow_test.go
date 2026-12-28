@@ -148,16 +148,22 @@ func entry(w [32]byte, credit uint64, turn int64) string {
 
 func (x *pressure) queue(t *testing.T, entries []string) {
 	t.Helper()
+	x.queueAt(t, 0, entries)
+}
+
+// queueAt writes the depositors into the book of relayer i.
+func (x *pressure) queueAt(t *testing.T, i int, entries []string) {
+	t.Helper()
 	raw := `{"Depositors":{`
-	for i, e := range entries {
-		if i > 0 {
+	for j, e := range entries {
+		if j > 0 {
 			raw += ","
 		}
 		raw += e
 	}
 	raw += `}}`
 	book := map[string]json.RawMessage{}
-	if old, ok, err := x.Envs[0].Store.Report("deliveries"); err != nil {
+	if old, ok, err := x.Envs[i].Store.Report("deliveries"); err != nil {
 		t.Fatal(err)
 	} else if ok {
 		must(t, json.Unmarshal(old, &book))
@@ -167,7 +173,7 @@ func (x *pressure) queue(t *testing.T, entries []string) {
 	book["Depositors"] = add["Depositors"]
 	all, err := json.Marshal(book)
 	must(t, err)
-	must(t, x.Envs[0].Store.PutReport("deliveries", all))
+	must(t, x.Envs[i].Store.PutReport("deliveries", all))
 }
 
 func (x *pressure) withoutTurn(t *testing.T) (n int) {

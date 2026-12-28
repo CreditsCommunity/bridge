@@ -432,6 +432,9 @@ func (s *votesScreen) draw(a *app, p *page) {
 	for _, x := range v.Applications {
 		p.item(s.sel == i, "application %d: %s", x.ID, x.Counts())
 		p.detail("voting ends %s, %s", at(x.VoteEndMs), voted(x.OwnVote))
+		if x.Links != "" {
+			p.detail("%s (relayer ctl links %d)", x.Links, x.ID)
+		}
 		i++
 	}
 	p.head("Proposals")

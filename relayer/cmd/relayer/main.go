@@ -39,6 +39,8 @@ func command(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	switch name {
 	case "run":
 		return runCommand(ctx, args[1:], out)
+	case "links":
+		return linksCommand(ctx, args[1:], out, nodeLinks)
 	case "console-token":
 		return consoleToken(args[1:], out)
 	case "version":

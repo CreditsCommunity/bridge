@@ -4,10 +4,27 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/console"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 )
+
+// linksTimeout is that of one request of the reading of links.
+const linksTimeout = 30 * time.Second
+
+// options are of the operator's API. The links of an application are read on connections of their own, apart from
+// those of the loops, and one reading at a time for the control socket and the console together.
+func (r *Relayer) options() control.Options {
+	r.linksOnce.Do(func() {
+		if api := r.d.Cfg.Credits.NodeAPI; api != "" {
+			r.links = links.NewCache(credits.Dial(api, linksTimeout), links.DefaultLimits)
+		}
+	})
+	return control.Options{Links: r.links}
+}
 
 // serveControl serves the operator's commands on control.socket; stop ends it and waits for it.
 func (r *Relayer) serveControl(ctx context.Context) (stop func(), err error) {
@@ -15,7 +32,7 @@ func (r *Relayer) serveControl(ctx context.Context) (stop func(), err error) {
 	if path == "" {
 		return func() {}, nil
 	}
-	server, err := control.NewServer(path, byOperator{control.NewService(r, control.Options{})}, os.Getuid(),
+	server, err := control.NewServer(path, byOperator{control.NewService(r, r.options())}, os.Getuid(),
 		filepath.Join(r.d.Cfg.Keys.Dir, control.SecretFile))
 	if err != nil {
 		return nil, err
@@ -42,7 +59,7 @@ func (r *Relayer) serveConsole(ctx context.Context) (stop func()) {
 		r.consoleDown.Store(true)
 		r.log.Error("alarm "+AlarmConsoleDown, "critical", false, "details", err)
 	}
-	server, err := console.New(byOperator{control.NewService(r, control.Options{})}, cfg.ConsoleListen, cfg.ConsoleTokenFile,
+	server, err := console.New(byOperator{control.NewService(r, r.options())}, cfg.ConsoleListen, cfg.ConsoleTokenFile,
 		r.d.Clock)
 	if err != nil {
 		down(err)

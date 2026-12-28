@@ -39,6 +39,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/logbound"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
@@ -150,10 +151,13 @@ type Deps struct {
 // Relayer is one relayer. It runs three loops over its steps (lane.go): the guard, the money lane and the slow loop.
 // Cycle runs the steps of all three once, in one go. Locked excludes the steps of all three.
 type Relayer struct {
-	d    Deps
-	log  *slog.Logger
-	pipe *pipeline.Pipeline
-	arch *archive.Archive
+	d Deps
+	// linksOnce makes links, the reading of the possible links of applications (control.go).
+	linksOnce sync.Once
+	links     *links.Cache
+	log       *slog.Logger
+	pipe      *pipeline.Pipeline
+	arch      *archive.Archive
 
 	// cycle is held by Cycle and Close.
 	cycle sync.Mutex

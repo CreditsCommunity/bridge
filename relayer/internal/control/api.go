@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -19,6 +20,8 @@ type API interface {
 	Alignment(ctx context.Context) ([]loops.Alignment, error)
 	// Incidents are the watchdog's findings that can be accepted, and the acceptances.
 	Incidents(ctx context.Context) ([]loops.Incident, error)
+	// Links are the possible links of the delegations of a relayer, given by id or node wallet (spec 10 item 10).
+	Links(ctx context.Context, target string) (links.Report, error)
 	Prepare(ctx context.Context, op Op) (Plan, error)
 	// Execute runs a prepared plan once. walletSig is the Polygon wallet's signature of its TypedData, if it has one.
 	Execute(ctx context.Context, planID string, walletSig []byte) (Result, error)
@@ -239,6 +242,9 @@ type Application struct {
 	YesRelayers, NeedRelayers, YesTotal, NeedTotal uint64
 	// Decided is "passed" or "rejected", "" while the vote is open: a decided application keeps no relayer votes.
 	Decided string
+	// Links is one line on what may link the donors of its delegations, "" where no history is read. It is for who
+	// votes and changes nothing.
+	Links string `json:",omitempty"`
 }
 
 // Counts is where the vote stands, in words.

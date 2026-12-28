@@ -13,23 +13,23 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 )
 
-// funded is a chain of one donor to wallet, paid by source before it delegated.
-type funded struct {
+// chainOfOne is a chain of one donor to wallet, paid by source before it delegated.
+type chainOfOne struct {
 	wallet, source [32]byte
 }
 
 var oneDonor = [32]byte{7: 7}
 
-func (f funded) Sync(context.Context) (credits.SyncInfo, error) { return credits.SyncInfo{}, nil }
+func (f chainOfOne) Sync(context.Context) (credits.SyncInfo, error) { return credits.SyncInfo{}, nil }
 
-func (f funded) Delegations(_ context.Context, w [32]byte) ([]credits.Delegation, error) {
+func (f chainOfOne) Delegations(_ context.Context, w [32]byte) ([]credits.Delegation, error) {
 	if w != f.wallet {
 		return nil, nil
 	}
 	return []credits.Delegation{{From: oneDonor, Sum: 100, Coeff: 4, FromTime: 1_700_000_000, ValidUntil: 1 << 40}}, nil
 }
 
-func (f funded) History(_ context.Context, w [32]byte, offset, _ int64) (credits.WalletHistory, error) {
+func (f chainOfOne) History(_ context.Context, w [32]byte, offset, _ int64) (credits.WalletHistory, error) {
 	if w != oneDonor || offset > 0 {
 		return credits.WalletHistory{}, nil
 	}
@@ -42,7 +42,7 @@ func TestApplicationLinks(t *testing.T) {
 	t.Parallel()
 	g, id := voting(t)
 	applicant := g.W.Identities[4]
-	cache := links.NewCache(funded{applicant.NodeWallet, applicant.CsReturn}, links.DefaultLimits)
+	cache := links.NewCache(chainOfOne{applicant.NodeWallet, applicant.CsReturn}, links.DefaultLimits)
 	s := control.NewService(g.Nodes[0].r, control.Options{Links: cache})
 	line := func() string {
 		t.Helper()

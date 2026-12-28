@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -102,6 +104,12 @@ func (c *Client) Alignment(ctx context.Context) (out []loops.Alignment, err erro
 // Incidents implements API.
 func (c *Client) Incidents(ctx context.Context) (out []loops.Incident, err error) {
 	err = c.call(ctx, http.MethodGet, "incidents", nil, &out)
+	return out, err
+}
+
+// Links implements API.
+func (c *Client) Links(ctx context.Context, target string) (out links.Report, err error) {
+	err = c.call(ctx, http.MethodGet, "links?target="+url.QueryEscape(target), nil, &out)
 	return out, err
 }
 

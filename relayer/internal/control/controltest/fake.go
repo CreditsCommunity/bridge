@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/links"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -22,6 +23,8 @@ type Fake struct {
 	PendingV   control.Pending
 	AlignmentV []loops.Alignment
 	IncidentsV []loops.Incident
+	LinksV     links.Report
+	LinksAsked string
 	// Plan answers Prepare; nil gives a plan with the op and ID "p1".
 	Plan    func(control.Op) (control.Plan, error)
 	Result  control.Result
@@ -39,6 +42,13 @@ func (f *Fake) Pending(context.Context) (control.Pending, error)     { return f.
 func (f *Fake) Alignment(context.Context) ([]loops.Alignment, error) { return f.AlignmentV, nil }
 
 func (f *Fake) Incidents(context.Context) ([]loops.Incident, error) { return f.IncidentsV, nil }
+
+func (f *Fake) Links(_ context.Context, target string) (links.Report, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.LinksAsked = target
+	return f.LinksV, nil
+}
 
 func (f *Fake) Prepare(_ context.Context, op control.Op) (control.Plan, error) {
 	f.mu.Lock()

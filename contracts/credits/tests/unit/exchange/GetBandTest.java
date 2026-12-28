@@ -14,10 +14,10 @@ final class GetBandTest {
         CsUsdcExchange x = XCreditsTest.exchange();
         String held = XCreditsTest.T0 / CsUsdcExchange.Band.DAY_MS + "|0.050000|0.047500|0.060000";
         Check.eq(held, x.getBand());
-        // the control: getMarket needs the block time, which these stubs refuse
+        // the control: getBandDay needs the block time, which these stubs refuse
         boolean refused = false;
         try {
-            x.getMarket();
+            x.getBandDay(D);
         } catch (UnsupportedOperationException e) {
             refused = true;
         }

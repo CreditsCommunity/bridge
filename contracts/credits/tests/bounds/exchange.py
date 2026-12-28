@@ -149,6 +149,7 @@ def calls(env):
     getters = [("getState", ()), ("getBounds", ()), ("getAccounts", ()), ("getParams", ()), ("getMarket", ()), ("getBand", ()),
                ("getCreditWindow", ()), ("getSnapshot", ()), ("getChannels", ()), ("getGenesis", ()),
                ("getNextDebitId", ()), ("getEpoch", ()), ("getAsks", (env.I(100),)), ("getAsk", (env.L(500),)),
+               ("getAsksFrom", (env.I(0), env.I(100))), ("getAsksFrom", (env.I(900), env.I(100))),
                ("getClaims", (env.I(924), env.I(100))), ("getCsClaimable", (env.S(cm.b58(claim(7))),)),
                ("getDebitsFrom", (env.L(cid - 150), env.I(100))), ("getDebit", (env.L(cid - 5),)),
                ("getCreditApplied", (env.L(cid - 5),)), ("getApplied", (env.L(cid - 256), env.I(256))), ("getPot", (env.L(0),)), ("getBandDay", (env.L(today),)),

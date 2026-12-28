@@ -55,8 +55,8 @@ func (p *pauseStub) pausedBy(w [32]byte) {
 func wantPause(t *testing.T, p *pauseStub, token Token, reads int, kind uint8) {
 	t.Helper()
 	got, err := token.Pause(ctx)
-	if err != nil || got.Kind != kind || p.timedReads() != reads {
-		t.Fatalf("kind %d reads %d err %v, want kind %d reads %d", got.Kind, p.timedReads(), err, kind, reads)
+	if err != nil || got.Kind != kind || p.pauseReads() != reads {
+		t.Fatalf("kind %d reads %d err %v, want kind %d reads %d", got.Kind, p.pauseReads(), err, kind, reads)
 	}
 }
 
@@ -179,8 +179,8 @@ func TestPauseBacksOffAfterFailedRead(t *testing.T) {
 		if _, err := token.Pause(ctx); err == nil {
 			t.Fatal("a failed read taken as a state")
 		}
-		if p.timedReads() != reads {
-			t.Fatalf("%d paid reads, want %d", p.timedReads(), reads)
+		if p.pauseReads() != reads {
+			t.Fatalf("%d paid reads, want %d", p.pauseReads(), reads)
 		}
 	}
 	fail(true)
@@ -239,8 +239,8 @@ func TestWarmPause(t *testing.T) {
 	p, token, _ := newPauseStub(t)
 	w := token.(interface{ WarmPause(context.Context) error })
 	p.set("not a pause")
-	if err := w.WarmPause(ctx); err == nil || p.timedReads() != 1 {
-		t.Fatal("a read that fails:", p.timedReads(), err)
+	if err := w.WarmPause(ctx); err == nil || p.pauseReads() != 1 {
+		t.Fatal("a read that fails:", p.pauseReads(), err)
 	}
 	p.set("0|0|-1|-1|-1|-1")
 	wantPause(t, p, token, 2, 0)
@@ -254,16 +254,16 @@ func TestWarmPause(t *testing.T) {
 		}
 	}
 	must(w.WarmPause(ctx))
-	if p.timedReads() != 1 {
-		t.Fatal("reads", p.timedReads())
+	if p.pauseReads() != 1 {
+		t.Fatal("reads", p.pauseReads())
 	}
 	wantPause(t, p, token, 1, 0)
 	// with the pause read, what the history then shows is left to the question itself
 	p.add("pause", p.member, api.SmartOperationState_SOS_Success)
 	p.pausedBy(p.member)
 	must(w.WarmPause(ctx))
-	if p.timedReads() != 1 {
-		t.Fatal("read again", p.timedReads())
+	if p.pauseReads() != 1 {
+		t.Fatal("read again", p.pauseReads())
 	}
 	wantPause(t, p, token, 2, 1)
 }

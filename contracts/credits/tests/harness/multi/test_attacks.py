@@ -695,7 +695,9 @@ def test_mint_conflict_stops_orders_relayers_pause_token(deploy, clock):
     w["Token"].fails(ALICE, "burnForEvm", cm.D("10"), cm.S(EVM), prefix="paused")      # full: they stop
     w["Token"].fails(nodes[0], "pause", cm.S("again"), prefix="state")                  # once per episode
     clock.advance(hours=72)
-    assert w["Token"].get("getPause").split("|")[0] == "1"                              # the full level expired
+    assert w["Token"].get("getPause").split("|")[0] == "2"                              # expired, no call since: as at the last
+    w["Token"].ok(ALICE, "burnForEvm", cm.D("10"), cm.S(EVM))                          # the full level expired
+    assert w["Token"].get("getPause").split("|")[0] == "1"
     assert w["Token"].ok(nodes[2], "pause", cm.S("renew")) == "full"                    # a third distinct relayer renews it
     assert int(w["Token"].get("getPause").split("|")[5]) == clock.now + 72 * HOUR
     w["Token"].fails(ALICE, "burnForEvm", cm.D("10"), cm.S(EVM), prefix="paused")

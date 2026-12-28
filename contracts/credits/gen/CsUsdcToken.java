@@ -776,10 +776,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return b.toString();
     }
 
-    /** getPause: kind|nonce|by|second|since|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). */
+    /**
+     * getPause: kind|nonce|by|second|since|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex;
+     * -1 for none), without the block time: a free getter on a real node (spec §5.10, revision 9.30). The kind is that
+     * at the contract's last recorded call: it can still say 2 after fullUntil when no call came since, so the reader
+     * compares fullUntil with the time of the node's last block. The other fields are exact.
+     */
     @Getter
     public String getPause() {
-        return pause.text(getTime());
+        return pause.text(core.lastTime);
     }
 
     /** getFlag(nodeWallet, reason) on flags.token: seq|on|at, 0|0|0 for a flag never set (reason 16: unfounded pause). */

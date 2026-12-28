@@ -98,13 +98,12 @@ func (v *exchangeView) CreditApplied(_ context.Context, id uint64) (out contract
 	return out, err
 }
 
-func (v *exchangeView) CreditWindow(context.Context) (contracts.CreditWindow, error) {
-	defer v.lock()()
-	if err := v.timed("getCreditWindow", false); err != nil {
-		return contracts.CreditWindow{}, err
-	}
-	s := v.w.exchange().applied24h(v.w.headTimeMs() / hourMs)
-	return contracts.CreditWindow{Applied24h: units.CsUSDC(s), Room: units.CsUSDC(maxCredit - s)}, nil
+func (v *exchangeView) CreditWindow(context.Context) (out contracts.CreditWindow, err error) {
+	v.read(func(m *exchangeModel) {
+		s := m.applied24h(m.core().lastTime / hourMs)
+		out = contracts.CreditWindow{Applied24h: units.CsUSDC(s), Room: units.CsUSDC(maxCredit - s)}
+	})
+	return out, err
 }
 
 func (v *exchangeView) Claims(_ context.Context, from, count int) (out []contracts.Claim, err error) {
@@ -152,14 +151,14 @@ func (v *exchangeView) Pot(_ context.Context, epoch uint64) (out contracts.Pot, 
 	return out, nil
 }
 
-func (v *exchangeView) Market(context.Context) (contracts.Market, error) {
-	defer v.lock()()
-	if err := v.timed("getMarket", false); err != nil {
-		return contracts.Market{}, err
-	}
-	b := &v.w.exchange().band
-	return contracts.Market{Ref: units.Price(b.ref), Floor: units.Price(b.floor), Ceil: units.Price(b.ceil), Day: b.day,
-		LastPrice: units.Price(b.lastPrice), VWAP7: units.Price(b.vwap7(v.w.headTimeMs() / dayMs))}, nil
+// Market is a free getter: vwap7 is that of the day of the contract's last recorded call.
+func (v *exchangeView) Market(context.Context) (out contracts.Market, err error) {
+	v.read(func(m *exchangeModel) {
+		b := &m.band
+		out = contracts.Market{Ref: units.Price(b.ref), Floor: units.Price(b.floor), Ceil: units.Price(b.ceil),
+			Day: b.day, LastPrice: units.Price(b.lastPrice), VWAP7: units.Price(b.vwap7(m.core().lastTime / dayMs))}
+	})
+	return out, nil
 }
 
 // HeldBand is the free getter: no timed read.
@@ -177,7 +176,7 @@ func (v *exchangeView) BandDay(_ context.Context, day uint64) (contracts.BandDay
 		return contracts.BandDaySums{}, err
 	}
 	defer v.lock()()
-	if err := v.timed("getBandDay", false); err != nil {
+	if err := v.timed("getBandDay"); err != nil {
 		return contracts.BandDaySums{}, err
 	}
 	out, ok := v.w.exchange().band.sums(int64(day), v.w.headTimeMs()/dayMs)

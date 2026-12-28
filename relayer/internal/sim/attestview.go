@@ -103,7 +103,7 @@ func (v *attestView) Attestation(_ context.Context, kind string, period uint64, 
 
 func (v *attestView) Conditions(_ context.Context, id uint64) (out contracts.ConditionsState, err error) {
 	defer v.lock()()
-	if err := v.timed("getConditions", false); err != nil {
+	if err := v.timed("getConditions"); err != nil {
 		return out, err
 	}
 	m := v.w.attest()
@@ -124,7 +124,7 @@ func (v *attestView) ConditionsDay(_ context.Context, day uint64) (out string, o
 
 func (v *attestView) Trust(_ context.Context, wallet [32]byte) (out contracts.TrustState, err error) {
 	defer v.lock()()
-	if err := v.timed("getTrust", false); err != nil {
+	if err := v.timed("getTrust"); err != nil {
 		return out, err
 	}
 	t, days, reports := v.w.attest().trust.state(wallet, uint64(v.w.headTimeMs()/dayMs))
@@ -134,7 +134,7 @@ func (v *attestView) Trust(_ context.Context, wallet [32]byte) (out contracts.Tr
 
 func (v *attestView) ReportDays(context.Context) ([]uint64, error) {
 	defer v.lock()()
-	if err := v.timed("getReportDays", false); err != nil {
+	if err := v.timed("getReportDays"); err != nil {
 		return nil, err
 	}
 	return slices.Clone(v.w.attest().trust.days(uint64(v.w.headTimeMs() / dayMs))), nil

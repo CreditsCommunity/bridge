@@ -17,9 +17,9 @@ import (
 // getTime of every contract and those below. "getCertDone:BandDay" is Exchange's getCertDone for the type BandDay only.
 // getTime is never read (Common.Time answers the last block's time).
 var TimedGetters = map[cert.Target][]string{
-	cert.TargetToken:    {"getTime", "getPause"},
+	cert.TargetToken:    {"getTime"},
 	cert.TargetCustody:  {"getTime"},
-	cert.TargetExchange: {"getTime", "getMarket", "getBandDay", "getCreditWindow", "getEpoch", "getCertDone:BandDay"},
+	cert.TargetExchange: {"getTime", "getBandDay", "getEpoch", "getCertDone:BandDay"},
 	cert.TargetRegistry: {"getTime"},
 	cert.TargetAttest:   {"getTime", "getConditions", "getTrust", "getReportDays"},
 	cert.TargetTally:    {"getTime", "getApplication"},
@@ -33,7 +33,7 @@ func isTimed(t cert.Target, method string) bool { return slices.Contains(TimedGe
 
 const dayMs = 86_400_000
 
-// ErrTimedBudget refuses a timed read once the day's budget is used; getPause is still read.
+// ErrTimedBudget refuses a timed read once the day's budget is used; an essential read is still made.
 var ErrTimedBudget = errors.New("contracts: the day's budget of timed reads is used")
 
 // ErrNoTimedReader is a timed getter called on an adapter made without WithTimed.
@@ -84,8 +84,10 @@ func NewTimedReader(n *credits.Node, key credits.Signer, maxFee uint16, st Timed
 	return &TimedReader{node: n, key: key, maxFee: maxFee, store: st, budget: budget, alarm: alarm}
 }
 
-// read runs a getter as a paid call. An essential read (getPause, which Token's pause needs) has a count of its own:
-// it takes nothing of the others' budget, and one as large only raises the alarm, never refusing it. It is an urgent call of the wallet and waits for no other read. A read that was handed to the node counts, whatever it
+// read runs a getter as a paid call. An essential read has a count of its own: it takes nothing of the others' budget,
+// and one as large only raises the alarm, never refusing it. It is an urgent call of the wallet and waits for no other
+// read. No getter the relayer reads is essential since getPause is free (spec 9.30).
+// A read that was handed to the node counts, whatever it
 // answered.
 func (t *TimedReader) read(ctx context.Context, contract [32]byte, method string, essential bool,
 	params ...*general.Variant) (*general.Variant, error) {

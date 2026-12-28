@@ -30,6 +30,10 @@ def test_ask_rules(deploy, clock):
     assert x.ask(S2, "12.5", "0.05") == "ask 21"
     assert [a.split("|")[0] for a in x.c.gett("getAsks", cm.I(3))] == ["2", "1", "21"]     # price, then oldest
     assert len(x.c.gett("getAsks", cm.I(500))) == 21
+    book = x.c.gett("getAsks", cm.I(100))
+    assert x.c.gett("getAsksFrom", cm.I(0), cm.I(10)) + x.c.gett("getAsksFrom", cm.I(10), cm.I(100)) == book
+    for start, count in ((21, 10), (-1, 10), (0, -1)):
+        assert x.c.get("getAsksFrom", cm.I(start), cm.I(count)) == ""
     assert x.c.get("getAccounts").startswith("212.500000|")
 
 

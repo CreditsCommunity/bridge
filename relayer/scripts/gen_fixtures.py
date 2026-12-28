@@ -300,6 +300,8 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
                   "getEpoch"):
             get("Exchange", n)
         get("Exchange", "getAsks", cm.I(3))
+        for start, count in ((0, 3), (1, 100), (NONE_ID, 3)):
+            get("Exchange", "getAsksFrom", cm.I(start), cm.I(count))
         for i in (0, 1, 2, NONE_ID):
             get("Exchange", "getAsk", cm.L(i))
             get("Exchange", "getDebit", cm.L(i))

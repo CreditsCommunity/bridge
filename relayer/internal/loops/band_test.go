@@ -144,7 +144,7 @@ func (b *bandCluster) noConflict(t *testing.T) {
 }
 
 // TestBandDayOfTodayFromYesterdaysFills: with the day before certified, today's band comes from yesterday's fills,
-// signed shortly after 00:00 UTC, with two paid reads, once.
+// signed shortly after 00:00 UTC, with one paid read (the day's sums), once.
 func TestBandDayOfTodayFromYesterdaysFills(t *testing.T) {
 	t.Parallel()
 	b := newBand(t)
@@ -169,7 +169,7 @@ func TestBandDayOfTodayFromYesterdaysFills(t *testing.T) {
 	}
 	b.cycles(t, 4, 0, 1, 2)
 	for i := range 3 {
-		if n := b.W.TimedReads(i) - before[i]; n != 2 {
+		if n := b.W.TimedReads(i) - before[i]; n != 1 {
 			t.Fatal("paid reads", n)
 		}
 		if b.Envs[i].cursor(t, store.CurBandDay) != b.start+1 {

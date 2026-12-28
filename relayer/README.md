@@ -202,7 +202,10 @@ connection of the call in progress.
   before it is sent. This includes a configured `9.99999` (encoded as 0) and also exactly `0.03` (encoded as 0.02998);
   the default `0.1` is accepted.
 - **Getters.** A getter that throws answers with a text value starting `Credits Node error:`; this is
-  `ErrGetterFailed`, never data. `ReadSigned` is paid and is only for the getters that read the block time.
+  `ErrGetterFailed`, never data. `ReadSigned` is paid and is only for the getters that read the block time. Token's
+  `getPause` and Exchange's `getMarket` read none: they are plain getters. A `getPause` read after a `pause` or
+  `approveUnpause` seen in the history is believed only if it is not older than what is already known
+  ([spec §5.10](../docs/spec.md#510-pause)); until then the pause state is unknown and it is read again.
 - **History.** `ContractTxs` gives each row's kind (call, deploy, transfer, state), target, amount, user fields and
   outcome. A call succeeded only if `Succeeded()`: `State` success with `StateTx`, the transaction in whose block the
   contract's state changed (count the depth from it, not from the call). The state row of the chain wins over what the
@@ -324,7 +327,7 @@ settled.
 `internal/loops` holds the duties, one step function each, over a plain `Env` (the dependencies, and the values
 `Refresh` reads once a cycle). `Refresh` empties those values first, so a failed one leaves nothing that looks fresh,
 and it leaves `WatchdogOK` false: only the watchdog sets it, and until then `CanSign` allows only `Burn`, `SignerSet`
-and decisions that lower risk. Token's pause, which can cost a paid read, is read there once. Time is that of the
+and decisions that lower risk. Token's pause is read there once. Time is that of the
 node's last block. Nothing is signed while the node is out of sync or saw an uncertain block lately.
 
 - `DepositStep` reads the finalized `Deposit` logs from `polygon.vault_deploy_block` (needed with `vault`), window by
@@ -389,7 +392,7 @@ which fills `Env.Records`.
   hold yesterday's or a later one: until then yesterday's can still change the band it is computed from. So a day
   without a majority keeps the band, and today's waits for it. A market just opened has its `bandIdleDays` too: the
   day of the genesis T0 (from the genesis file) counts as the last qualifying day until a trade is later; without the
-  file nothing is signed. `getMarket` and `getBandDay` are read once a day and
+  file nothing is signed. `getMarket` (free) and `getBandDay` (paid) are read once a day and
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
@@ -1455,7 +1458,7 @@ start on by one. It is only an order among honest relayers: none relies on anoth
 wallet for a wallet program. It lists what this relayer alone has to send meanwhile, starts no new transaction,
 waits for those in flight and answers "the wallet is free until HH:MM"; when an outcome stays unknown it names the
 call, and the hold stands. Reading, the watchdog, signing, publishing and everything on Polygon (its own key, the
-vault's pause included) go on; the other relayers submit in turn. Paid reads other than `getPause` wait too. Token's
+vault's pause included) go on; the other relayers submit in turn. Paid reads wait too. Token's
 emergency pause is still sent, with an inner id at least 64 above the chain's last. The hold ends by itself, also
 after a restart; `relayer ctl wallet-release` ends it at once; a second `wallet-hold` replaces the end. `ctl`
 commands that send from the node wallet are refused meanwhile. `ctl status`, `status.json` (`walletHeldUntilMs`) and

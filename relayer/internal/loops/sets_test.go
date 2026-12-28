@@ -564,7 +564,7 @@ type merged struct {
 	rows  []credits.ContractTx
 }
 
-func spread(id credits.TxID) credits.TxID { return credits.TxID{Seq: id.Seq, Index: id.Index * 10} }
+func spread(id credits.TxID) credits.TxID { return credits.TxID{Seq: id.Seq, Index: id.Index*10 + 5} }
 
 func (m merged) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
 	if a != m.bonds {

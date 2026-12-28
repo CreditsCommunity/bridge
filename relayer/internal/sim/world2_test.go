@@ -88,6 +88,8 @@ func TestSecondDistinctPauserFullFor72h(t *testing.T) {
 		t.Fatalf("full did not expire: %+v", p)
 	}
 	must(t, w.Token(2).PauseCall(ctx, "renew"))
+	// the answer cannot show a third pauser: it is believed once the node's last block is past the call's outcome
+	w.AdvanceCreditsBlocks(1)
 	if p := state(); p.Kind != 2 {
 		t.Fatalf("%+v", p)
 	}

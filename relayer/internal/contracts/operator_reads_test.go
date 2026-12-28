@@ -27,7 +27,7 @@ func TestOperatorsShareOfThePaidReads(t *testing.T) {
 		st := days{}
 		tr := NewTimedReader(n, signer, maxFee(), st, x.budget, nil)
 		read := func(ctx context.Context) error {
-			_, err := tr.read(ctx, address0, "getMarket", false)
+			_, err := tr.read(ctx, address0, "getBandDay", false)
 			return err
 		}
 		op := Operator(ctx)

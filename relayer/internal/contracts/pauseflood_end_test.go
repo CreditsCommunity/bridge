@@ -3,6 +3,8 @@ package contracts
 import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -68,13 +70,18 @@ func (m dayStore) AddTimedRead(d uint64, fee units.CS) (int, error) {
 	return m.day(d).AddTimedRead(d, fee)
 }
 
-// getPause's reads are counted apart: they take nothing of the other timed reads' budget, and are never refused.
+// Essential reads are counted apart: they take nothing of the other timed reads' budget, and are never refused.
 func TestEssentialReadsHaveABudgetOfTheirOwn(t *testing.T) {
 	h, n := newStub(t)
+	sums := ret(answers(t, "exchange", "getBandDay")[0])
+	day, err := strconv.ParseUint(strings.Split(sums, "|")[0], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.setFlow(func(tx *api.Transaction) *api.TransactionFlowResult_ {
 		r := success(str("1|0|0|0|0|0"))
-		if tx.SmartContract.Method == "getMarket" {
-			r = success(str("0.050000|0.047500|0.060000|19675|0.000000|0.000000"))
+		if tx.SmartContract.Method == "getBandDay" {
+			r = success(str(sums))
 		}
 		return r
 	})
@@ -86,7 +93,7 @@ func TestEssentialReadsHaveABudgetOfTheirOwn(t *testing.T) {
 	}
 	e := NewExchange(n, signer, address0, maxFee(), WithTimed(tr))
 	for i := range 4 {
-		if _, err := e.Market(ctx); (err != nil) != (i == 3) {
+		if _, err := e.BandDay(ctx, day); (err != nil) != (i == 3) {
 			t.Fatal(i, err)
 		}
 	}

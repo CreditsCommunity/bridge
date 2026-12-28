@@ -122,8 +122,9 @@ def test_full_pause_second_distinct_pauser_72h_renewable_by_third(deploy, clock)
     clock.advance(hours=72, ms=-1)
     burn_refused(t, ALICE, "10")
     clock.advance(ms=1)                                                    # the full level expired
-    assert kind(t) == 1
+    assert kind(t) == 2                                                    # getPause reads no time: that of the last call
     assert burn(t, ALICE, "10") == 1
+    assert kind(t) == 1
     burn_refused(t, ALICE, "1005.025125")                                  # still paused at the single level
     renew = clock.now
     assert pause(t, 2, "renew") == "full"                                  # a third distinct pauser renews it

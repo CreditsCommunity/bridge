@@ -114,7 +114,8 @@ type Exchange interface {
 	// Applied is, for each of the ids id to id+n-1 (n 1 to 256), the record hash (the `credits` leaf) of the applied
 	// credit, while Exchange holds it.
 	Applied(ctx context.Context, id uint64, n int) ([]AppliedHash, error)
-	// CreditWindow, Market and BandDay are timed reads.
+	// CreditWindow is the window at the hour of Exchange's last call: the room is the real one or less. BandDay is a
+	// timed read.
 	CreditWindow(ctx context.Context) (CreditWindow, error)
 	Claims(ctx context.Context, from, count int) ([]Claim, error)
 	// ClaimSlots are the CS claims held and the most the table takes (getBounds): a waiting Payout needs a free one.
@@ -125,7 +126,7 @@ type Exchange interface {
 	Register(ctx context.Context) error
 	Pot(ctx context.Context, epoch uint64) (Pot, error)
 	Market(ctx context.Context) (Market, error)
-	// HeldBand is Market's band without its display values, as a free getter (no block time).
+	// HeldBand is Market's band without its display values.
 	HeldBand(ctx context.Context) (HeldBand, error)
 	// BandDay is ErrNoRecord for a day outside [today - 2, today].
 	BandDay(ctx context.Context, day uint64) (BandDaySums, error)
@@ -203,7 +204,7 @@ func (e *exchange) Applied(ctx context.Context, id uint64, n int) ([]AppliedHash
 }
 
 func (e *exchange) CreditWindow(ctx context.Context) (CreditWindow, error) {
-	s, err := e.timed(ctx, mCreditWindow, false)
+	s, err := e.text(ctx, mCreditWindow)
 	if err != nil {
 		return CreditWindow{}, err
 	}
@@ -270,7 +271,7 @@ func (e *exchange) Pot(ctx context.Context, epoch uint64) (Pot, error) {
 }
 
 func (e *exchange) Market(ctx context.Context) (Market, error) {
-	s, err := e.timed(ctx, mMarket, false)
+	s, err := e.text(ctx, mMarket)
 	if err != nil {
 		return Market{}, err
 	}

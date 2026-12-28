@@ -9,7 +9,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
-// watched is a Token history and its paid getPause, for a PauseWatch.
+// watched is a Token history and its getPause, for a PauseWatch.
 type watched struct {
 	rows     []credits.ContractTx // oldest first
 	now      int64
@@ -17,6 +17,7 @@ type watched struct {
 	reads    int
 	readErr  error
 	downFrom int64 // pages from this offset fail; -1 none
+	head     int64 // the node's last block; 0: far past every call
 }
 
 var member = [32]byte{5}
@@ -51,6 +52,12 @@ func (w *watched) source() PauseSource {
 		Read: func(context.Context) (PauseState, error) {
 			w.reads++
 			return w.state, w.readErr
+		},
+		Head: func(context.Context) (int64, error) {
+			if w.head == 0 {
+				return 1 << 62, nil
+			}
+			return w.head, nil
 		},
 		Now: func(context.Context) (int64, error) { return w.now, nil }}
 }

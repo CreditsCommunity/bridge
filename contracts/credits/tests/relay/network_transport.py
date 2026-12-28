@@ -209,7 +209,7 @@ class NodeApi:
         return {"ok": False, "ret": None, "error": contract_error(last)}
 
     def read_as_call(self, address, method, args, getter_error):
-        """A getter that reads the block time (`getBlockchainTimeMills()`: getTime, getMarket, getCreditWindow, getEpoch ...) answers
+        """A getter that reads the block time (`getBlockchainTimeMills()`: getTime, getBandDay, getEpoch ...) answers
         "Credits Node error: Failure: " as a forgetNewState getter on a real node (run 50671420281): it has no block to take the time
         from. The same method sent as a signed call (forgetNewState false) runs in a block and answers; it changes nothing (a getter),
         and costs the master the call fee. Anything else that fails as a getter fails here too, and its error is returned."""

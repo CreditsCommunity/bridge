@@ -30,6 +30,7 @@ type stub struct {
 	// flow answers a call or a getter; nil is an empty success
 	flow    func(tx *api.Transaction) *api.TransactionFlowResult_
 	nowMs   int64
+	head    int64                    // the last block; 0: 7
 	history []*api.SealedTransaction // newest first
 	histErr bool
 	drop    bool // close the connection instead of answering a send
@@ -132,7 +133,11 @@ func (h *stub) WalletTransactionsCountGet(context.Context, general.Address) (*ap
 }
 
 func (h *stub) SyncStateGet(context.Context) (*api.SyncStateResult_, error) {
-	return &api.SyncStateResult_{Status: &general.APIResponse{}, LastBlock: 7, CurrRound: 7}, nil
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	last := max(h.head, 7)
+	return &api.SyncStateResult_{Status: &general.APIResponse{}, LastBlock: last,
+		CurrRound: last}, nil
 }
 
 func (h *stub) PoolInfoGet(_ context.Context, seq, _ int64) (*api.PoolInfoGetResult_, error) {

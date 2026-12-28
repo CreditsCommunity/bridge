@@ -143,7 +143,7 @@ func (v *tallyView) Voters(_ context.Context, from, count int) (out []contracts.
 
 func (v *tallyView) Application(_ context.Context, id uint64) (out contracts.ApplicationVotes, ok bool, err error) {
 	defer v.lock()()
-	if err := v.timed("getApplication", false); err != nil {
+	if err := v.timed("getApplication"); err != nil {
 		return out, false, err
 	}
 	m := v.w.tally()

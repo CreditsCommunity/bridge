@@ -573,16 +573,34 @@ public class CsUsdcExchange extends SmartContract {
         return b.toString();
     }
 
+    /**
+     * The open asks from index `from` of the book's order (lowest price, then oldest), lines as getAsks, `count` at
+     * most 100. "" beyond the end, and for a negative `from` or `count`. Offers below the band's floor are in the book.
+     */
+    @Getter
+    public String getAsksFrom(int from, int count) {
+        StringBuilder b = new StringBuilder();
+        if (from >= 0) {
+            for (int i = from, n = 0; i < book.count() && n < Math.min(count, 100); i++, n++) {
+                b.append(n == 0 ? "" : "\n").append(Book.text(book.rec(i)));
+            }
+        }
+        return b.toString();
+    }
+
     @Getter
     public String getAsk(long id) {
         int i = book.indexOf(id);
         return i < 0 ? "" : Book.text(book.rec(i));
     }
 
-    /** ref|floor|ceil|day|lastPrice|vwap7. */
+    /**
+     * ref|floor|ceil|day|lastPrice|vwap7, without the block time: a free getter on a real node (spec §5.7.3, revision
+     * 9.30). vwap7 is that of the 7 days before the day of the contract's last recorded call.
+     */
     @Getter
     public String getMarket() {
-        return band.text(today());
+        return band.text(core.lastTime / Band.DAY_MS);
     }
 
     /**
@@ -667,10 +685,14 @@ public class CsUsdcExchange extends SmartContract {
         return b.toString();
     }
 
-    /** applied24h|room of the kind-0 and kind-1 window (H2) at the current hour. */
+    /**
+     * applied24h|room of the kind-0 and kind-1 window (H2) at the hour of this contract's last recorded call. A free
+     * getter (it reads no block time): hours that passed since then are not rolled out, so the volume answered is the
+     * real one or more and the room the real one or less. A call, any one, brings it up to date.
+     */
     @Getter
     public String getCreditWindow() {
-        return window(getTime() / HOUR_MS);
+        return window(core.lastTime / HOUR_MS);
     }
 
     /** epoch|pot|paid|parts|closed. */

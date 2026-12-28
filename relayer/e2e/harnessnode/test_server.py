@@ -578,12 +578,15 @@ def test_failed_call_message(real, registry, capfd):
 
 def test_timed_getter_fails_plain(real):
     token = deploy_real(real, "CsUsdcToken", {"REGISTRY_KEY": deploy_tx_b58(ALICE.pk), "SET0_HASH": "0x" + "11" * 32})
-    plain = real.TransactionFlow(getter(MASTER, token, "getPause"))
+    plain = real.TransactionFlow(getter(MASTER, token, "getTime"))
     assert plain.status.code == 0, plain.status.message
     assert plain.smart_contract_result.v_string == "Credits Node error: Failure: "
-    r = signed(real, token, "getPause")
+    r = signed(real, token, "getTime")
     assert r.status.code == 0, r.status.message
-    assert r.smart_contract_result.v_string.startswith("0|") and r.fee.fraction > 0
+    assert r.smart_contract_result.v_long >= 0 and r.fee.fraction > 0
+    # getPause reads no block time (spec 9.30): a plain getter answers
+    pause = real.TransactionFlow(getter(MASTER, token, "getPause"))
+    assert pause.status.code == 0 and pause.smart_contract_result.v_string.startswith("0|")
     state = real.TransactionFlow(getter(MASTER, token, "getState"))
     assert state.status.code == 0 and "|" in state.smart_contract_result.v_string
 

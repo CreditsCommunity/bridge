@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'sha256-T53w9i7afhxGpH/mGfwf11jLRzJGZwemylWVuO+7tKw='; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The configuration of this page, set by whoever serves it: the Polygon chain id (137 main network, 80002 Amoy)
+     and the base58 key of the Registry contract (empty: the page shows it and says it is not checked). -->
+<meta name="bridge-chain-id" content="137">
+<meta name="bridge-registry" content="">
+<title>Sign as a relayer operator</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+textarea, button { font: inherit; padding: .6rem .9rem; box-sizing: border-box; }
+textarea { width: 100%; margin-bottom: .5rem; }
+button { cursor: pointer; min-height: 2.75rem; }
+button:disabled { cursor: default; }
+dt { font-weight: 600; margin-top: .5rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+#status, #summary { overflow-wrap: anywhere; }
+.error { font-weight: 600; color: light-dark(#a30000, #ff8a80); }
+.note { border: 1px solid; border-radius: .4rem; padding: 0 .9rem; margin-top: 2rem; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Sign as a relayer operator</h1>
+<p>Your relayer prints a message (typed data) for your own Polygon wallet to sign. Paste it here, read what it says,
+and sign it. Signing costs nothing: this page never sends a transaction and contacts no server.</p>
+<p><strong>Nobody ever needs your private key or recovery phrase.</strong> Do not paste one here or anywhere.</p>
+<noscript><p class="error">This page needs JavaScript.</p></noscript>
+<dl id="about"></dl>
+
+<form id="paste">
+<label for="typed">Typed data printed by the relayer</label>
+<textarea id="typed" rows="8" autocomplete="off" autocapitalize="off" spellcheck="false" required></textarea>
+<button id="check" type="submit" disabled>Read it</button>
+</form>
+
+<p id="status" role="status" aria-live="polite"></p>
+
+<section id="review" hidden aria-label="What you are about to sign">
+<p id="summary"></p>
+<dl id="fields"></dl>
+<button id="sign" type="button">Connect the wallet and sign</button>
+</section>
+
+<section id="done" hidden aria-label="Signature">
+<label for="signature">Signature</label>
+<textarea id="signature" rows="3" readonly></textarea>
+<button id="copy" type="button">Copy</button>
+</section>
+</main>
+<script src="vendor/ethers-6.13.4.umd.min.js"></script>
+<script type="module" src="sign.js"></script>
+</body>
+</html>

@@ -12,6 +12,7 @@ Go module `github.com/CreditsCommunity/bridge/relayer`, Go 1.22.
 | `make gen` | Fetches the Thrift IDL and generates the Go stubs (below). |
 | `make test` | `go vet ./...` and `go test ./...`. |
 | `make build TAG=<tag>` | Reproducible static binary into `bin/` (see "Running the relayer"). |
+| `make dist VERSION=x` | The reproducible Linux release archive into `dist/` (check: `scripts/test-dist.sh`). |
 | `make vectors` | Regenerates test vectors (no generators yet). |
 
 CI (`.github/workflows/relayer.yml`) runs `make -C relayer gen test`.
@@ -79,8 +80,15 @@ install -d -o credits-relayer -g credits-relayer -m 0700 /var/lib/credits-relaye
   data directory and never readable by the node's user.
 - The node wallet key is the node's own key (D14). The relayer keeps its own
   `0600` copy in its key directory (`credits.node_key_file`), in the format of
-  `NodePrivate.txt`. Copy it as root with
-  `install -o credits-relayer -g credits-relayer -m 0600 <NodePrivate.txt> /var/lib/credits-relayer/keys/node.key`.
+  `NodePrivate.txt`. With the node's package, its installer offers the copy (run it only from a freshly
+  unpacked, checked package, with `--node-dir`: see the operator's guide). By hand, read it as the node's user and write it as the relayer's, never over an existing file:
+
+  ```sh
+  sudo -u <node user> cat -- <NodePrivate.txt> | sudo -u credits-relayer sh -c 'umask 077; set -C; cat > /var/lib/credits-relayer/keys/node.key'
+  ```
+
+  If the read fails this leaves an empty `node.key`: remove it and run the command again. Never read or write it as
+  root by path: the node's user, or the relayer's, could put a link in the way.
 - The Polygon signing key and the submitter key exist only in the key
   directory. Each file holds the secret as 64 hex digits.
 
@@ -99,37 +107,11 @@ clean absolute paths (no `.` or `..`). The relayer user must be able to `stat`
 it refuses to start. `keys.insecure_same_user` lifts only the two "node's user"
 rules and is allowed on the development chain (31337) only.
 
-Systemd unit, `/etc/systemd/system/credits-relayer.service`:
-
-```ini
-[Unit]
-Description=Credits USDC bridge relayer
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=credits-relayer
-Group=credits-relayer
-ExecStart=/usr/local/bin/relayer run -config /etc/credits-relayer/config.toml
-Restart=on-failure
-RestartSec=10
-UMask=0077
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-# The store, the control socket and the published files; the keys stay read-only.
-ReadWritePaths=/var/lib/credits-relayer
-ReadOnlyPaths=/var/lib/credits-relayer/keys
-
-[Install]
-WantedBy=multi-user.target
-```
-
-If `publish.dir` or `store.path` is elsewhere, list those directories in
-`ReadWritePaths=` and nothing else. If the node's data directory is under
-`/home` or `/root`, `ProtectHome=yes` hides it and the start check fails: use
+The systemd unit is [`packaging/credits-relayer.service`](packaging/credits-relayer.service). If `publish.dir` or
+`store.path` is elsewhere, list those directories in its `ReadWritePaths=` and nothing else. If the node's data
+directory is under `/home` or `/root`, `ProtectHome=yes` hides it and the start check fails: use
 `ProtectHome=read-only` there.
+
 ## Certificates
 
 `internal/cert` is the catalogue of the 21 certificates: their canonical `relay` texts, payloads, keys, struct
@@ -812,6 +794,13 @@ computes it again. One wallet's index part is read up to 4 MiB, and 64 of a wall
 the copy's `parked.html` the meta tags `bridge-chain-id` and `bridge-registry`, and, so that the page names the
 contract to call, `bridge-token` (Token's base58 key).
 
+**Signing page.** `sign.html` is where a relayer operator signs with the Polygon wallet what `relayer setup`,
+`bind-typed-data` or `ctl leave | set-return | rotate-signer` print: a `Bind` or a `Leave`, and nothing else (the
+exact domain, types and fields of `testvectors/typed-data.json`). It says the fields in words, asks the wallet for
+`eth_signTypedData_v4` (the account named by a `Bind`), checks the answer and lets the operator copy the signature.
+It asks no server (`connect-src 'none'`) and sends no transaction. In the copy's `sign.html` set `bridge-chain-id`
+and `bridge-registry`.
+
 To serve it: copy the directory (do not link it), set in the copy's `index.html` the three `<meta>` tags
 `bridge-chain-id`, `bridge-vault` and `bridge-registry`, and point `publish.claim_page_dir` at the copy. It is
 then at `/claim/`; it reads `relayers.json` from the same server, one level up. Another static host must give the
@@ -1221,6 +1210,16 @@ Mint's and Rewards' histories are read from their first call, oldest first, at m
 `CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()`, which runs Token's lazy work, once in an hour slot nobody has taken; while Token is paused (no slot is taken then) once in an hour that has no snapshot yet, because a replay of Token's records is confirmed only by a snapshot of a later hour. `ExchangeWakeStep` calls Exchange's `register()` in the same way (random delay, once an hour), only while a replay of the debits waits for a snapshot of a later hour and the hour has none. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.
 
 ## Setup commands, bootstrap and genesis
+
+`relayer setup -config FILE` walks an operator through them, in a terminal, as the relayer's user, the relayer
+stopped: the isolation checks of the start; the signer and gas keys, made if missing
+(`RelayerSignerPrivate.txt`, `RelayerGasPrivate.txt`, each with a `...Public.txt` holding its address) and the secret
+of `relayer ctl`; the balances; the Polygon wallet's `Bind` signature, checked before anything is spent; then what
+`bond` and `apply` do, each spending call confirmed by typing `send`. It can be run again at any point, replaces
+nothing and never resends a payment of unknown outcome. Without contract addresses it stops after the balances.
+`relayer keys -config FILE` prints the node wallet, signer and gas addresses, also while the relayer runs.
+The operator's guides are [`packaging/relayer-guide.md`](packaging/relayer-guide.md) and
+[`relayer-guide.it.md`](packaging/relayer-guide.it.md); `make dist VERSION=x` builds the release archive with them.
 
 The setup commands run in their own process and refuse while the relayer runs ("relayer running: use relayer ctl").
 All take `-config relayer.toml`. Those that spend print the amount, the target and the network first, check the

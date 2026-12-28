@@ -50,6 +50,7 @@ type link struct {
 	node      *credits.Node // nil: none to configure
 	vault     evm.VaultReader
 	finalized func(context.Context) (uint64, error) // the finalized Polygon block
+	pol       func(context.Context, common.Address) (*big.Int, error)
 }
 
 type operator struct {
@@ -59,6 +60,10 @@ type operator struct {
 	load    func(path string) (config.Config, error)
 	connect func(ctx context.Context, cfg config.Config, node *keys.NodeKey) (link, error)
 	version func() (string, error)
+
+	loadSetup func(path string) (config.Config, error) // of setup and keys: see loadSetupConfig
+	terminal  func() bool                              // whether in is a terminal
+	confirm   func() error                             // when set, asked before anything is spent
 }
 
 // session is a command's configuration, keys and locked store.
@@ -70,7 +75,7 @@ type session struct {
 	store  *store.Store
 }
 
-const usage = "usage: relayer keygen|bind-typed-data|bond|apply|lock-bond|genesis-sign|submitter-calldata -config file ..."
+const usage = "usage: relayer setup|keys|keygen|bind-typed-data|bond|apply|lock-bond|genesis-sign|submitter-calldata -config file ..."
 
 func (o *operator) run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -79,6 +84,7 @@ func (o *operator) run(ctx context.Context, args []string) error {
 	commands := map[string]func(context.Context, *flag.FlagSet, []string) error{
 		"keygen": o.keygen, "bind-typed-data": o.bindTypedDataCommand, "bond": o.bond, "apply": o.apply,
 		"lock-bond": o.lockBond, "genesis-sign": o.genesisSign, "submitter-calldata": o.submitterCalldata,
+		"setup": o.setup, "keys": o.keys,
 	}
 	cmd, ok := commands[args[0]]
 	if !ok {
@@ -340,6 +346,9 @@ func (o *operator) spending(ctx context.Context, s *session, l link, what string
 	if balance < amount+fee {
 		return fmt.Errorf("balance %s CS is less than %s CS with the fee", balance, amount+fee)
 	}
+	if o.confirm != nil {
+		return o.confirm()
+	}
 	return nil
 }
 
@@ -378,6 +387,19 @@ func (o *operator) bondsGenesis(ctx context.Context, s *session, l link, publish
 	}
 	return loops.BondsGenesis{Bonds: l.ten.Bonds, Registry: l.ten.Registry, Store: s.store, Pub: p, Bridge: s.bridge,
 		Published: published}.Check(ctx, lock)
+}
+
+// bondDeposit is what Bonds holds of node that is not yet a bond.
+func bondDeposit(ctx context.Context, l link, node [32]byte) (units.CS, error) {
+	deposits, ok := l.ten.Bonds.(contracts.BondDeposits)
+	if !ok {
+		return 0, errors.New("Bonds gives no deposit")
+	}
+	deposit, err := deposits.BondDeposit(ctx, node)
+	if err != nil {
+		return 0, fmt.Errorf("getBondDeposit: %w", err)
+	}
+	return deposit, nil
 }
 
 // payment is a payment to Bonds that was sent and not yet seen in getBondDeposit.
@@ -420,7 +442,14 @@ func (o *operator) bond(ctx context.Context, fl *flag.FlagSet, args []string) er
 	} else if nonce, err = applyNonce(ctx, l, node); err != nil {
 		return err
 	}
-	m := s.bindMessage(wallet, csReturn, nonce)
+	return o.payAndBind(ctx, s, l, s.bindMessage(wallet, csReturn, nonce), sig, *failed)
+}
+
+// payAndBind pays the missing part of the bond and binds it to the Bind m, which the wallet signed with sig.
+// previousFailed is the operator's word that an earlier payment of unknown outcome did not happen.
+func (o *operator) payAndBind(ctx context.Context, s *session, l link, m eip712.Bind, sig [65]byte,
+	previousFailed bool) error {
+	node, wallet, csReturn, nonce := s.node.Public(), m.EvmWallet, m.CsReturn, m.Nonce
 	if err := s.checkWalletSig(m, sig); err != nil {
 		return err
 	}
@@ -454,13 +483,9 @@ func (o *operator) bond(ctx context.Context, fl *flag.FlagSet, args []string) er
 	if err != nil || want <= 0 {
 		return errors.New("Bonds' bondAmount is not readable")
 	}
-	deposits, ok := l.ten.Bonds.(contracts.BondDeposits)
-	if !ok {
-		return errors.New("Bonds gives no deposit")
-	}
-	deposit, err := deposits.BondDeposit(ctx, node)
+	deposit, err := bondDeposit(ctx, l, node)
 	if err != nil {
-		return fmt.Errorf("getBondDeposit: %w", err)
+		return err
 	}
 	if data, found, err := s.store.Report(bondPayment); err != nil {
 		return err
@@ -469,7 +494,7 @@ func (o *operator) bond(ctx context.Context, fl *flag.FlagSet, args []string) er
 		if err := json.Unmarshal(data, &p); err != nil {
 			return fmt.Errorf("bond: the recorded payment: %w", store.ErrCorrupt)
 		}
-		if deposit < p.Before+p.Amount && !*failed {
+		if deposit < p.Before+p.Amount && !previousFailed {
 			return fmt.Errorf("the outcome of an earlier payment of %s CS to Bonds is unknown, and getBondDeposit shows "+
 				"%s CS: wait, or check the wallet's history; only if it did not happen, run again with "+
 				"-previous-payment-failed", p.Amount, deposit)
@@ -499,8 +524,8 @@ func (o *operator) bond(ctx context.Context, fl *flag.FlagSet, args []string) er
 			}
 			return fmt.Errorf("paying the bond: %w; run again later", err)
 		}
-		if deposit, err = deposits.BondDeposit(ctx, node); err != nil {
-			return fmt.Errorf("the payment was sent; getBondDeposit: %w; run again later", err)
+		if deposit, err = bondDeposit(ctx, l, node); err != nil {
+			return fmt.Errorf("the payment was sent; %w; run again later", err)
 		}
 		if deposit < want {
 			return fmt.Errorf("the payment was sent and Bonds shows %s of %s CS: run again later", deposit, want)
@@ -555,16 +580,24 @@ func (o *operator) apply(ctx context.Context, fl *flag.FlagSet, args []string) e
 	if err != nil {
 		return err
 	}
-	node := s.node.Public()
-	applied := func() (bool, error) {
-		list, err := l.ten.Registry.Relayers(ctx)
-		if err != nil {
-			return false, fmt.Errorf("getRelayers: %w", err)
-		}
-		return slices.ContainsFunc(list, func(r contracts.Relayer) bool {
-			return r.NodeWallet == node && (r.Status == contracts.RelayerApplied || r.Status == contracts.RelayerActive)
-		}), nil
+	return o.sendApplication(ctx, s, l, *url, *api, sig)
+}
+
+// hasApplied reports whether Registry holds this node wallet as an applicant or an active relayer.
+func hasApplied(ctx context.Context, l link, node [32]byte) (bool, error) {
+	list, err := l.ten.Registry.Relayers(ctx)
+	if err != nil {
+		return false, fmt.Errorf("getRelayers: %w", err)
 	}
+	return slices.ContainsFunc(list, func(r contracts.Relayer) bool {
+		return r.NodeWallet == node && (r.Status == contracts.RelayerApplied || r.Status == contracts.RelayerActive)
+	}), nil
+}
+
+// sendApplication is applyRelayer with the bond's wallet and return address.
+func (o *operator) sendApplication(ctx context.Context, s *session, l link, url, api string, sig [65]byte) error {
+	node := s.node.Public()
+	applied := func() (bool, error) { return hasApplied(ctx, l, node) }
 	if done, err := applied(); err != nil || done {
 		if done {
 			fmt.Fprintln(o.out, "already applied")
@@ -599,7 +632,7 @@ func (o *operator) apply(ctx context.Context, fl *flag.FlagSet, args []string) e
 		return err
 	}
 	if _, err := l.ten.Registry.ApplyRelayer(ctx, contracts.Application{EvmWallet: b.EvmWallet,
-		EvmSigner: s.signer.Address(), CsReturn: b.CsReturn, SignatureURL: *url, NodeAPI: *api, Version: version,
+		EvmSigner: s.signer.Address(), CsReturn: b.CsReturn, SignatureURL: url, NodeAPI: api, Version: version,
 		WalletSig: sig, SignerSig: signerSig}); err != nil {
 		return fmt.Errorf("applyRelayer: %w", err)
 	}
@@ -971,7 +1004,7 @@ func connect(_ context.Context, cfg config.Config, node *keys.NodeKey) (link, er
 		return link{}, err
 	}
 	n := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
-	l := link{chain: n, node: n}
+	l := link{chain: n, node: n, pol: polOf(cfg.Polygon.RPC)}
 	if l.ten, err = buildTen(cfg, n, node, maxFee); err != nil {
 		return link{}, err
 	}
@@ -999,6 +1032,29 @@ func connect(_ context.Context, cfg config.Config, node *keys.NodeKey) (link, er
 		return h.Number.Uint64(), nil
 	}
 	return l, nil
+}
+
+// polOf reads a POL balance at the block all RPC sources hold as final; they are dialed when it is first asked.
+func polOf(urls []string) func(context.Context, common.Address) (*big.Int, error) {
+	return func(ctx context.Context, a common.Address) (*big.Int, error) {
+		var sources []evm.Source
+		for _, url := range urls {
+			src, err := evm.DialSource(url)
+			if err != nil {
+				return nil, err
+			}
+			sources = append(sources, src)
+		}
+		m, err := evm.NewMulti(sources)
+		if err != nil {
+			return nil, err
+		}
+		h, err := m.CommonFinalized(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return m.BalanceAt(ctx, a, h.Number)
+	}
 }
 
 // executableHash is the running build, as Registry lists versions.

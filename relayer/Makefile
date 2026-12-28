@@ -1,4 +1,4 @@
-# Relayer build. Targets: gen, test, build, abi, vectors.
+# Relayer build. Targets: gen, test, build, dist, abi, vectors.
 THRIFT_VERSION := 0.19.0
 GEN_PKG := github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/
 THRIFT_IMPORT := github.com/apache/thrift/lib/go/thrift
@@ -11,7 +11,7 @@ FORGE ?= forge
 EVM_DIR ?= ../contracts/evm
 VAULT_ABI := internal/evm/vaultabi/vault.json
 
-.PHONY: gen test build tui abi vectors fixtures
+.PHONY: gen test build tui dist abi vectors fixtures
 
 gen:
 	@v="$$(thrift --version 2>&1)"; \
@@ -49,6 +49,26 @@ build:
 tui:
 	mkdir -p bin
 	cd $(TUI_DIR) && CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o ../../bin/relayer-tui .
+
+# The release archive of the node's Linux package: the relayer, its terminal interface, the example configuration,
+# the systemd unit and the guides. The same sources, toolchain and VERSION give the same bytes
+# (scripts/test-dist.sh).
+DIST_NAME = credits-relayer-$(VERSION)
+DIST_ENV := CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+DIST_FLAGS := -trimpath -buildvcs=false
+
+dist:
+	@test -n "$(VERSION)" || { echo "make dist: VERSION=x is needed" >&2; exit 1; }
+	rm -rf dist/$(DIST_NAME)
+	mkdir -p dist/$(DIST_NAME)
+	$(DIST_ENV) $(GO) build $(DIST_FLAGS) -ldflags "-s -w -X $(VERSION_PKG).Tag=$(VERSION)" -o dist/$(DIST_NAME)/relayer ./cmd/relayer
+	cd $(TUI_DIR) && $(DIST_ENV) $(GO) build $(DIST_FLAGS) -ldflags "-s -w" -o ../../dist/$(DIST_NAME)/relayer-tui .
+	cp config.example.toml packaging/credits-relayer.service packaging/relayer-guide.md packaging/relayer-guide.it.md dist/$(DIST_NAME)/
+	chmod 0644 dist/$(DIST_NAME)/*
+	chmod 0755 dist/$(DIST_NAME) dist/$(DIST_NAME)/relayer dist/$(DIST_NAME)/relayer-tui
+	tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime=@0 -C dist -cf dist/$(DIST_NAME).tar $(DIST_NAME)
+	gzip -n -9 < dist/$(DIST_NAME).tar > dist/$(DIST_NAME)-linux-amd64.tar.gz
+	rm -r dist/$(DIST_NAME).tar dist/$(DIST_NAME)
 
 # Regenerates the vault ABI the relayer embeds; CI fails on any difference.
 abi:

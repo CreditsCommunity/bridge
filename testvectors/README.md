@@ -6,6 +6,7 @@ Consumed by the Polygon `UsdcVault` tests, the Java Credits contract and the Go 
 |------|-------|--------------|
 | `eip712.json` | USDC vault plan | `cd contracts/evm && forge script script/GenVectors.s.sol` |
 | `bind.json` | Credits contract plan | `python3 contracts/credits/tests/harness/eip712.py bind-vectors > testvectors/bind.json` |
+| `typed-data.json` | relayer signing page | what `eip712.TypedDataJSON` prints for the messages of `bind.json` (checked by `TestTypedDataOfTheSignPage`; `relayer/claimpage/sign.js` takes exactly these) |
 | `certs.json` | Credits split plan (Task 6) | `python3 tools/vectors/gen_certs.py > testvectors/certs.json` |
 | `parking.json` | Token's parked balances (spec §5.5.2) | `python3 tools/vectors/gen_parking.py > testvectors/parking.json` |
 | `fees.txt` | bridge fee of 0.5 % with a minimum (spec §11) | written once by hand from an independent reference (`certs.mint_order`'s rule); Java `FeeTest` of token and mint, Go `sim/fees_test.go` |

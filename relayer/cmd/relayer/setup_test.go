@@ -232,10 +232,11 @@ func TestSetupInterruptedAndRunAgain(t *testing.T) {
 	keysText := r.read(r.cfg.Polygon.SignerKeyFile) + r.read(r.cfg.Polygon.SubmitterKeyFile)
 	contains(t, out, "Missing", "relayer setup -config relayer.toml")
 	// stopped at the signature
-	_, err = r.setup(says(r.csReturn()))
+	out, err = r.setup(says(r.csReturn()))
 	if err == nil {
 		t.Fatal("finished without a signature")
 	}
+	contains(t, out, "sign.html", "official claim site", "signed release")
 	// signed; the payment refused
 	out, err = r.setup(r.signsBind(0), says("r0.example:9090"), says("yes"))
 	if err == nil || !strings.Contains(err.Error(), "not confirmed") {

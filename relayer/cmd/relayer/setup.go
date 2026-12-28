@@ -236,10 +236,11 @@ func (w *walk) isolated() (*keys.NodeKey, error) {
 		return nil, fmt.Errorf("%w\nWhat to do: %s", err, w.remedy(files))
 	}
 	if _, err := os.Lstat(c.Credits.NodeKeyFile); errors.Is(err, fs.ErrNotExist) {
-		w.say("The relayer's copy of the node key is missing. setup never copies it: run this as root, then setup again.\n"+
-			"The key then exists in two places on this machine: never run it in a second node.\n\n"+
-			"  sudo install -o %s -g %s -m 0600 %s %s\n", w.me, w.me,
-			quote(filepath.Join(c.Keys.NodeDataDir, "NodePrivate.txt")), quote(c.Credits.NodeKeyFile))
+		// no command that copies it is printed: as root by path, it would follow a link of the node's user
+		w.say("The relayer's copy of the node key is missing. setup never copies it: run the installer again:\n\n" +
+			"  sudo ./relayer/install-relayer.sh\n\nfrom the node's folder (installed without the node's package: " +
+			"see \"Process and key isolation\" in relayer/README.md), then setup again.\n" +
+			"The key then exists in two places on this machine: never run it in a second node.")
 		return nil, fmt.Errorf("no node key at %s", c.Credits.NodeKeyFile)
 	}
 	node, err := keys.LoadNodeKey(c.Credits.NodeKeyFile)
@@ -254,12 +255,6 @@ func (w *walk) isolated() (*keys.NodeKey, error) {
 func (w *walk) remedy(files []string) string {
 	c, uid := w.cfg.Keys, os.Getuid()
 	asRelayer := "run setup as the relayer's user: " + w.command("setup")
-	owner := func(info fs.FileInfo) int {
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			return int(st.Uid)
-		}
-		return -1
-	}
 	if node, err := lookupUser(c.NodeUser); uid == 0 || !c.InsecureSameUser && err == nil && node == uid {
 		return asRelayer
 	} else if !c.InsecureSameUser && c.NodeUser != "" && err != nil {
@@ -270,12 +265,21 @@ func (w *walk) remedy(files []string) string {
 		return "set keys.node_data_dir in " + w.path + " to the node's folder, and let the relayer's user pass through " +
 			"the folders above it"
 	}
-	if !c.InsecureSameUser && owner(data) == uid {
+	if !c.InsecureSameUser && ownerOf(data) == uid {
 		return asRelayer
 	}
+	// Nothing here is done as root by path: the folders belong to the relayer's user, who could put a link in the way.
 	dir, err := os.Stat(c.Dir)
-	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0o700 || owner(dir) != uid {
-		return fmt.Sprintf("as root: install -d -o %s -g %s -m 0700 %s", w.me, w.me, quote(c.Dir))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return w.asMe("mkdir -m 0700 " + quote(c.Dir))
+	case err != nil || !dir.IsDir():
+		return "put a folder of the relayer's user, mode 0700, at " + c.Dir
+	case ownerOf(dir) != uid:
+		return c.Dir + " belongs to another user: move it away, make it again with " +
+			w.asMe("mkdir -m 0700 "+quote(c.Dir)) + " and restore the key files from your backup as that user"
+	case dir.Mode().Perm() != 0o700:
+		return w.asMe("chmod 700 " + quote(c.Dir))
 	}
 	for _, f := range files {
 		info, err := os.Lstat(f)
@@ -283,13 +287,29 @@ func (w *walk) remedy(files []string) string {
 		case err != nil:
 		case !info.Mode().IsRegular():
 			return "put the key file itself at " + f + ", not a link or another kind of file"
-		case owner(info) != uid:
-			return fmt.Sprintf("as root: chown %s:%s %s && chmod 600 %s", w.me, w.me, quote(f), quote(f))
+		case ownerOf(info) != uid:
+			return w.ownerRemedy(f)
 		case info.Mode().Perm()&0o077 != 0:
-			return "as root: chmod 600 " + quote(f)
+			return w.asMe("chmod 600 " + quote(f))
 		}
 	}
 	return "see the rules in relayer-guide.md: keys.dir outside the node's folder, every key file inside keys.dir"
+}
+
+func ownerOf(info fs.FileInfo) int {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return int(st.Uid)
+	}
+	return -1
+}
+
+// asMe is command run as the relayer's user.
+func (w *walk) asMe(command string) string { return "sudo -u " + w.me + " " + command }
+
+// ownerRemedy is what to do about a key file of another user.
+func (w *walk) ownerRemedy(path string) string {
+	return fmt.Sprintf("%s belongs to another user: remove it with %s, then restore it from your backup as %s (node.key: "+
+		"run the installer again)", path, w.asMe("rm "+quote(path)), w.me)
 }
 
 // makeKeys makes the signer and gas keys that are missing, keeps their public files, and shows the addresses.
@@ -339,7 +359,10 @@ func (w *walk) key(name, path string) (*keys.ECKey, error) {
 	case errors.Is(err, fs.ErrNotExist):
 		return k, keys.WritePublic(public, k.Address())
 	case errors.Is(err, keys.ErrInsecureKeyFile):
-		return nil, fmt.Errorf("%w\nWhat to do: as root: chmod 600 %s", err, quote(public))
+		if info, statErr := os.Lstat(public); statErr == nil && ownerOf(info) != os.Getuid() {
+			return nil, fmt.Errorf("%w\nWhat to do: %s", err, w.ownerRemedy(public))
+		}
+		return nil, fmt.Errorf("%w\nWhat to do: %s", err, w.asMe("chmod 600 "+quote(public)))
 	case err != nil:
 		return nil, err
 	case have != k.Address():
@@ -563,7 +586,8 @@ func (w *walk) signature(s *session, m eip712.Bind, state *setupState) ([65]byte
 		return [65]byte{}, err
 	}
 	w.say("Sign this typed data with the Polygon wallet %s (eth_signTypedData_v4), on your own computer.\n"+
-		"It is also in %s\n\n%s\n\nNever paste a private key or a recovery phrase here.", m.EvmWallet, file, typed)
+		"You can do it on the page sign.html of the official claim site (address in the signed release), or with any "+
+		"other tool.\nIt is also in %s\n\n%s\n\nNever paste a private key or a recovery phrase here.", m.EvmWallet, file, typed)
 	for {
 		text, ok := w.ask("Paste the signature (0x..., empty to stop): ")
 		if !ok || text == "" {

@@ -40,6 +40,9 @@ sudo nano /etc/credits-relayer/config.toml
 - `polygon_wallet`: l'indirizzo (0x...) del proprio wallet Polygon.
 - `public_url`: l'indirizzo HTTPS pubblico del relayer; `tls_cert` e `tls_key` se lo serve il relayer stesso.
 - La sezione `[contracts]` arriva con la release firmata.
+- **Solo fondatori:** `founders`, nella sezione `[relayer]`: i wallet dei nodi di tutti i fondatori concordati, il
+  proprio compreso, la stessa lista per ciascuno. Deve esserci prima di avviare il relayer: l'attivazione del bridge
+  dipende da questa.
 
 ## 3. Configurazione guidata
 
@@ -54,12 +57,17 @@ tiene i POL), mostra i saldi, chiede di firmare un messaggio con il wallet Polyg
 la candidatura. Ogni pagamento viene mostrato prima e parte solo se si scrive `send`. Si può interrompere in
 qualsiasi punto e rilanciare: riparte da dove era arrivato e non sostituisce nulla. I messaggi sono in inglese.
 
+Per firmare con MetaMask o un altro wallet, usare la pagina `sign.html` del sito ufficiale dei prelievi (indirizzo
+nella release firmata): incollare ciò che `setup` mostra, leggerlo, firmare e incollare la firma nel terminale.
+Controllare che il wallet di ritorno mostrato sia il proprio. Va bene anche una firma fatta con un altro strumento.
+Nessuno ha mai bisogno della chiave privata o della frase di recupero.
+
 Prima della release firmata si ferma dopo i saldi.
 
 ## 4. Copie di sicurezza
 
-Copiare questi file in un posto sicuro fuori dal server (per esempio una chiavetta USB) ed eliminare ogni altra
-copia:
+**Questi file restano sul server dove sono: al relayer servono.** Farne una copia di sicurezza fuori dal server
+(per esempio su una chiavetta USB) ed eliminare solo le copie temporanee fatte nel passaggio:
 
 - `/var/lib/credits-relayer/keys/RelayerSignerPrivate.txt`
 - `/var/lib/credits-relayer/keys/RelayerGasPrivate.txt`
@@ -90,8 +98,8 @@ attiva nella configurazione.
 ## 7. Firma della genesi (solo fondatori)
 
 La fanno solo i fondatori concordati, una volta, quando tutti i contratti sono pubblicati. Prima i fondatori si
-accordano su indirizzi dei contratti, vault, prezzo e ora di inizio `-t0`, e mettono nella configurazione la
-stessa lista `founders`.
+accordano su indirizzi dei contratti, vault, prezzo e ora di inizio `-t0`. La lista `founders` è già nella
+configurazione (passo 2).
 
 1. Avviare il relayer, lasciarlo girare qualche minuto, poi fermarlo: `sudo systemctl stop credits-relayer`.
 2. Eseguire `sudo -u credits-relayer relayer genesis-sign -config /etc/credits-relayer/config.toml` con i valori
@@ -116,8 +124,16 @@ Questi i passi, in ordine. Non riusare il vecchio server. `CONFIG` è `/etc/cred
    dalla rete. Questo non toglie le chiavi al ladro. **Avvisare subito gli altri operatori di relayer** sui canali
    della comunità: il software non manda loro alcun messaggio.
 2. **Preparare una macchina pulita** con un nodo completo e il relayer. Non avviare nessun nodo con la vecchia
-   chiave del nodo. Dalle copie di sicurezza, rimettere la vecchia chiave del nodo in `keys/node.key` e la vecchia
-   chiave di firma nel suo file (serve finché la nuova non è in vigore). Ricopiare la configurazione, con nuove
+   chiave del nodo. Quando l'installer chiede di copiare la chiave del nodo, rispondere no: quella di questa
+   macchina non è la chiave giusta. Dalle copie di sicurezza, rimettere la vecchia chiave del nodo e la vecchia
+   chiave di firma (serve finché la nuova non è in vigore), scrivendole come utente del relayer. Per ogni file, con
+   `FILE` la copia e `NAME` uguale a `node.key` o `RelayerSignerPrivate.txt`:
+
+   ```sh
+   cat FILE | sudo -u credits-relayer sh -c 'umask 077; set -C; cat > /var/lib/credits-relayer/keys/NAME'
+   ```
+
+   Ricopiare la configurazione, con nuove
    chiavi API degli RPC, un nuovo certificato TLS e un nuovo token della console.
 3. **Creare una nuova chiave del gas e una nuova chiave di firma:**
 

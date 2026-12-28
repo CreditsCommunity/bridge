@@ -127,6 +127,10 @@ jobs:
       - name: Generate, vet, test
         run: make -C relayer gen test
 
+      # the release archive: its layout, and the same bytes from two builds
+      - name: Release archive
+        run: relayer/scripts/test-dist.sh
+
       # the fault switches (internal/faults) exist only with this tag; the run above is the build without them
       - name: Vet and test with fault injection
         run: cd relayer && go vet -tags faults ./... && go test -tags faults -timeout 20m ./...

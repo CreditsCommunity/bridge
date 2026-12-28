@@ -1,0 +1,239 @@
+{
+  "bind-apply": {
+    "domain": {
+      "chainId": 80002,
+      "name": "CreditsUsdcBridgeBind",
+      "version": "1"
+    },
+    "message": {
+      "chainId": "80002",
+      "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+      "csReturn": "0x704a6b7e6975099eda4ccbfdcc2206b7948547a1f7cea1bf8ee5882583c5bbb3",
+      "evmSigner": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+      "evmWallet": "0x080c5931ee01f80229fef2909a92607f1947f887",
+      "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+      "nonce": "0"
+    },
+    "primaryType": "Bind",
+    "types": {
+      "Bind": [
+        {
+          "name": "nodeWallet",
+          "type": "bytes32"
+        },
+        {
+          "name": "evmWallet",
+          "type": "address"
+        },
+        {
+          "name": "evmSigner",
+          "type": "address"
+        },
+        {
+          "name": "csReturn",
+          "type": "bytes32"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        },
+        {
+          "name": "creditsContract",
+          "type": "bytes32"
+        },
+        {
+          "name": "nonce",
+          "type": "uint64"
+        }
+      ],
+      "EIP712Domain": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        }
+      ]
+    }
+  },
+  "bind-rotate": {
+    "domain": {
+      "chainId": 80002,
+      "name": "CreditsUsdcBridgeBind",
+      "version": "1"
+    },
+    "message": {
+      "chainId": "80002",
+      "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+      "csReturn": "0x704a6b7e6975099eda4ccbfdcc2206b7948547a1f7cea1bf8ee5882583c5bbb3",
+      "evmSigner": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+      "evmWallet": "0x080c5931ee01f80229fef2909a92607f1947f887",
+      "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+      "nonce": "1"
+    },
+    "primaryType": "Bind",
+    "types": {
+      "Bind": [
+        {
+          "name": "nodeWallet",
+          "type": "bytes32"
+        },
+        {
+          "name": "evmWallet",
+          "type": "address"
+        },
+        {
+          "name": "evmSigner",
+          "type": "address"
+        },
+        {
+          "name": "csReturn",
+          "type": "bytes32"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        },
+        {
+          "name": "creditsContract",
+          "type": "bytes32"
+        },
+        {
+          "name": "nonce",
+          "type": "uint64"
+        }
+      ],
+      "EIP712Domain": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        }
+      ]
+    }
+  },
+  "bind-max": {
+    "domain": {
+      "chainId": 80002,
+      "name": "CreditsUsdcBridgeBind",
+      "version": "1"
+    },
+    "message": {
+      "chainId": "80002",
+      "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+      "csReturn": "0x704a6b7e6975099eda4ccbfdcc2206b7948547a1f7cea1bf8ee5882583c5bbb3",
+      "evmSigner": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+      "evmWallet": "0x080c5931ee01f80229fef2909a92607f1947f887",
+      "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+      "nonce": "18446744073709551615"
+    },
+    "primaryType": "Bind",
+    "types": {
+      "Bind": [
+        {
+          "name": "nodeWallet",
+          "type": "bytes32"
+        },
+        {
+          "name": "evmWallet",
+          "type": "address"
+        },
+        {
+          "name": "evmSigner",
+          "type": "address"
+        },
+        {
+          "name": "csReturn",
+          "type": "bytes32"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        },
+        {
+          "name": "creditsContract",
+          "type": "bytes32"
+        },
+        {
+          "name": "nonce",
+          "type": "uint64"
+        }
+      ],
+      "EIP712Domain": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        }
+      ]
+    }
+  },
+  "leave": {
+    "domain": {
+      "chainId": 80002,
+      "name": "CreditsUsdcBridgeBind",
+      "version": "1"
+    },
+    "message": {
+      "chainId": "80002",
+      "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+      "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+      "nonce": "2"
+    },
+    "primaryType": "Leave",
+    "types": {
+      "EIP712Domain": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        }
+      ],
+      "Leave": [
+        {
+          "name": "nodeWallet",
+          "type": "bytes32"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256"
+        },
+        {
+          "name": "creditsContract",
+          "type": "bytes32"
+        },
+        {
+          "name": "nonce",
+          "type": "uint64"
+        }
+      ]
+    }
+  }
+}

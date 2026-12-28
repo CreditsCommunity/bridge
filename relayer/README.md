@@ -80,8 +80,15 @@ install -d -o credits-relayer -g credits-relayer -m 0700 /var/lib/credits-relaye
   data directory and never readable by the node's user.
 - The node wallet key is the node's own key (D14). The relayer keeps its own
   `0600` copy in its key directory (`credits.node_key_file`), in the format of
-  `NodePrivate.txt`. Copy it as root with
-  `install -o credits-relayer -g credits-relayer -m 0600 <NodePrivate.txt> /var/lib/credits-relayer/keys/node.key`.
+  `NodePrivate.txt`. With the node's package, its installer makes the copy (`sudo ./relayer/install-relayer.sh` from
+  the node's folder). By hand, read it as the node's user and write it as the relayer's, never over an existing file:
+
+  ```sh
+  sudo -u <node user> cat -- <NodePrivate.txt> | sudo -u credits-relayer sh -c 'umask 077; set -C; cat > /var/lib/credits-relayer/keys/node.key'
+  ```
+
+  If the read fails this leaves an empty `node.key`: remove it and run the command again. Never read or write it as
+  root by path: the node's user, or the relayer's, could put a link in the way.
 - The Polygon signing key and the submitter key exist only in the key
   directory. Each file holds the secret as 64 hex digits.
 
@@ -786,6 +793,13 @@ path is that of the list at that moment: another take-back from the same bucket 
 computes it again. One wallet's index part is read up to 4 MiB, and 64 of a wallet's entries are looked at. Set in
 the copy's `parked.html` the meta tags `bridge-chain-id` and `bridge-registry`, and, so that the page names the
 contract to call, `bridge-token` (Token's base58 key).
+
+**Signing page.** `sign.html` is where a relayer operator signs with the Polygon wallet what `relayer setup`,
+`bind-typed-data` or `ctl leave | set-return | rotate-signer` print: a `Bind` or a `Leave`, and nothing else (the
+exact domain, types and fields of `testvectors/typed-data.json`). It says the fields in words, asks the wallet for
+`eth_signTypedData_v4` (the account named by a `Bind`), checks the answer and lets the operator copy the signature.
+It asks no server (`connect-src 'none'`) and sends no transaction. In the copy's `sign.html` set `bridge-chain-id`
+and `bridge-registry`.
 
 To serve it: copy the directory (do not link it), set in the copy's `index.html` the three `<meta>` tags
 `bridge-chain-id`, `bridge-vault` and `bridge-registry`, and point `publish.claim_page_dir` at the copy. It is

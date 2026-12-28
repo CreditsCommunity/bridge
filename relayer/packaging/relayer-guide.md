@@ -40,6 +40,9 @@ sudo nano /etc/credits-relayer/config.toml
 - `polygon_wallet`: the address (0x...) of your own Polygon wallet.
 - `public_url`: your relayer's public HTTPS address; `tls_cert` and `tls_key` if the relayer serves it itself.
 - The `[contracts]` section comes with the signed release.
+- **Founders only:** `founders`, in the `[relayer]` section: the node wallets of all the agreed founders, yours
+  included, the same list at every founder. It must be there before the relayer starts: the activation of the bridge
+  depends on it.
 
 ## 3. Guided set-up
 
@@ -54,11 +57,17 @@ POL), shows the balances, asks you to sign a message with your Polygon wallet, a
 Every payment is shown first and is sent only if you type `send`. You can stop at any point and run it again: it
 goes on from where it was and replaces nothing.
 
+To sign with MetaMask or another wallet, use the page `sign.html` of the official claim site (address in the
+signed release): paste what `setup` shows, read it, sign, and paste the signature back. Check that the CS return
+wallet it shows is yours. A signature made with another tool works too. Nobody ever needs your private key or
+recovery phrase.
+
 Before the signed release it stops after the balances.
 
 ## 4. Back up
 
-Copy these files to a safe place away from the server (for example a USB stick), and delete any other copy:
+**Keep these files on the server where they are: the relayer needs them.** Make one backup of them away from the
+server (for example on a USB stick), and delete only the temporary copies you made on the way:
 
 - `/var/lib/credits-relayer/keys/RelayerSignerPrivate.txt`
 - `/var/lib/credits-relayer/keys/RelayerGasPrivate.txt`
@@ -89,8 +98,8 @@ configuration.
 ## 7. Genesis signature (founders only)
 
 Only the agreed founders do this, once, when the whole set of contracts is published. All founders agree first on
-the contract addresses, the vault, the price and the start time `-t0`, and put the same `founders` list in the
-configuration.
+the contract addresses, the vault, the price and the start time `-t0`. The `founders` list is already in the
+configuration (step 2).
 
 1. Start the relayer once and let it run for a few minutes, then stop it: `sudo systemctl stop credits-relayer`.
 2. Run `sudo -u credits-relayer relayer genesis-sign -config /etc/credits-relayer/config.toml` with the values the
@@ -113,8 +122,16 @@ Do these in order. Do not reuse the old server. `CONFIG` below is `/etc/credits-
    the network. This does not take the keys back from the thief. **Tell the other relayer operators now**, in the
    community channels: the software sends them no message.
 2. **Prepare a clean machine** with a full node and the relayer. Do not start any node with the old node key.
-   From your backups, copy the old node key to `keys/node.key` and the old signer key to its usual file (you need
-   the old signer key until the new one is in force). Copy your configuration, with new RPC API keys, a new TLS
+   When the installer asks to copy the node key, answer no: the key of this machine's node is not the one. From your
+   backups, restore the old node key and the old signer key (you need it until the new one is in force), writing them
+   as the relayer's user. For each file, with `FILE` the backup and `NAME` `node.key` or
+   `RelayerSignerPrivate.txt`:
+
+   ```sh
+   cat FILE | sudo -u credits-relayer sh -c 'umask 077; set -C; cat > /var/lib/credits-relayer/keys/NAME'
+   ```
+
+   Copy your configuration, with new RPC API keys, a new TLS
    certificate and a new console token.
 3. **Make a new gas key and a new signer key:**
 

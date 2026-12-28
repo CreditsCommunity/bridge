@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math/big"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -180,8 +181,11 @@ func TestSetupWithoutNodeKey(t *testing.T) {
 	if err == nil {
 		t.Fatal("no error")
 	}
-	contains(t, out+err.Error(), "install -o ", "-m 0600 "+filepath.Join(r.cfg.Keys.NodeDataDir, "NodePrivate.txt")+" "+
-		r.cfg.Credits.NodeKeyFile)
+	// root never copies it by hand: the node's user could put a link in the place of NodePrivate.txt
+	contains(t, out+err.Error(), "sudo ./relayer/install-relayer.sh", "from the node's folder")
+	if strings.Contains(out, "install -o") || strings.Contains(out, "NodePrivate.txt "+r.cfg.Credits.NodeKeyFile) {
+		t.Error("a copy command is printed:", out)
+	}
 	for _, p := range []string{r.cfg.Credits.NodeKeyFile, r.cfg.Polygon.SignerKeyFile} {
 		if _, err := os.Stat(p); err == nil {
 			t.Fatal("made", p)
@@ -317,7 +321,7 @@ func TestSetupPublicFiles(t *testing.T) {
 	if err == nil {
 		t.Fatal("mode 0644 taken")
 	}
-	contains(t, err.Error(), "chmod 600 "+public)
+	contains(t, err.Error(), asSelf(t)+"chmod 600 "+public)
 	must(t, os.Chmod(public, 0o600))
 	// not the key's address: stop, and leave it
 	other := r.read(r.publicFile("RelayerGasPublic.txt"))
@@ -355,15 +359,19 @@ func TestSetupSaysHowToFixIsolation(t *testing.T) {
 		back os.FileMode
 		want string
 	}{
-		{r.cfg.Polygon.SignerKeyFile, 0o640, 0o600, "chmod 600 " + r.cfg.Polygon.SignerKeyFile},
-		{r.cfg.Polygon.SubmitterKeyFile, 0o604, 0o600, "chmod 600 " + r.cfg.Polygon.SubmitterKeyFile},
-		{r.cfg.Credits.NodeKeyFile, 0o660, 0o600, "chmod 600 " + r.cfg.Credits.NodeKeyFile},
-		{r.cfg.Keys.Dir, 0o755, 0o700, "install -d -o "},
+		{r.cfg.Polygon.SignerKeyFile, 0o640, 0o600, asSelf(t) + "chmod 600 " + r.cfg.Polygon.SignerKeyFile},
+		{r.cfg.Polygon.SubmitterKeyFile, 0o604, 0o600, asSelf(t) + "chmod 600 " + r.cfg.Polygon.SubmitterKeyFile},
+		{r.cfg.Credits.NodeKeyFile, 0o660, 0o600, asSelf(t) + "chmod 600 " + r.cfg.Credits.NodeKeyFile},
+		{r.cfg.Keys.Dir, 0o755, 0o700, asSelf(t) + "chmod 700 " + r.cfg.Keys.Dir},
 	} {
 		must(t, os.Chmod(x.path, x.mode))
 		_, err := r.setup()
 		if err == nil || !strings.Contains(err.Error(), x.want) {
 			t.Errorf("%s %o: %v", x.path, x.mode, err)
+		}
+		// root never acts by path inside a folder of the relayer's user
+		if err != nil && strings.Contains(err.Error(), "as root") {
+			t.Error(err)
 		}
 		must(t, os.Chmod(x.path, x.back))
 	}
@@ -536,5 +544,22 @@ func TestSetupMakesTheSecretOfCtl(t *testing.T) {
 	must(t, err)
 	if r.read(path) != secret || strings.Contains(out, strings.TrimSpace(secret)[:16]) {
 		t.Fatal("replaced or printed")
+	}
+}
+
+// asSelf is the start of a command run as the user setup runs as.
+func asSelf(t *testing.T) string {
+	u, err := user.Current()
+	must(t, err)
+	return "sudo -u " + u.Username + " "
+}
+
+func TestSetupRemedyForAWrongOwner(t *testing.T) {
+	t.Parallel()
+	w := &walk{me: "credits-relayer"}
+	got := w.ownerRemedy("/var/lib/credits-relayer/keys/node.key")
+	contains(t, got, "sudo -u credits-relayer rm /var/lib/credits-relayer/keys/node.key", "restore")
+	if strings.Contains(got, "chown") || strings.Contains(got, "as root") {
+		t.Error(got)
 	}
 }

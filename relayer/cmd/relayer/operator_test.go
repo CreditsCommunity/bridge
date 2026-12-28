@@ -124,7 +124,10 @@ func (r *rig) connect(_ context.Context, cfg config.Config, _ *keys.NodeKey) (li
 	if err != nil {
 		return link{}, err
 	}
-	return link{chain: r.w.Chain(), ten: ten, vault: r.w.VaultReader(), finalized: func(ctx context.Context) (uint64, error) {
+	pol := func(ctx context.Context, a common.Address) (*big.Int, error) {
+		return r.w.Source(0).BalanceAt(ctx, a, nil)
+	}
+	return link{chain: r.w.Chain(), ten: ten, vault: r.w.VaultReader(), pol: pol, finalized: func(ctx context.Context) (uint64, error) {
 		h, err := m.CommonFinalized(ctx)
 		if err != nil {
 			return 0, err

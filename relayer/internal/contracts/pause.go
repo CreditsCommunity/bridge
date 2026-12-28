@@ -50,8 +50,10 @@ var ErrPauseBackoff = errors.New("contracts: getPause not read again yet after a
 type History = credits.History
 
 // PauseSource is what a PauseWatch reads of Token.
-// rolledBackBlocks is how far past the block a believed reading was asked at an older answer is still refused. A node's
-// state at a block holds everything up to it: later an older answer can only mean that the believed block is gone.
+// rolledBackBlocks is over how many blocks an answer older than the believed one must come again before it is believed.
+// A node behind its own history catches up in less; one that still answers older no longer has the block of the believed
+// answer. The blocks count from the first older answer, not from the believed one: a pause can have been read long ago,
+// and one late answer must not end it.
 // (A node that lacks a contract's state content may answer older for longer: accepted, as the contracts themselves
 // refuse what a pause forbids.)
 const rolledBackBlocks = 10
@@ -77,7 +79,8 @@ type PauseSource struct {
 type PauseWatch struct {
 	mu    sync.Mutex
 	state *PauseState
-	head  int64 // the node's last block when state was asked for
+	// olderFrom is the node's last block at the first of the answers older than state that came since it was believed
+	olderFrom *int64
 	// pos is how far the history is dealt with; seen are the calls above it that already caused a read; held the calls
 	// without a sure outcome at the last reading
 	pos     credits.Position
@@ -335,8 +338,13 @@ func (w *PauseWatch) await(c credits.ContractTx) {
 
 // holds reports whether p, asked for when the node's last block was head, is of a state no older than what is known.
 func (w *PauseWatch) holds(p PauseState, head int64) bool {
-	if w.state != nil && older(p, *w.state) && head <= w.head+rolledBackBlocks {
-		return false
+	if w.state != nil && older(p, *w.state) {
+		if w.olderFrom == nil {
+			w.olderFrom = &head
+		}
+		if head <= *w.olderFrom+rolledBackBlocks {
+			return false
+		}
 	}
 	for _, c := range w.awaited {
 		if head <= c.StateTx.Seq && !shows(p, c) {
@@ -418,9 +426,9 @@ func (w *PauseWatch) read(ctx context.Context, src PauseSource, triggers []credi
 				log = slog.Default()
 			}
 			log.Warn("pause: the node no longer has the state read before, a block was rolled back",
-				"nonce", p.Nonce, "was", w.state.Nonce, "block", head, "readAt", w.head)
+				"nonce", p.Nonce, "was", w.state.Nonce, "block", head, "olderFrom", *w.olderFrom)
 		}
-		w.state, w.head = &p, head
+		w.state, w.olderFrom = &p, nil
 		w.settle(p, head)
 		return nil
 	}

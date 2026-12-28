@@ -804,10 +804,10 @@ func TestRewardsDecode(t *testing.T) {
 	}
 	answerGetter(p.h, ret(line))
 	payload, ok, err := p.rewards.Payout(ctx, argLong(line), 0)
-	if err != nil || !ok || !strings.Contains(payload, ":106666666") {
+	if err != nil || !ok || !strings.Contains(payload, ":100000001") {
 		t.Fatal(payload, ok, err)
 	}
-	answerGetter(p.h, strings.Replace(ret(line), ":106666666", ":206666666", 1))
+	answerGetter(p.h, strings.Replace(ret(line), ":100000001", ":200000001", 1))
 	if _, _, err := p.rewards.Payout(ctx, argLong(line), 0); !errors.Is(err, ErrAnswer) {
 		t.Fatal("payload against its hash", err)
 	}

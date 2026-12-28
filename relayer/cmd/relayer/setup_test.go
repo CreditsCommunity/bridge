@@ -18,6 +18,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
@@ -506,5 +507,27 @@ func TestLoadSetupConfig(t *testing.T) {
 		if _, err := loadSetupConfig(p); err == nil {
 			t.Error("a broken configuration taken")
 		}
+	}
+}
+
+// The systemd unit keeps the key directory read-only, so the relayer cannot make the secret of `relayer ctl` there:
+// setup does, once.
+func TestSetupMakesTheSecretOfCtl(t *testing.T) {
+	t.Parallel()
+	_, r := setupRig(t)
+	r.cfg.Contracts = config.ContractsCfg{}
+	_, err := r.setup()
+	must(t, err)
+	path := r.publicFile(control.SecretFile)
+	secret := r.read(path)
+	info, err := os.Stat(path)
+	must(t, err)
+	if info.Mode().Perm() != 0o600 || len(strings.TrimSpace(secret)) < 64 {
+		t.Fatal(info.Mode())
+	}
+	out, err := r.setup()
+	must(t, err)
+	if r.read(path) != secret || strings.Contains(out, strings.TrimSpace(secret)[:16]) {
+		t.Fatal("replaced or printed")
 	}
 }

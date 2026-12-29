@@ -18,6 +18,7 @@ func TestLiveUsage(t *testing.T) {
 		{"live", "-dir", "/nonexistent", "deposit", "11111111111111111111111111111112", "1e3"},
 		{"live", "-dir", "/nonexistent", "claim", "x"},
 		{"live", "-dir", "/nonexistent", "send"},
+		{"live", "-dir", "/nonexistent", "orders", "1"},
 	} {
 		err := command(context.Background(), args, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "usage:") {
@@ -25,7 +26,7 @@ func TestLiveUsage(t *testing.T) {
 		}
 	}
 	// the usage text says what AMOUNT is and whom a claim pays
-	for _, want := range []string{"before the bridge's fee", "needs no key", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"} {
+	for _, want := range []string{"before the bridge's fee", "needs no key", "orders "} {
 		if !strings.Contains(liveUsage, want) {
 			t.Errorf("the usage text does not say %q", want)
 		}

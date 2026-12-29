@@ -106,7 +106,7 @@ func TestLiveFilesRefused(t *testing.T) {
 }
 
 func TestLiveHours(t *testing.T) {
-	for in, want := range map[string]time.Duration{"": 8 * time.Hour, "2": 2 * time.Hour, "0.5": 30 * time.Minute, "72": 72 * time.Hour} {
+	for in, want := range map[string]time.Duration{"": 8 * time.Hour, "2": 2 * time.Hour, "0.5": 30 * time.Minute, "1.5": 90 * time.Minute, "72": 72 * time.Hour} {
 		got, err := LiveHours(in)
 		if err != nil || got != want {
 			t.Errorf("%q: %s %v", in, got, err)
@@ -438,18 +438,105 @@ func TestLiveStatusReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, change := range map[string]func(*LiveStatus){
-		"a node silent":     func(s *LiveStatus) { s.Heads[1] = -1 },
-		"no band":           func(s *LiveStatus) { s.BandDay = -1 },
-		"a relayer down":    func(s *LiveStatus) { s.Relayers[0].Running = false },
-		"a relayer out":     func(s *LiveStatus) { s.Relayers[0].Status = "Left" },
-		"no relayers":       func(s *LiveStatus) { s.Relayers = nil },
-		"an open listener":  func(s *LiveStatus) { s.Exposed = []string{"tcp 0.0.0.0:9090"} },
-		"the time is over":  func(s *LiveStatus) { s.Left = 0 },
+		"a node silent":    func(s *LiveStatus) { s.Heads[1] = -1 },
+		"no band":          func(s *LiveStatus) { s.BandDay = -1 },
+		"a relayer down":   func(s *LiveStatus) { s.Relayers[0].Running = false },
+		"a relayer out":    func(s *LiveStatus) { s.Relayers[0].Status = "Left" },
+		"no relayers":      func(s *LiveStatus) { s.Relayers = nil },
+		"an open listener": func(s *LiveStatus) { s.Exposed = []string{"tcp 0.0.0.0:9090"} },
+		"the time is over": func(s *LiveStatus) { s.Left = 0 },
 	} {
 		s := good()
 		change(&s)
 		if err := s.Ready(); err == nil {
 			t.Errorf("%s: ready", name)
+		}
+	}
+}
+
+func TestParseAsks(t *testing.T) {
+	got, err := parseAsks("3|" + key32(7) + "|0.020000|401.000000|12\n9|" + key32(8) + "|0.021000|500.000000|13")
+	if err != nil || len(got) != 2 || got[0] != (liveAsk{3, key32(7)}) || got[1] != (liveAsk{9, key32(8)}) {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got, err := parseAsks(""); err != nil || len(got) != 0 {
+		t.Fatalf("an empty book: %v %v", got, err)
+	}
+	for _, bad := range []string{"x|a|b|c|d", "3"} {
+		if _, err := parseAsks(bad); err == nil {
+			t.Errorf("%q taken", bad)
+		}
+	}
+}
+
+// The prices of orders: from the reference up, never above the band's ceiling.
+func TestOrderPrices(t *testing.T) {
+	for _, c := range []struct {
+		ref, ceil units.Price
+		want      []string
+	}{{20_000, 24_000, []string{"0.02", "0.021", "0.022"}}, {20_000, 20_500, []string{"0.02", "0.0205", "0.0205"}}} {
+		got := orderPrices(c.ref, c.ceil)
+		var want []units.Price
+		for _, w := range c.want {
+			p, err := units.ParseCsUSDC(w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, p)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("ref %s ceil %s: %v", c.ref, c.ceil, got)
+		}
+	}
+}
+
+// A network is ready only with the bridge open.
+func TestBridgeOpen(t *testing.T) {
+	if err := bridgeOpen(false, "Normal"); err != nil {
+		t.Fatal(err)
+	}
+	if bridgeOpen(true, "Normal") == nil || bridgeOpen(false, "AwaitingVault") == nil {
+		t.Fatal("a closed bridge passed")
+	}
+}
+
+// live.sh is run from anywhere, also through a link.
+func TestLiveScriptFromAnywhere(t *testing.T) {
+	script, err := filepath.Abs("../live.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(script); err != nil || st.Mode()&0o111 == 0 {
+		t.Fatalf("live.sh is not executable: %v", err)
+	}
+	other := t.TempDir()
+	link := filepath.Join(other, "live")
+	if err := os.Symlink(script, link); err != nil {
+		t.Fatal(err)
+	}
+	// the network of LIVE_DIR is found by the relayer-e2e its start built there: a stand-in says what it was run with
+	dir, err := os.MkdirTemp("", "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	bin := filepath.Join(dir, "build", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "relayer-e2e"), []byte("#!/bin/sh\necho \"$E2E_REPO $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{script, link} {
+		cmd := exec.Command(path, "orders")
+		cmd.Dir, cmd.Env = other, append(os.Environ(), "LIVE_DIR="+dir)
+		out, err := cmd.CombinedOutput()
+		if want := repo + " live -dir " + dir + " orders\n"; err != nil || string(out) != want {
+			t.Errorf("%s: %v %q, want %q", path, err, out, want)
 		}
 	}
 }

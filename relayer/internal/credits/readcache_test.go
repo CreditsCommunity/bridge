@@ -22,7 +22,7 @@ type cached struct {
 	n    *Node
 	runs atomic.Int64
 	at   atomic.Int64 // of the node's clock, ns after the start
-	mark atomic.Int64 // of at: when the round of the reads began
+	low  atomic.Int64 // the low mark of the round of the reads
 
 	mu    sync.Mutex
 	state string
@@ -60,19 +60,28 @@ func newCached(t *testing.T) *cached {
 	c.n.EnableReadCache()
 	start := time.Unix(1_700_000_000, 0)
 	c.n.cache.now = func() time.Time { return start.Add(time.Duration(c.at.Load())) }
+	c.n.latest.Store(100)
+	c.round(0)
 	return c
 }
 
-// round begins a new round now.
-func (c *cached) round() {
-	c.at.Add(int64(time.Millisecond))
-	c.mark.Store(c.at.Load())
+// blocks lets k blocks pass, as Sync sees them.
+func (c *cached) blocks(k int64) { c.n.latest.Add(k) }
+
+// round begins a new round, of a step whose head is head (0: none).
+func (c *cached) round(head int64) {
+	low, _ := RoundOf(c.n.Round(ctx, head))
+	c.low.Store(low)
 }
 
-// ctx is a context of the round, on the node's clock (Round stamps the real one).
-func (c *cached) ctx() context.Context {
-	return context.WithValue(ctx, roundKey{}, time.Unix(1_700_000_000, c.mark.Load()))
+// later is a round a confirmation depth later.
+func (c *cached) later() {
+	c.blocks(10)
+	c.round(0)
 }
+
+// ctx is a context of the round.
+func (c *cached) ctx() context.Context { return context.WithValue(ctx, roundKey{}, c.low.Load()) }
 
 // read is a read of getN by the source 1 in the round, and must answer want.
 func (c *cached) read(t *testing.T, want int64, params ...*general.Variant) {
@@ -206,7 +215,7 @@ func TestReadCacheMarkerTimeout(t *testing.T) {
 	// the next reads do not wait for the marker again
 	c.read(t, 1)
 	c.at.Store(int64(59 * time.Second))
-	c.round()
+	c.later()
 	c.read(t, 2)
 	if asked.Load() != 1 {
 		t.Fatal(asked.Load())
@@ -304,11 +313,11 @@ func TestReadCacheSecondMarkerFails(t *testing.T) {
 func TestReadCacheAge(t *testing.T) {
 	c := newCached(t)
 	c.read(t, 1)
-	for _, at := range []time.Duration{time.Second, 4 * time.Second, 5 * time.Second} {
+	for _, at := range []time.Duration{time.Second, 4 * time.Second, 5*time.Second - 1} {
 		c.at.Store(int64(at))
 		c.read(t, 1)
 	}
-	c.at.Store(int64(5*time.Second + 1))
+	c.at.Store(int64(5 * time.Second))
 	c.read(t, 2)
 	c.read(t, 2)
 }
@@ -321,22 +330,45 @@ func TestReadCacheAgeFromTheGetterRun(t *testing.T) {
 	c.read(t, 2)
 }
 
-func TestReadCacheRounds(t *testing.T) {
+func TestReadCacheBlocksApart(t *testing.T) {
 	c := newCached(t)
+	c.read(t, 1) // of a round at block 100
+	c.blocks(4)
+	c.round(0)
 	c.read(t, 1)
-	c.read(t, 1) // of the same round
-	old := c.ctx()
-	c.round()
-	c.read(t, 2) // of a round before
+	c.blocks(1) // the round at 104 was given it too: 5 blocks from the first
+	c.round(0)
 	c.read(t, 2)
-	// what ran after a round began is of it, whoever asked for it
-	if v, err := c.n.Read(old, [32]byte{1}, contract, "getN"); err != nil || v.GetVLong() != 2 {
-		t.Fatal(v, err)
-	}
+	// a round that goes on: the blocks count up to the lookup
+	c.blocks(5)
+	c.read(t, 3)
+}
+
+// A round dates what it sees by the head of its step, which may be far behind the node: here an observation dated 100
+// while the node is at 108, and the round that confirms it at 110.
+func TestReadCacheStepBehindTheNode(t *testing.T) {
+	c := newCached(t)
+	c.blocks(8)
+	c.round(100)
+	c.read(t, 1)
+	c.blocks(2)
+	c.round(110)
+	c.read(t, 2)
+}
+
+func TestReadCacheHitLowersTheAnswer(t *testing.T) {
+	c := newCached(t)
+	c.read(t, 1) // low 100
+	c.blocks(3)
+	c.round(99)
+	c.read(t, 1) // given to a round of low 99
+	c.blocks(1)
+	c.round(0)
+	c.read(t, 2) // 104 is 5 from 99, not only 4 from 100
 }
 
 // A state that goes from one to another and back while a getter runs (a removed block) leaves the marker as it was:
-// what that getter answered is of its round only.
+// what that getter answered does not reach a round a confirmation depth later.
 func TestReadCacheStateBackDuringTheGetter(t *testing.T) {
 	c := newCached(t)
 	c.h.onFlow = func(n int) {
@@ -346,7 +378,7 @@ func TestReadCacheStateBackDuringTheGetter(t *testing.T) {
 		}
 	}
 	c.read(t, 1)
-	c.round()
+	c.later()
 	c.read(t, 2)
 }
 
@@ -354,32 +386,52 @@ func TestReadCacheUnmarked(t *testing.T) {
 	c := newCached(t)
 	c.read(t, 1)
 	asked := c.h.countCalls("SmartContractGet")
-	for want := int64(2); want < 4; want++ {
-		v, err := c.n.Read(ctx, [32]byte{1}, contract, "getN")
+	want := int64(2)
+	for _, of := range []context.Context{ctx, NoRound(c.ctx())} {
+		v, err := c.n.Read(of, [32]byte{1}, contract, "getN")
 		if err != nil || v.GetVLong() != want {
 			t.Fatal(want, v, err)
 		}
+		want++
+	}
+	// a node that has read no head yet caches nothing
+	c.n.latest.Store(0)
+	for range 2 {
+		v, err := c.n.Read(c.ctx(), [32]byte{1}, contract, "getN")
+		if err != nil || v.GetVLong() != want {
+			t.Fatal(want, v, err)
+		}
+		want++
 	}
 	if c.h.countCalls("SmartContractGet") != asked {
 		t.Fatal("asked the state", c.h.countCalls("SmartContractGet"))
 	}
+	c.n.latest.Store(100)
 	c.read(t, 1) // and what they were answered is not kept
 }
 
 func TestRoundMarks(t *testing.T) {
-	if _, ok := RoundOf(ctx); ok {
-		t.Fatal("marked")
+	h := newStub(t)
+	n := dial(h)
+	low := func(of context.Context, want int64) {
+		t.Helper()
+		if got, ok := RoundOf(of); got != want || ok != (want > 0) {
+			t.Fatal(got, ok, want)
+		}
 	}
-	before := time.Now()
-	first := Round(ctx)
-	a, ok := RoundOf(first)
-	if !ok || a.Before(before) {
-		t.Fatal(a, ok)
+	low(ctx, 0)
+	low(n.Round(ctx, 7), 0) // no head of the node read yet
+	for _, step := range []struct{ answered, latest int64 }{{50, 50}, {40, 50}, {60, 60}} {
+		h.sync = &api.SyncStateResult_{Status: ok(), LastBlock: step.answered, CurrRound: step.answered}
+		if _, err := n.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		low(n.Round(ctx, 0), step.latest)
 	}
-	time.Sleep(time.Millisecond)
-	if b, _ := RoundOf(Round(first)); !b.After(a) {
-		t.Fatal(a, b)
-	}
+	low(n.Round(ctx, 55), 55)
+	low(n.Round(ctx, 70), 60)
+	low(n.Round(n.Round(ctx, 55), 0), 60)
+	low(NoRound(n.Round(ctx, 0)), 0)
 }
 
 func TestReadCacheMissCauses(t *testing.T) {
@@ -391,16 +443,17 @@ func TestReadCacheMissCauses(t *testing.T) {
 	}
 	why := func(want string) {
 		t.Helper()
-		mark, _ := RoundOf(c.ctx())
-		if _, got := c.n.cache.get(contract, state, key, mark); got != want {
+		low, _ := RoundOf(c.ctx())
+		if _, got := c.n.cache.get(contract, state, key, low, c.n.latest.Load()); got != want {
 			t.Fatal(want, got)
 		}
 	}
 	why("miss new")
 	c.read(t, 1)
 	why("hit")
-	c.round()
-	why("miss round")
+	c.later()
+	why("miss blocks")
+	why("miss new")
 	c.read(t, 2)
 	c.at.Add(int64(6 * time.Second))
 	why("miss age")
@@ -551,7 +604,10 @@ func TestReadCacheConcurrent(t *testing.T) {
 					c.setState(fmt.Sprint(next))
 				}
 				least := version.Load()
-				round := context.WithValue(ctx, roundKey{}, c.n.cache.now())
+				if i == 1 && k%2 == 0 {
+					c.blocks(1)
+				}
+				round := c.n.Round(ctx, 0)
 				v, err := c.n.Read(round, [32]byte{1}, contract, "getN", VLong(int64(k%3)))
 				if err != nil {
 					t.Error(err)

@@ -39,3 +39,9 @@ func CheckNames() (names []string, alarmOnly []bool) {
 	}
 	return names, alarmOnly
 }
+
+// ReadPause is the shared read of Token's pause.
+func ReadPause(r *PauseReads, ctx context.Context, token contracts.Token) error {
+	_, err := r.read(ctx, token, context.WithTimeout)
+	return err
+}

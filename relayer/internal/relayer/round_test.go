@@ -2,10 +2,8 @@ package relayer_test
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -13,51 +11,72 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
 
-type rounds struct {
+type roundTest struct{}
+
+// rounding is a chain that marks rounds as a node does, and keeps the heads it was given.
+type rounding struct {
+	credits.Chain
 	mu    sync.Mutex
-	marks []time.Time
+	heads []int64 // of the rounds, by their number
+	seen  []int   // the numbers of the rounds Token's pause was read in
 }
 
-func (r *rounds) take() (marks []time.Time) {
+func (r *rounding) Round(ctx context.Context, head int64) context.Context {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	marks, r.marks = r.marks, nil
-	return marks
+	r.heads = append(r.heads, head)
+	return context.WithValue(ctx, roundTest{}, len(r.heads)-1)
 }
 
 type roundToken struct {
 	contracts.Token
-	seen *rounds
+	of *rounding
 }
 
 func (t roundToken) Pause(ctx context.Context) (contracts.PauseState, error) {
-	mark, ok := credits.RoundOf(ctx)
 	// what is read outside a step (the restart checks) has no mark, and is not taken from the cache
-	if ok {
-		t.seen.mu.Lock()
-		t.seen.marks = append(t.seen.marks, mark)
-		t.seen.mu.Unlock()
+	if n, ok := ctx.Value(roundTest{}).(int); ok {
+		t.of.mu.Lock()
+		t.of.seen = append(t.of.seen, n)
+		t.of.mu.Unlock()
 	}
 	return t.Token.Pause(ctx)
 }
 
-// Every run of a step reads in a round of its own.
+func (r *rounding) take() (seen []int, heads []int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen, r.seen = r.seen, nil
+	return seen, append([]int64(nil), r.heads...)
+}
+
+// Every run of a step reads in a round of its own, marked with the head of the step's values.
 func TestEachRunOfAStepIsARound(t *testing.T) {
 	t.Parallel()
 	g := newRig(t, sim.Options{}, 1)
 	x := g.Nodes[0]
-	seen := &rounds{}
-	x.change = func(d *relayer.Deps) { d.GuardTen = d.Ten; d.GuardTen.Token = roundToken{d.Ten.Token, seen} }
+	rounds := &rounding{Chain: g.W.Chain()}
+	x.change = func(d *relayer.Deps) {
+		d.Chain, d.GuardTen = rounds, d.Ten
+		d.GuardTen.Token = roundToken{d.Ten.Token, rounds}
+	}
 	x.restart(t)
 	x.cycle(t)
-	first := seen.take()
-	time.Sleep(time.Millisecond)
+	first, _ := rounds.take()
+	g.W.AdvanceCreditsBlocks(3)
 	x.cycle(t)
-	second := seen.take()
+	second, heads := rounds.take()
 	if len(first) == 0 || len(second) == 0 {
 		t.Fatal(len(first), len(second))
 	}
-	if !slices.MinFunc(second, time.Time.Compare).After(slices.MaxFunc(first, time.Time.Compare)) {
-		t.Fatal("a mark is kept from a run to the next", first, second)
+	for _, n := range second {
+		if heads[n] <= 0 {
+			t.Fatal("no head", heads[n])
+		}
+		for _, m := range first {
+			if n == m {
+				t.Fatal("a round is kept from a run to the next", first, second)
+			}
+		}
 	}
 }

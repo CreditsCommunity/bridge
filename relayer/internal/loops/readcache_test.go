@@ -27,8 +27,40 @@ import (
 // now, and so is the answer of the getter it runs.
 type stateNode struct {
 	api.API
+	head func() int64
 	of   contracts.Common
 	runs atomic.Int64
+}
+
+func (s *stateNode) SyncStateGet(context.Context) (*api.SyncStateResult_, error) {
+	return syncedAt(s.head()), nil
+}
+
+func syncedAt(head int64) *api.SyncStateResult_ {
+	return &api.SyncStateResult_{Status: &general.APIResponse{}, LastBlock: head, CurrRound: head}
+}
+
+// headOf is the head of the world's chain.
+func headOf(c *wdCluster) func() int64 {
+	return func() int64 {
+		s, err := c.W.Chain().Sync(ctx)
+		if err != nil {
+			panic(err)
+		}
+		return s.LastBlock
+	}
+}
+
+// synced is a round of node for a step of head head, the node's head read first as a watch does.
+func synced(t *testing.T, node *credits.Node, head int64) context.Context {
+	t.Helper()
+	_, err := node.Sync(ctx)
+	must(t, err)
+	of := node.Round(ctx, head)
+	if _, ok := credits.RoundOf(of); !ok {
+		t.Fatal("no round")
+	}
+	return of
 }
 
 func (s *stateNode) text() (string, *general.APIResponse) {
@@ -123,14 +155,15 @@ func (b cachedBonds) Channels(ctx context.Context) (ends []contracts.ChannelEnd,
 	return ends, err
 }
 
-// round is one cycle of the watchdog of e, a confirmation depth after the one before, with reads of its own round as
-// the relayer marks each run of a step.
-func (c *wdCluster) round(t *testing.T, e *env) {
+// round is one cycle of the watchdog of e, a confirmation depth after the one before, its reads through node marked
+// as the relayer marks each run of a step.
+func (c *wdCluster) round(t *testing.T, e *env, node *credits.Node) {
 	t.Helper()
 	c.jump(t, 20*time.Second)
 	token := c.W.Address(cert.TargetToken)
 	e.L.Cfg.Contracts.Token = base58.Encode(token[:])
-	of := credits.Round(ctx)
+	must(t, e.L.Refresh(ctx))
+	of := synced(t, node, e.L.Health.Head)
 	must(t, e.L.Refresh(of))
 	must(t, loops.WatchdogStep(of, e.L))
 }
@@ -141,20 +174,21 @@ func TestFalseClaimBetweenRoundsSeenWithReadCache(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 3)
 	e := c.Envs[0]
-	stub := &stateNode{of: e.L.Ten.Bonds}
-	e.L.Ten.Bonds = cachedBonds{e.L.Ten.Bonds, serve(t, stub), c.W.Address(cert.TargetBonds)}
-	c.round(t, e)
-	c.round(t, e)
+	stub := &stateNode{of: e.L.Ten.Bonds, head: headOf(c)}
+	node := serve(t, stub)
+	e.L.Ten.Bonds = cachedBonds{e.L.Ten.Bonds, node, c.W.Address(cert.TargetBonds)}
+	c.round(t, e, node)
+	c.round(t, e, node)
 	e.healthyWatch(t)
 	runs := stub.runs.Load()
-	c.round(t, e)
+	c.round(t, e, node)
 	e.healthyWatch(t)
 	if runs == 0 || stub.runs.Load() == runs {
 		t.Fatal("a round takes what an earlier one read", runs, stub.runs.Load())
 	}
 	c.fabricated(t)
-	c.round(t, e)
-	c.round(t, e)
+	c.round(t, e, node)
+	c.round(t, e, node)
 	if !slices.Contains(checksOf(t, e), "fabricated-slash") || c.pauseKind() == 0 {
 		t.Fatalf("%v runs %d %d", e.L.Alarms, runs, stub.runs.Load())
 	}
@@ -166,11 +200,17 @@ type answering struct {
 	api.API
 	runs   atomic.Int64
 	answer func(n int64) string
+	head   func() int64
+	state  atomic.Int64
+}
+
+func (s *answering) SyncStateGet(context.Context) (*api.SyncStateResult_, error) {
+	return syncedAt(s.head()), nil
 }
 
 func (s *answering) SmartContractGet(context.Context, general.Address) (*api.SmartContractGetResult_, error) {
 	return &api.SmartContractGetResult_{Status: &general.APIResponse{},
-		SmartContract: &api.SmartContract{ObjectState: []byte("the state")}}, nil
+		SmartContract: &api.SmartContract{ObjectState: []byte(strconv.FormatInt(s.state.Load(), 10) + " state")}}, nil
 }
 
 func (s *answering) TransactionFlow(context.Context, *api.Transaction) (*api.TransactionFlowResult_, error) {
@@ -200,19 +240,20 @@ func TestOneWrongAnswerIsNotConfirmedByTheReadCache(t *testing.T) {
 	e := c.Envs[0]
 	real, err := e.L.Ten.Token.TotalSupply(ctx)
 	must(t, err)
-	stub := &answering{answer: func(n int64) string {
+	stub := &answering{head: headOf(c), answer: func(n int64) string {
 		if n == 1 {
 			return strconv.FormatInt(int64(real)+1_000_000_000_000, 10)
 		}
 		return strconv.FormatInt(int64(real), 10)
 	}}
-	e.L.Ten.Token = cachedSupply{e.L.Ten.Token, serve(t, stub)}
-	c.round(t, e)
+	node := serve(t, stub)
+	e.L.Ten.Token = cachedSupply{e.L.Ten.Token, node}
+	c.round(t, e, node)
 	if e.L.WatchdogOK || stub.runs.Load() != 1 {
 		t.Fatal("the wrong answer is no suspicion", e.L.Alarms, stub.runs.Load())
 	}
 	for range 2 {
-		c.round(t, e)
+		c.round(t, e, node)
 	}
 	if len(failures(e)) != 0 || !e.L.WatchdogOK || c.pauseKind() != 0 || c.vaultPaused(t) {
 		t.Fatalf("confirmed: %v ok %v runs %d pause %d", e.L.Alarms, e.L.WatchdogOK, stub.runs.Load(), c.pauseKind())
@@ -223,7 +264,9 @@ func TestOneWrongAnswerIsNotConfirmedByTheReadCache(t *testing.T) {
 // answer, kept and given again, would come again by itself.
 func TestOneOlderPauseIsNotConfirmedByTheReadCache(t *testing.T) {
 	t.Parallel()
-	stub := &answering{answer: func(n int64) string {
+	var head atomic.Int64
+	head.Store(100)
+	stub := &answering{head: head.Load, answer: func(n int64) string {
 		if n == 2 {
 			return "1" // the episode before the believed one
 		}
@@ -231,11 +274,10 @@ func TestOneOlderPauseIsNotConfirmedByTheReadCache(t *testing.T) {
 	}}
 	node := serve(t, stub)
 	history := &pauses{}
-	head := int64(100)
 	source := contracts.PauseSource{History: history,
 		Members: func(context.Context) ([][32]byte, error) { return [][32]byte{{5}}, nil },
-		Head:    func(context.Context) (int64, error) { return head, nil },
-		Now:     func(context.Context) (int64, error) { return head * 1000, nil },
+		Head:    func(context.Context) (int64, error) { return head.Load(), nil },
+		Now:     func(context.Context) (int64, error) { return head.Load() * 1000, nil },
 		Read: func(ctx context.Context) (contracts.PauseState, error) {
 			v, err := node.Read(ctx, [32]byte{1}, [32]byte{7}, "getPause")
 			if err != nil {
@@ -246,18 +288,43 @@ func TestOneOlderPauseIsNotConfirmedByTheReadCache(t *testing.T) {
 		}}
 	var watch contracts.PauseWatch
 	history.call(90)
-	if p, err := watch.State(credits.Round(ctx), source); err != nil || p.Nonce != 2 {
+	if p, err := watch.State(synced(t, node, head.Load()), source); err != nil || p.Nonce != 2 {
 		t.Fatal(p, err)
 	}
 	history.call(101) // calls for a read: answered with the episode before
-	head = 110
-	if p, err := watch.State(credits.Round(ctx), source); err == nil && p.Nonce != 2 {
+	head.Store(110)
+	stub.state.Add(1) // the state changed: the older answer is read and kept under it
+	if p, err := watch.State(synced(t, node, head.Load()), source); err == nil && p.Nonce != 2 {
 		t.Fatal("believed at once", p)
 	}
-	head = 130 // well over the blocks an older answer has to stand
-	if p, err := watch.State(credits.Round(ctx), source); err != nil || p.Nonce != 2 {
+	head.Store(130) // well over the blocks an older answer has to stand
+	if p, err := watch.State(synced(t, node, head.Load()), source); err != nil || p.Nonce != 2 {
 		t.Fatal("the older answer was given again and believed", p, err, stub.runs.Load())
 	}
+}
+
+// The read of Token's pause that several steps wait for outlives the step that started it and others join it: it is
+// of no round, so it takes nothing from the cache.
+func TestSharedPauseReadIsOfNoRound(t *testing.T) {
+	t.Parallel()
+	caller := synced(t, serve(t, &answering{head: func() int64 { return 9 }}), 0)
+	marked := true
+	reads := loops.NewPauseReads(ctx)
+	must(t, loops.ReadPause(reads, caller, markedPause{marked: &marked}))
+	reads.Wait()
+	if marked {
+		t.Fatal("the shared read is of its starter's round")
+	}
+}
+
+type markedPause struct {
+	contracts.Token
+	marked *bool
+}
+
+func (p markedPause) Pause(ctx context.Context) (contracts.PauseState, error) {
+	_, *p.marked = credits.RoundOf(ctx)
+	return contracts.PauseState{}, nil
 }
 
 // pauses is a history of pause calls of the member 5, the newest first.

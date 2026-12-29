@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
 // credits.read_cache is on unless the file says false.
@@ -17,3 +19,6 @@ func TestReadCacheSetting(t *testing.T) {
 		}
 	}
 }
+
+// An answer of the read cache reaches no round a confirmation depth after the one that first saw it.
+const _ = uint(minConfirmations - credits.ReadCacheBlocks - 1)

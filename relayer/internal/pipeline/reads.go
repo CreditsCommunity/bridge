@@ -11,6 +11,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
 // copySet is the copy of target that counts for e (copies.of), the target's copy read once for the step.
@@ -34,6 +35,17 @@ type keptDone struct {
 	single bool
 }
 
+// certDoneAnew is certDone read now, taking nothing from the step's earlier reads or from the node's read cache: it
+// confirms a record.
+func (p *Pipeline) certDoneAnew(ctx context.Context, c contracts.Common, k id,
+	t cert.Target) (contracts.CertDone, error) {
+	delete(p.reads, fmt.Sprintf(doneName, t, k.t, k.key))
+	return p.certDone(credits.NoRound(ctx), c, k, t)
+}
+
+// doneName names the step's kept getCertDone of a target, a type and a key.
+const doneName = "done %s %d %s"
+
 // certDone is getCertDone of k at target t, whose contract is c, read with the certificates of the same type and target
 // that are ahead in the queue. A page the node did not answer fails each of them; one that cannot be used for what is in
 // it leaves each to be read by itself.
@@ -43,7 +55,7 @@ func (p *Pipeline) certDone(ctx context.Context, c contracts.Common, k id, t cer
 		t != cert.TargetExchange, k.t == cert.BandDay && t == cert.TargetExchange:
 		return c.CertDone(ctx, k.t, k.key)
 	}
-	name := func(key string) string { return fmt.Sprintf("done %s %d %s", t, k.t, key) }
+	name := func(key string) string { return fmt.Sprintf(doneName, t, k.t, key) }
 	if r, ok := p.reads[name(k.key)]; ok && time.Since(r.at) < readyFresh {
 		d := r.v.(keptDone)
 		if d.single {

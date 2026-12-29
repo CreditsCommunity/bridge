@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"net"
 	"sync"
 	"time"
 
@@ -37,10 +36,10 @@ const (
 	// readCacheBackoff is how long the state of a contract is not asked after asking it failed.
 	readCacheBackoff = time.Minute
 	// readCacheMarker is how long the state is waited for after a getter: its answer is there already.
-	readCacheMarker = 2 * time.Second
-	readCacheEntries      = 4096
-	readCacheBytes        = 16 << 20 // of the keys and answers kept
-	readCacheAnswer       = 1 << 20  // a larger answer is not kept
+	readCacheMarker  = 2 * time.Second
+	readCacheEntries = 4096
+	readCacheBytes   = 16 << 20 // of the keys and answers kept
+	readCacheAnswer  = 1 << 20  // a larger answer is not kept
 )
 
 type roundKey struct{}
@@ -80,6 +79,7 @@ type readCache struct {
 	order     *list.List               // oldest first
 	bytes     int
 	contracts map[[32]byte]*keptContract
+	gen       uint64 // of the node's chain: drop begins the next
 }
 
 type keptContract struct {
@@ -152,6 +152,22 @@ func (c *readCache) remove(e *list.Element) {
 	c.bytes -= len(a.key) + len(a.value)
 }
 
+// drop forgets every answer, and those of the getters running now are not kept.
+func (c *readCache) drop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen++
+	for c.order.Len() > 0 {
+		c.remove(c.order.Front())
+	}
+}
+
+func (c *readCache) generation() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
 // get is the answer kept for a round of mark low, latest being the node's highest block now, why "hit"; else why says
 // what is missing: "miss new" (no answer under this state), "miss blocks" (ReadCacheBlocks passed since a round it was
 // given to, or this one began) or "miss age".
@@ -186,13 +202,17 @@ func (c *readCache) changed(contract [32]byte, state stateHash) {
 	c.seen(contract, state)
 }
 
-func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, ranAt time.Time, low int64) {
+func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, ranAt time.Time, low int64,
+	gen uint64) {
 	size := len(key) + len(value)
 	if len(value) > readCacheAnswer || size > readCacheBytes {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if gen != c.gen {
+		return
+	}
 	k := c.seen(contract, state)
 	if e := c.byKey[key]; e != nil {
 		c.remove(e)
@@ -267,15 +287,11 @@ func (n *Node) marker(ctx context.Context, contract [32]byte) (state stateHash, 
 	return sha256.Sum256(r.SmartContract.ObjectState), true, nil
 }
 
-// hung reports an error after which the node is not asked a second time: a timeout or the end of ctx.
-func hung(ctx context.Context, err error) bool {
-	var timeout net.Error
-	return ctx.Err() != nil || errors.As(err, &timeout) && timeout.Timeout()
-}
-
 // cachedRead is Read through the cache, for a round of mark low. The state is asked for every read, after it
 // began, so that who saw a block reads a state at least as new: an answer is kept only when the state was the same
-// before and after its getter. A failed marker leaves the contract's alone for readCacheBackoff.
+// before and after its getter. A marker that fails, or takes longer than readCacheMarker, leaves the contract's alone
+// for readCacheBackoff, and the getter runs without it. A round a confirmation depth behind the node asks no state:
+// it could be given nothing kept, and what it reads is not kept in place of what others can be given.
 func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, source, contract [32]byte,
 	method string, params []*general.Variant) (*general.Variant, error) {
 	began := time.Now()
@@ -286,16 +302,24 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 			n.cache.backOff(contract)
 		}
 	}
+	if n.latest.Load()-low >= ReadCacheBlocks {
+		v, err := run()
+		meter.Cache(contract, "miss behind", began)
+		return v, err
+	}
+	gen := n.cache.generation()
 	key, err := readKey(source, contract, method, params)
 	if err != nil || !n.cache.asks(contract) {
 		return run()
 	}
-	before, kept, err := n.marker(ctx, contract)
+	first, stopFirst := context.WithTimeout(ctx, readCacheMarker)
+	defer stopFirst()
+	before, kept, err := n.marker(first, contract)
 	if err != nil {
-		failed()
-		if hung(ctx, err) {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, err // the caller gave up
 		}
+		failed()
 		return run()
 	}
 	if !kept {
@@ -326,7 +350,7 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 		n.cache.changed(contract, after)
 	default:
 		if b, err := thriftBytes(v.Write); err == nil {
-			n.cache.put(contract, after, key, b, ranAt, low)
+			n.cache.put(contract, after, key, b, ranAt, low, gen)
 		}
 	}
 	return v, nil

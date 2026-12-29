@@ -3514,11 +3514,18 @@ lower or the step has no head: what the step dates, it dates at the mark or abov
 of the rounds it was given to, and is given only while the node's highest block is less than 5 above that mark and the
 asking round's. It is also given only under the same state, caller, method and parameters, and less than 5 s after its
 getter started; hits do not extend the 5 s. A read outside a step's run, the shared read of Token's pause, or one
-before the node's head was ever read does not use the cache.
+before the node's head was ever read does not use the cache. A round already 5 or more blocks behind the node's highest
+block asks no state and keeps nothing: it runs the getter. A node that answers a head below that highest block may have
+gone back to another chain: everything kept, and what is being read, is dropped. The highest block is not lowered, so
+the cache serves no round again until the node passes it. The reads that confirm what was recorded or refused (a relay
+read as done, a certificate seen refused for good, the one look back at a report after a replaced block) take nothing
+from the cache, nor from what the step read earlier for another purpose, and the depth they are compared with is taken
+before them.
 
 Errors are never kept, and an empty state marks nothing. The second state is waited for at most 2 s, after which the
-answer is given and not kept. Where the state cannot be had, the getter is run as before (a timeout before it fails
-the read), and the state of that contract is not asked for 60 s; this is not so when the reader itself gave up. The
+answer is given and not kept; so is the first, and then the getter is run without it. Where the state cannot be had,
+the getter is run as before, and the state of that contract is not asked for 60 s; when the reader itself gave up, the
+read fails and nothing is held back. The
 number and size of the answers kept are bounded. Only the relayer's reads from its own node's getters are kept: not
 balances, histories or blocks, nor anything read from a node somebody else named.
 

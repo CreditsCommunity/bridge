@@ -202,7 +202,7 @@ connection of the call in progress.
 **Read cache.** With `credits.read_cache` (default true) the running relayer's `Node.Read` keeps the answer of a plain
 getter and gives it again while the contract's state, asked with `SmartContractGet` for every read, stays the same
 (`internal/credits/readcache.go`; spec "Keeping what a free getter answered"): for at most 5 s from the start of the
-getter, and never to two rounds 5 blocks or more apart. A round is one run of a step, marked by the relayer with
+getter, and never to two rounds 5 blocks or more apart. The reads that confirm a relay or a report use no cache. A round is one run of a step, marked by the relayer with
 `Node.Round` and the head of the step's values; a read without a mark, or before the node's first `Sync`, does not use
 the cache. `ReadSigned`, sends, balances, histories, blocks and `DialStranger` nodes are not cached. A binary with the
 `faults` tag counts, in the meter's `cache` lines, the hits, the misses by cause, the reads during which the state

@@ -157,10 +157,24 @@ func (n *Node) Sync(ctx context.Context) (SyncInfo, error) {
 	if r.LastBlock < 0 || r.CurrRound < 0 {
 		return SyncInfo{}, badResponse("negative sync state")
 	}
-	for latest := n.latest.Load(); r.LastBlock > latest && !n.latest.CompareAndSwap(latest, r.LastBlock); {
-		latest = n.latest.Load()
-	}
+	n.saw(r.LastBlock)
 	return SyncInfo{LastBlock: r.LastBlock, CurrRound: r.CurrRound}, nil
+}
+
+// saw takes a head the node answered. A head below latest may be of another chain: every answer kept, and every one
+// being read, is dropped. latest is never lowered: two Sync under way may answer out of order, and a mark lowered by
+// the older one would give a later round what an earlier one read. After a real step back the rounds are behind
+// latest, and run their getters, until the node passes it again.
+func (n *Node) saw(head int64) {
+	for {
+		latest := n.latest.Load()
+		if head < latest && n.cache != nil {
+			n.cache.drop()
+		}
+		if head <= latest || n.latest.CompareAndSwap(latest, head) {
+			return
+		}
+	}
 }
 
 // Block reads block seq; ErrNotFound if the node does not have it.

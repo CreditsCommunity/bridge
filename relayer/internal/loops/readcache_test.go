@@ -373,10 +373,14 @@ func TestReportRecheckIsOfNoRound(t *testing.T) {
 		step()
 		e.W.AdvanceCreditsBlocks(1)
 	}
-	if len(seen) == 0 || !seen[len(seen)-1] {
+	// an hour later the report is found counted
+	c.advance(t, time.Hour)
+	e.refresh(t)
+	seen = nil
+	step()
+	if len(seen) == 0 || slices.Contains(seen, false) {
 		t.Fatal(seen)
 	}
-	e.refresh(t)
 	replaced := e.L.Health.Head
 	c.advance(t, time.Hour)
 	e.refresh(t)

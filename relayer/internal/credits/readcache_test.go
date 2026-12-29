@@ -88,7 +88,7 @@ func (c *cached) read(t *testing.T, want int64, params ...*general.Variant) {
 	t.Helper()
 	v, err := c.n.Read(c.ctx(), [32]byte{1}, contract, "getN", params...)
 	if err != nil || v.GetVLong() != want {
-		t.Fatalf("want %d, got %d %v", want, v.GetVLong(), err)
+		t.Fatalf("want %d, got %v %v", want, v, err)
 	}
 }
 
@@ -204,21 +204,26 @@ func (c *cached) hang(t *testing.T, from int64) *atomic.Int64 {
 	return asked
 }
 
+// A state that does not come ends at its own limit, the socket's or that of the request: the getter runs in its
+// place, and the next reads do not wait for it.
 func TestReadCacheMarkerTimeout(t *testing.T) {
-	c := newCached(t)
-	c.n.timeout = 200 * time.Millisecond
-	asked := c.hang(t, 1)
-	v, err := c.n.Read(c.ctx(), [32]byte{1}, contract, "getN")
-	if v != nil || !errors.Is(err, ErrUnreachable) || c.runs.Load() != 0 || asked.Load() != 1 {
-		t.Fatal(v, err, c.runs.Load(), asked.Load())
-	}
-	// the next reads do not wait for the marker again
-	c.read(t, 1)
-	c.at.Store(int64(59 * time.Second))
-	c.later()
-	c.read(t, 2)
-	if asked.Load() != 1 {
-		t.Fatal(asked.Load())
+	for name, socket := range map[string]time.Duration{"socket": 200 * time.Millisecond, "own limit": 20 * time.Second} {
+		t.Run(name, func(t *testing.T) {
+			c := newCached(t)
+			c.n.timeout = socket
+			asked := c.hang(t, 1)
+			began := time.Now()
+			c.read(t, 1)
+			if took, limit := time.Since(began), min(socket, readCacheMarker); took < limit || took > limit+3*time.Second {
+				t.Fatal("waited", took)
+			}
+			c.at.Store(int64(59 * time.Second))
+			c.later()
+			c.read(t, 2)
+			if asked.Load() != 1 {
+				t.Fatal(asked.Load())
+			}
+		})
 	}
 }
 
@@ -248,7 +253,7 @@ func TestReadCacheSecondMarkerHangs(t *testing.T) {
 	asked := c.hang(t, 2)
 	began := time.Now()
 	c.read(t, 1)
-	if took := time.Since(began); took < readCacheSecondMarker || took > readCacheSecondMarker+3*time.Second {
+	if took := time.Since(began); took < readCacheMarker || took > readCacheMarker+3*time.Second {
 		t.Fatal("waited", took)
 	}
 	c.read(t, 2) // not stored, and the marker is left alone
@@ -346,22 +351,33 @@ func TestReadCacheBlocksApart(t *testing.T) {
 
 // A round dates what it sees by the head of its step, which may be far behind the node: here an observation dated 100
 // while the node is at 108, and the round that confirms it at 110.
+// A step whose head is a confirmation depth behind the node runs its getters with no state asked, and keeps nothing.
 func TestReadCacheStepBehindTheNode(t *testing.T) {
 	c := newCached(t)
 	c.blocks(8)
 	c.round(100)
 	c.read(t, 1)
+	c.read(t, 2)
+	if n, _ := c.n.cache.size(); n != 0 || c.h.countCalls("SmartContractGet") != 0 {
+		t.Fatal(n, c.h.countCalls("SmartContractGet"))
+	}
 	c.blocks(2)
 	c.round(110)
-	c.read(t, 2)
+	c.read(t, 3)
 }
 
-// A step whose head is behind is not given what a round at the node's head ran, though the answer is recent.
+// A step whose head is behind is not given what a round at the node's head ran, though the answer is recent, and
+// leaves it to the others.
 func TestReadCacheAskingStepBehindTheNode(t *testing.T) {
 	c := newCached(t)
 	c.read(t, 1) // of a round at block 100
 	c.round(95)
 	c.read(t, 2)
+	if asked := c.h.countCalls("SmartContractGet"); asked != 2 {
+		t.Fatal(asked)
+	}
+	c.round(0)
+	c.read(t, 1)
 }
 
 func TestReadCacheHitLowersTheAnswer(t *testing.T) {
@@ -387,6 +403,47 @@ func TestReadCacheStateBackDuringTheGetter(t *testing.T) {
 	}
 	c.read(t, 1)
 	c.later()
+	c.read(t, 2)
+}
+
+// sync is a reading of the node's head that answers last.
+func (c *cached) sync(t *testing.T, last int64) {
+	t.Helper()
+	c.h.mu.Lock()
+	c.h.sync = &api.SyncStateResult_{Status: ok(), LastBlock: last, CurrRound: last}
+	c.h.mu.Unlock()
+	if _, err := c.n.Sync(ctx); err != nil {
+		t.Error(err)
+	}
+}
+
+// A node that answers a lower head than before may be on another chain: nothing kept or being read stays. latest is
+// not lowered.
+func TestReadCacheNodeWentBack(t *testing.T) {
+	c := newCached(t)
+	c.read(t, 1)
+	c.sync(t, 100)
+	c.read(t, 1)
+	c.sync(t, 99)
+	if n, b := c.n.cache.size(); n != 0 || b != 0 || c.n.latest.Load() != 100 {
+		t.Fatal(n, b, c.n.latest.Load())
+	}
+	c.read(t, 2)
+	c.read(t, 2)
+}
+
+func TestReadCacheNodeWentBackDuringTheGetter(t *testing.T) {
+	c := newCached(t)
+	c.h.onFlow = func(n int) {
+		if n == 1 {
+			c.sync(t, 99)
+		}
+	}
+	c.read(t, 1)
+	if n, _ := c.n.cache.size(); n != 0 {
+		t.Fatal("kept", n)
+	}
+	c.read(t, 2)
 	c.read(t, 2)
 }
 

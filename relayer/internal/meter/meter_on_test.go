@@ -38,7 +38,7 @@ func TestReportCountsReadsByStepAndByGetter(t *testing.T) {
 func TestReportCountsTheReadCache(t *testing.T) {
 	on = true
 	defer func() { on = false }()
-	for _, what := range []string{"marker", "marker", "hit", "miss new", "miss blocks", "miss age", "changed"} {
+	for _, what := range []string{"marker", "marker", "hit", "miss new", "miss blocks", "miss age", "miss behind", "changed"} {
 		Cache([32]byte{1}, what, time.Now().Add(-20*time.Millisecond))
 	}
 	var out bytes.Buffer

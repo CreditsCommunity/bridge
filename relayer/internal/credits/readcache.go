@@ -36,8 +36,8 @@ const (
 	readCacheAge = 5 * time.Second
 	// readCacheBackoff is how long the state of a contract is not asked after asking it failed.
 	readCacheBackoff = time.Minute
-	// readCacheSecondMarker is how long the state is waited for after a getter: its answer is there already.
-	readCacheSecondMarker = 2 * time.Second
+	// readCacheMarker is how long the state is waited for after a getter: its answer is there already.
+	readCacheMarker = 2 * time.Second
 	readCacheEntries      = 4096
 	readCacheBytes        = 16 << 20 // of the keys and answers kept
 	readCacheAnswer       = 1 << 20  // a larger answer is not kept
@@ -315,7 +315,7 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 		return nil, err
 	}
 	// the answer just read is given whatever the second marker says
-	second, stop := context.WithTimeout(ctx, readCacheSecondMarker)
+	second, stop := context.WithTimeout(ctx, readCacheMarker)
 	defer stop()
 	after, kept, err := n.marker(second, contract)
 	switch {

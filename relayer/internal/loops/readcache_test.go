@@ -341,3 +341,49 @@ func (p *pauses) ContractTxs(_ context.Context, _ [32]byte, offset, limit int64)
 	}
 	return p.rows[offset:min(offset+limit, int64(len(p.rows)))], nil
 }
+
+type markedAttest struct {
+	attestAPI
+	day  uint64
+	seen *[]bool // whether each getAttestation of day was of a round
+}
+
+func (a markedAttest) Attestation(ctx context.Context, kind string, period uint64, chunk int) (contracts.AttestationState, error) {
+	if period == a.day {
+		_, marked := credits.RoundOf(ctx)
+		*a.seen = append(*a.seen, marked)
+	}
+	return a.attestAPI.Attestation(ctx, kind, period, chunk)
+}
+
+// The one look back at a report after a replaced block takes nothing from the read cache.
+func TestReportRecheckIsOfNoRound(t *testing.T) {
+	c := attestCluster(t, 4)
+	c.atDayTime(t, 10*time.Minute)
+	e := c.Envs[0]
+	var seen []bool
+	e.L.Ten.Attest = markedAttest{e.L.Ten.Attest, c.today() - 1, &seen}
+	node := serve(t, &stateNode{head: func() int64 { return 100 }})
+	step := func() {
+		t.Helper()
+		must(t, e.L.ReportsStep(synced(t, node, 100)))
+	}
+	for range int(e.L.Cfg.Credits.Confirmations) + 10 {
+		e.refresh(t)
+		step()
+		e.W.AdvanceCreditsBlocks(1)
+	}
+	if len(seen) == 0 || !seen[len(seen)-1] {
+		t.Fatal(seen)
+	}
+	e.refresh(t)
+	replaced := e.L.Health.Head
+	c.advance(t, time.Hour)
+	e.refresh(t)
+	e.L.Health.LastUncertain = replaced
+	seen = nil
+	step()
+	if len(seen) == 0 || slices.Contains(seen, true) {
+		t.Fatal(seen)
+	}
+}

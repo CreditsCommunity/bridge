@@ -75,6 +75,8 @@ type node struct {
 	formerKey func([]cert.Target) bool
 	// wrapStore changes the store the pipeline uses.
 	wrapStore func(*store.Store) pipeline.Store
+	// onDepth is told that the pipeline took the depth.
+	onDepth func()
 	// decisions is what Gov shows (Deps.Decisions).
 	decisions func(context.Context) ([]cert.Fact, error)
 	// inFlight and turn are Deps.MaxInFlight and Deps.Turn (0: the turns are not waited for); wallet, when not nil, is Deps.Wallet.
@@ -148,9 +150,14 @@ func (n *node) build() {
 		Log: slog.New(slog.NewTextHandler(&n.logs, nil)),
 		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
-		MemberURLs:  func() map[common.Address]string { return n.urls },
-		Decisions:   n.decisions,
-		Depth:       func() pipeline.Depth { return rigDepth{n.r} },
+		MemberURLs: func() map[common.Address]string { return n.urls },
+		Decisions:  n.decisions,
+		Depth: func() pipeline.Depth {
+			if n.onDepth != nil {
+				n.onDepth()
+			}
+			return rigDepth{n.r}
+		},
 		Head:        n.r.head,
 		MaxInFlight: n.inFlight, Turn: n.turn, Wallet: n.wallet,
 		FormerKey: func(t []cert.Target) bool { return n.formerKey != nil && n.formerKey(t) },

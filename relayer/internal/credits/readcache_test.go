@@ -759,7 +759,7 @@ func TestReadCacheOneWrongAnswerBetween(t *testing.T) {
 }
 
 // Two runs under way at once do not confirm each other, though the state was A at both their markers, both ran while
-// it was B and far more than the gap passed meanwhile.
+// it was B, and far more than the gap passed before the first ended and again before the second did.
 func TestReadCacheOverlappingRuns(t *testing.T) {
 	c := newCached(t)
 	var running atomic.Int64
@@ -771,11 +771,10 @@ func TestReadCacheOverlappingRuns(t *testing.T) {
 		}
 		return value(VLong(7)) // of B
 	}
-	var wg sync.WaitGroup
+	done := make(chan struct{})
 	for range 2 {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer func() { done <- struct{}{} }()
 			v, err := c.n.Read(c.ctx(), [32]byte{1}, contract, "getN")
 			if err != nil || v.GetVLong() != 7 {
 				t.Error(v, err)
@@ -788,10 +787,12 @@ func TestReadCacheOverlappingRuns(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	c.blocks(100)
-	c.at.Add(int64(time.Minute))
-	close(release)
-	wg.Wait()
+	for range 2 {
+		c.blocks(100)
+		c.at.Add(int64(11 * time.Second)) // and within the 60 s of a confirmed answer
+		release <- struct{}{}
+		<-done
+	}
 	if c.confirmed(t) {
 		t.Fatal("confirmed")
 	}

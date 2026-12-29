@@ -35,9 +35,9 @@ type stub struct {
 
 	block chan struct{} // TransactionFlow waits on it, when not nil
 	// states answers SmartContractGet; it runs without the lock
-	states    func(c *connStub) *api.SmartContractGetResult_
-	count     *api.WalletTransactionsCountGetResult_
-	sync      *api.SyncStateResult_
+	states func(c *connStub) *api.SmartContractGetResult_
+	count  *api.WalletTransactionsCountGetResult_
+	sync   *api.SyncStateResult_
 	// syncs, when not nil, answers SyncStateGet instead of sync; it runs without the lock
 	syncs     func() *api.SyncStateResult_
 	pool      *api.PoolInfoGetResult_

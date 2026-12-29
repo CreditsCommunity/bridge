@@ -58,6 +58,9 @@ type History = credits.History
 // refuse what a pause forbids.)
 const rolledBackBlocks = 10
 
+// RolledBackBlocks is rolledBackBlocks for those that wait as long (the read cache's two runs).
+const RolledBackBlocks = rolledBackBlocks
+
 type PauseSource struct {
 	// Log takes the warning of a rolled-back reading; nil: slog.Default.
 	Log     *slog.Logger

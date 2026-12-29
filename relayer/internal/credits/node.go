@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -96,6 +97,8 @@ type Node struct {
 	stranger bool         // a node somebody else named (DialStranger)
 	cache    *readCache   // nil: every Read runs the getter
 	latest   atomic.Int64 // the highest block Sync has answered
+	syncMu   sync.Mutex   // held to raise latest, with raises
+	raises   uint64       // of latest
 }
 
 // Dial makes the client of the node at addr (host:port); it connects on first use.

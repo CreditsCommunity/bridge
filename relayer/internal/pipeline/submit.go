@@ -87,7 +87,8 @@ func (p *Pipeline) outcomeGone(ctx context.Context, c contracts.Common, k id, t 
 	return p.gone(ctx, k, t, rec, depth, true)
 }
 
-// clearGone is gone for a BondClear of an exit that is not the bond's any more, the copy having reached it: its relayer withdrew or bonded again, and exit nonces only grow, so Bonds would refuse it for ever.
+// clearGone is gone for a BondClear of an exit that is not the bond's any more, the copy having reached it: its relayer
+// withdrew or bonded again, and exit nonces only grow, so Bonds would refuse it for ever.
 func (p *Pipeline) clearGone(ctx context.Context, c contracts.Common, k id, t cert.Target,
 	rec store.RelayRec) (gone bool, err error) {
 	bonds, ok := c.(contracts.Bonds)

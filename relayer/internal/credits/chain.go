@@ -143,6 +143,7 @@ func (t ContractTx) Succeeded() bool {
 
 // Sync reads the node's synchronisation state.
 func (n *Node) Sync(ctx context.Context) (SyncInfo, error) {
+	since := n.raised()
 	var r *api.SyncStateResult_
 	err := n.query(ctx, func(c *api.APIClient) (err error) {
 		r, err = c.SyncStateGet(context.Background())
@@ -157,23 +158,30 @@ func (n *Node) Sync(ctx context.Context) (SyncInfo, error) {
 	if r.LastBlock < 0 || r.CurrRound < 0 {
 		return SyncInfo{}, badResponse("negative sync state")
 	}
-	n.saw(r.LastBlock)
+	n.saw(r.LastBlock, since)
 	return SyncInfo{LastBlock: r.LastBlock, CurrRound: r.CurrRound}, nil
 }
 
-// saw takes a head the node answered. A head below latest may be of another chain: every answer kept, and every one
-// being read, is dropped. latest is never lowered: two Sync under way may answer out of order, and a mark lowered by
-// the older one would give a later round what an earlier one read. After a real step back the rounds are behind
-// latest, and run their getters, until the node passes it again.
-func (n *Node) saw(head int64) {
-	for {
-		latest := n.latest.Load()
-		if head < latest && n.cache != nil {
-			n.cache.drop()
-		}
-		if head <= latest || n.latest.CompareAndSwap(latest, head) {
-			return
-		}
+// raised counts the times latest was raised.
+func (n *Node) raised() uint64 {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	return n.raises
+}
+
+// saw takes a head the node answered to a Sync that began when latest had been raised since times. A head below latest
+// may be of another chain: every answer kept, and every one being read, is dropped. Not when latest was raised after
+// that Sync began: two under way may answer out of order. latest is never lowered, so that no mark is lowered by an
+// older answer: after a real step back nothing is confirmed until the node passes it again.
+func (n *Node) saw(head int64, since uint64) {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	switch latest := n.latest.Load(); {
+	case head > latest:
+		n.latest.Store(head)
+		n.raises++
+	case head < latest && since == n.raises && n.cache != nil:
+		n.cache.drop()
 	}
 }
 

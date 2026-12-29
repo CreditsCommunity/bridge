@@ -300,7 +300,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 func ownNode(cfg config.Config) *credits.Node {
 	n := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
 	if cfg.Credits.ReadCache {
-		n.EnableReadCache()
+		n.EnableReadCache(max(cfg.Credits.Confirmations, contracts.RolledBackBlocks))
 	}
 	return n
 }

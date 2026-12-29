@@ -1,10 +1,12 @@
 package credits
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,18 +23,26 @@ import (
 // running a getter: it is the objectState of SmartContractGet, the one a getter is run on.
 //
 // The same state before and after a getter does not say what it ran on (a block removed in between), and an executor
-// may answer wrongly once. Checks that wait for depth must not be handed such an answer again by the cache, so one
-// getter run is never the answer in two rounds that are ReadCacheBlocks or more apart.
+// may answer wrongly once. Checks that wait for depth must not be handed such an answer again by the cache, so the
+// answer of one getter run (provisional) is never given to two rounds that are ReadCacheBlocks or more apart. It is
+// confirmed by a second run that began at least the gap of blocks and readCacheApart after the first one ended, and
+// answered the same: the two cannot have been under way at once, and a depth passed between them. A confirmed answer
+// is given to any round, for readCacheConfirmed. Both runs may be older than the wait it then serves.
 
-// ReadCacheBlocks is how far apart two rounds (Round) may not be and still be given the same answer: below a
-// confirmation depth and what an older pause state has to stand, so that a confirming round has a getter run of its
-// own.
+// ReadCacheBlocks is how far apart two rounds (Round) may not be and still be given the same provisional answer:
+// below a confirmation depth and what an older pause state has to stand, so that a confirming round has a getter run
+// of its own.
 const ReadCacheBlocks = 5
 
 const (
-	// readCacheAge is how long after its getter ran an answer is given again; hits do not extend it, so that a dead
-	// or wrong executor does not stay hidden longer.
+	// readCacheAge is how long after its getter started a provisional answer is given again; hits do not extend it,
+	// so that a dead or wrong executor does not stay hidden longer.
 	readCacheAge = 5 * time.Second
+	// readCacheApart is the least time of the process between the runs that confirm an answer, the node's head
+	// having perhaps jumped over blocks it was behind.
+	readCacheApart = 10 * time.Second
+	// readCacheConfirmed is how long a confirmed answer is given, from the start of the last run that confirmed it.
+	readCacheConfirmed = time.Minute
 	// readCacheBackoff is how long the state of a contract is not asked after asking it failed.
 	readCacheBackoff = time.Minute
 	// readCacheMarker is how long the state is waited for after a getter: its answer is there already.
@@ -73,6 +83,7 @@ type stateHash = [sha256.Size]byte
 // safe for concurrent use and never held over a call to the node.
 type readCache struct {
 	now func() time.Time
+	gap int64 // the blocks between the runs that confirm an answer
 
 	mu        sync.Mutex
 	byKey     map[string]*list.Element // of *keptAnswer
@@ -92,21 +103,43 @@ type keptAnswer struct {
 	contract [32]byte
 	key      string
 	value    []byte // the Variant, encoded: every caller gets a decode of its own
-	ranAt    time.Time
-	low      int64 // the lowest mark of the rounds it was given to
+	// of a provisional answer: the start of the last run, and the lowest mark of the rounds it was given to
+	ranAt time.Time
+	low   int64
+	// first is the end of the first run that answered value; confirmed is the start of the last run that confirmed
+	// it, zero while it is provisional
+	first     stamp
+	confirmed time.Time
 }
 
-func newReadCache() *readCache {
-	return &readCache{now: time.Now, byKey: map[string]*list.Element{}, order: list.New(),
+// stamp is when a getter run began or ended: the node's highest block and the process's clock.
+type stamp struct {
+	block int64
+	at    time.Time
+}
+
+func (n *Node) stamp() stamp { return stamp{n.latest.Load(), n.cache.now()} }
+
+func newReadCache(gap int64) *readCache {
+	return &readCache{now: time.Now, gap: gap, byKey: map[string]*list.Element{}, order: list.New(),
 		contracts: map[[32]byte]*keptContract{}}
 }
 
-// EnableReadCache has Read keep the answers of getters while the state of their contract is the same. It is called
-// before the node is used; on a node of DialStranger it does nothing.
-func (n *Node) EnableReadCache() {
+// EnableReadCache has Read keep the answers of getters while the state of their contract is the same; gap is the
+// blocks between the two runs that confirm one, at least the depth a record is waited for. It is called before the
+// node is used; on a node of DialStranger it does nothing.
+func (n *Node) EnableReadCache(gap int64) {
 	if !n.stranger {
-		n.cache = newReadCache()
+		n.cache = newReadCache(gap)
 	}
+}
+
+// ReadCacheGap is the gap of EnableReadCache, 0 without a cache.
+func (n *Node) ReadCacheGap() int64 {
+	if n.cache == nil {
+		return 0
+	}
+	return n.cache.gap
 }
 
 // CachesReads reports whether EnableReadCache took effect.
@@ -168,9 +201,10 @@ func (c *readCache) generation() uint64 {
 	return c.gen
 }
 
-// get is the answer kept for a round of mark low, latest being the node's highest block now, why "hit"; else why says
-// what is missing: "miss new" (no answer under this state), "miss blocks" (ReadCacheBlocks passed since a round it was
-// given to, or this one began) or "miss age".
+// get is the answer kept for a round of mark low, latest being the node's highest block now, why "hit confirmed" or
+// "hit provisional"; else value is nil and why says what is missing: "miss new" (no answer under this state), "miss
+// behind" (a provisional one, this round ReadCacheBlocks behind), "miss blocks" (that many passed since a round it
+// was given to) or "miss age". What is not given stays, for a later run to confirm.
 func (c *readCache) get(contract [32]byte, state stateHash, key string, low, latest int64) (value []byte, why string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -180,19 +214,19 @@ func (c *readCache) get(contract [32]byte, state stateHash, key string, low, lat
 		return nil, "miss new"
 	}
 	a := e.Value.(*keptAnswer)
-	old := c.now().Sub(a.ranAt) >= readCacheAge
-	// neither passes: no later round is given it
-	if old || latest-a.low >= ReadCacheBlocks {
-		c.remove(e)
-	}
+	now := c.now()
 	switch {
-	case latest-min(a.low, low) >= ReadCacheBlocks:
+	case !a.confirmed.IsZero() && now.Sub(a.confirmed) < readCacheConfirmed:
+		return a.value, "hit confirmed"
+	case latest-low >= ReadCacheBlocks:
+		return nil, "miss behind"
+	case latest-a.low >= ReadCacheBlocks:
 		return nil, "miss blocks"
-	case old:
+	case now.Sub(a.ranAt) >= readCacheAge:
 		return nil, "miss age"
 	}
 	a.low = min(a.low, low)
-	return a.value, "hit"
+	return a.value, "hit provisional"
 }
 
 // changed drops what was kept of the contract under a state other than state.
@@ -202,12 +236,12 @@ func (c *readCache) changed(contract [32]byte, state stateHash) {
 	c.seen(contract, state)
 }
 
-func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, ranAt time.Time, low int64,
+// put notes a getter run of a round of mark low that answered value, the state being the same before and after it. An
+// equal answer kept is renewed, and confirmed if the run is far enough from its first one; another one is replaced.
+// Nothing is noted of a run under way across a drop.
+func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, begin, end stamp, low int64,
 	gen uint64) {
 	size := len(key) + len(value)
-	if len(value) > readCacheAnswer || size > readCacheBytes {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if gen != c.gen {
@@ -215,12 +249,26 @@ func (c *readCache) put(contract [32]byte, state stateHash, key string, value []
 	}
 	k := c.seen(contract, state)
 	if e := c.byKey[key]; e != nil {
+		a := e.Value.(*keptAnswer)
+		if bytes.Equal(a.value, value) {
+			if begin.block-a.first.block >= c.gap && begin.at.Sub(a.first.at) >= readCacheApart &&
+				begin.at.After(a.confirmed) {
+				a.confirmed = begin.at
+			}
+			a.ranAt, a.low = begin.at, low
+			c.order.MoveToBack(e)
+			return
+		}
 		c.remove(e)
+	}
+	if len(value) > readCacheAnswer || size > readCacheBytes {
+		return
 	}
 	for c.order.Len() >= readCacheEntries || c.bytes+size > readCacheBytes {
 		c.remove(c.order.Front())
 	}
-	c.byKey[key] = c.order.PushBack(&keptAnswer{contract: contract, key: key, value: value, ranAt: ranAt, low: low})
+	c.byKey[key] = c.order.PushBack(&keptAnswer{contract: contract, key: key, value: value, ranAt: begin.at, low: low,
+		first: end})
 	k.keys[key] = struct{}{}
 	c.bytes += size
 }
@@ -290,8 +338,8 @@ func (n *Node) marker(ctx context.Context, contract [32]byte) (state stateHash, 
 // cachedRead is Read through the cache, for a round of mark low. The state is asked for every read, after it
 // began, so that who saw a block reads a state at least as new: an answer is kept only when the state was the same
 // before and after its getter. A marker that fails, or takes longer than readCacheMarker, leaves the contract's alone
-// for readCacheBackoff, and the getter runs without it. A round a confirmation depth behind the node asks no state:
-// it could be given nothing kept, and what it reads is not kept in place of what others can be given.
+// for readCacheBackoff, and the getter runs without it. A round behind the node asks the state like any: it may be
+// given a confirmed answer, and its run is noted.
 func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, source, contract [32]byte,
 	method string, params []*general.Variant) (*general.Variant, error) {
 	began := time.Now()
@@ -302,16 +350,12 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 			n.cache.backOff(contract)
 		}
 	}
-	if n.latest.Load()-low >= ReadCacheBlocks {
-		v, err := run()
-		meter.Cache(contract, "miss behind", began)
-		return v, err
-	}
 	gen := n.cache.generation()
 	key, err := readKey(source, contract, method, params)
 	if err != nil || !n.cache.asks(contract) {
 		return run()
 	}
+	begin := n.stamp()
 	first, stopFirst := context.WithTimeout(ctx, readCacheMarker)
 	defer stopFirst()
 	before, kept, err := n.marker(first, contract)
@@ -326,13 +370,12 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 		return run()
 	}
 	b, why := n.cache.get(contract, before, key, low, n.latest.Load())
-	if why == "hit" {
+	if strings.HasPrefix(why, "hit") {
 		if v, err := decodeVariant(b); err == nil {
 			meter.Cache(contract, why, began)
 			return v, nil
 		}
 	}
-	ranAt := n.cache.now()
 	v, err := run()
 	meter.Cache(contract, why, began)
 	if err != nil {
@@ -342,6 +385,7 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 	second, stop := context.WithTimeout(ctx, readCacheMarker)
 	defer stop()
 	after, kept, err := n.marker(second, contract)
+	end := n.stamp()
 	switch {
 	case err != nil:
 		failed()
@@ -350,7 +394,7 @@ func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, s
 		n.cache.changed(contract, after)
 	default:
 		if b, err := thriftBytes(v.Write); err == nil {
-			n.cache.put(contract, after, key, b, ranAt, low, gen)
+			n.cache.put(contract, after, key, b, begin, end, low, gen)
 		}
 	}
 	return v, nil

@@ -1,7 +1,7 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.33 (2026-12-29, relayer only: a free getter is run again only when the state of its
-contract changed, §7.10); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
+Status: draft, revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
+state of its contract is the same, §7.10); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
 defaults are 1 donor and a largest share of 100 %, D18); revision 9.31 (2026-12-28, relayer only: no depositor is turned away from the delivery queue, §7.6); revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
 time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
 §7.6; revision 9.28, 2026-12-27, relayer only: a paid read that fails does not give its subject up for the day,
@@ -76,7 +76,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, at most 5 s after the getter started and never to two runs of steps 5 blocks or more apart (`credits.read_cache`, on by default), so that a check that waits a confirmation depth always reads anew. No contract, certificate or condition to sign changes |
+| 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
 | 9.30 | 2026-12-28 | Approved by the owner, 2026-12-28. Exchange **`getMarket`**, **`getCreditWindow`** and Token **`getPause`** no longer read the block time: they take the time of the contract's last recorded call, so all three are free getters on a real node. Answer formats unchanged; every other getter and every state-changing method keep the block time. `vwap7` is that of the 7 days before the day of the last recorded call; `getCreditWindow`'s room is the real one or less (hours since that call are not rolled out); `getPause` can still say `kind` 2 after `fullUntil` when no call came since, so the reader compares `fullUntil` with the time of the node's last block (§5.7.3, §5.10). New: Exchange **`getAsksFrom(from, count)`**, a page of the order book from index `from` in `getAsks`' order and format, at most 100 lines (§5.7.3). The relayer believes a plain `getPause` only when it is no older than what it already knows (§5.10) |
@@ -3504,30 +3504,41 @@ getter is a function of the state of its contract, the caller, the method and th
 read no balance and call no other contract, and the getters of the block time are signed calls, which are never kept.
 The node tells a contract's state without running a getter (`objectState` of `SmartContractGet`), and a relayer asks it
 for every read, after that read began, never taking one asked earlier: whoever saw a block reads a state at least as
-new. When no kept answer may be given, the getter is run and the state asked once more, and the answer is kept only if
-both states are the same. That does not exclude a state that changed and came back while the getter ran (a removed
-block), nor an executor that answered wrongly once, and a check that waits for depth must not be given such an
-answer a second time by the relayer itself. So **one getter run is never the answer in two rounds that are 5 or more blocks apart**, a round being
-one run of a step: below the confirmation depth (at least 10) and the 10 blocks an older pause state has to stand. A
-round has a mark, the head of the values its step starts with, or the node's highest block read by then if that is
-lower or the step has no head: what the step dates, it dates at the mark or above. A kept answer keeps the lowest mark
-of the rounds it was given to, and is given only while the node's highest block is less than 5 above that mark and the
-asking round's. It is also given only under the same state, caller, method and parameters, and less than 5 s after its
-getter started; hits do not extend the 5 s. A read outside a step's run, the shared read of Token's pause, or one
-before the node's head was ever read does not use the cache. A round already 5 or more blocks behind the node's highest
-block asks no state and keeps nothing: it runs the getter. A node that answers a head below that highest block may have
-gone back to another chain: everything kept, and what is being read, is dropped. The highest block is not lowered, so
-the cache serves no round again until the node passes it. The reads that confirm what was recorded or refused (a relay
-read as done, a certificate seen refused for good, the one look back at a report after a replaced block) take nothing
-from the cache, nor from what the step read earlier for another purpose, and the depth they are compared with is taken
-before them.
+new. A getter run counts only if the state asked before it and after it is the same. That does not exclude a state that
+changed and came back while the getter ran (a removed block), nor an executor that answered wrongly once, so one run is
+not enough to serve a wait for depth: **an answer is given to any run of a step only when two independent runs agree on
+it**.
+
+- **A round** is one run of a step. Its mark is the head of the values its step starts with, or the node's highest block
+  read by then if that is lower or the step has no head: what the step dates, it dates at the mark or above.
+- **Provisional.** An answer with one run is given only under the same state, caller, method and parameters, while the
+  node's highest block is less than 5 above the lowest mark of the rounds it was given to and above the asking round's,
+  and less than 5 s after its getter started; hits do not extend the 5 s.
+- **Confirmed.** A later run with a byte-equal answer that **begins** at least the gap of blocks, the larger of
+  `credits.confirmations` and the 10 blocks an older pause state has to stand, and at least 10 s of the process's clock
+  after the first run **ended** confirms it. Two runs under way at once therefore never confirm each other. A confirmed
+  answer is given to any marked round, also one behind the node, for 60 s from the start of the last run that confirmed
+  it; a later equal run renews the 60 s, a hit does not.
+- An equal run that comes too early renews the provisional 5 s and 5 blocks and leaves the first run's end. A different
+  answer replaces what was kept, and is provisional. A changed state drops everything kept of the contract.
+
+**The limit of this rule.** A wait for depth is backed by two runs at least the gap apart that agree under the same
+state, but both may be older than the wait: an executor that is wrong for a full depth can act for up to 60 s longer
+than it would with direct reads.
+
+A node that answers a head below the highest one read may have gone back to another chain: everything kept, and what is
+being read, is dropped. This is not so for a reading that began before the highest block was last raised, as two under
+way may answer out of order. The highest block is never lowered, so after a step back nothing is confirmed until the
+node passes it again. The reads that confirm what was recorded or refused (a relay read as done, a certificate seen
+refused for good, the one look back at a report after a replaced block) take nothing from the cache, nor from what the
+step read earlier for another purpose, and the depth they are compared with is taken before them. A read outside a
+step's run, the shared read of Token's pause, or one before the node's head was ever read does not use the cache.
 
 Errors are never kept, and an empty state marks nothing. The second state is waited for at most 2 s, after which the
-answer is given and not kept; so is the first, and then the getter is run without it. Where the state cannot be had,
+answer is given and not counted; so is the first, and then the getter is run without it. Where the state cannot be had,
 the getter is run as before, and the state of that contract is not asked for 60 s; when the reader itself gave up, the
-read fails and nothing is held back. The
-number and size of the answers kept are bounded. Only the relayer's reads from its own node's getters are kept: not
-balances, histories or blocks, nor anything read from a node somebody else named.
+read fails and nothing is held back. The number and size of the answers kept are bounded. Only the relayer's reads from
+its own node's getters are kept: not balances, histories or blocks, nor anything read from a node somebody else named.
 
 **Deadlines the contracts enforce** (revision 9.9, [§5.4](#54-certificates)). A `Decision` is delivered within 14 days of
 its `executedAt`: for a subject its target has not seen, an older one is `done` and is not applied, and one dated more

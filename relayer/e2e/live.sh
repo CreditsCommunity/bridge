@@ -60,6 +60,7 @@ start() {
   [ -f "$CREDITS_NODE/ci/testnet/run.sh" ] || die "$CREDITS_NODE holds no ci/testnet/run.sh"
   [ -f "$CREDITS_NODE/third-party/thrift-interface-definitions/api.thrift" ] ||
     die "$CREDITS_NODE: third-party/thrift-interface-definitions is not checked out"
+  [ -f "$CREDITS_NODE/samples/contracts/Counter.java" ] || die "$CREDITS_NODE holds no samples/contracts"
   [ -f "$NODE_BIN.sha256" ] || die "$NODE_BIN.sha256 is not there"
   echo "$(cut -d' ' -f1 "$NODE_BIN.sha256")  $NODE_BIN" | sha256sum -c --quiet - || die "$NODE_BIN is not the build of its sha256"
   # only a test build reads the key that gets the genesis funds
@@ -97,9 +98,10 @@ PY
   # the node has no setting for the address of its APIs: it and its executors are bound on loopback by this
   cc -shared -fPIC -O2 -Wall -o "$dir/loopback.so" "$repo/relayer/e2e/loopback.c" -ldl
   # run.sh runs from a copy, with our hook in the place of its tokens.py: the checkout stays as it is
-  mkdir -p "$dir/node/third-party" "$dir/node/build/client"
+  mkdir -p "$dir/node/third-party" "$dir/node/build/client" "$dir/node/samples"
   cp -a "$CREDITS_NODE/ci" "$CREDITS_NODE/packaging" "$dir/node/"
   cp -a "$CREDITS_NODE/third-party/thrift-interface-definitions" "$dir/node/third-party/"
+  cp -a "$CREDITS_NODE/samples/contracts" "$dir/node/samples/" # run.sh's contract scripts read them
   [ -f "$dir/node/ci/testnet/node_tokens.py" ] || cp "$dir/node/ci/testnet/tokens.py" "$dir/node/ci/testnet/node_tokens.py"
   cp "$repo/relayer/e2e/credits_hook.py" "$dir/node/ci/testnet/tokens.py"
   cp "$NODE_BIN" "$dir/node/build/client/node"
@@ -133,7 +135,7 @@ PY
     kill -0 "$pid" 2>/dev/null || break
     sleep 5
   done
-  tail -40 "$dir/run.log" "$dir/net/tokens.log" >&2 || true
+  tail -n 40 "$dir/run.log" "$dir/net/tokens.log" >&2 || true
   live stop || true
   die "the network did not become ready"
 }

@@ -96,6 +96,8 @@ type CreditsCfg struct {
 	MaxInFlight int `toml:"max_in_flight"`
 	// SubmitTurn is how long each relayer waits for the one before it to send a certificate to Credits.
 	SubmitTurn Duration `toml:"submit_turn"`
+	// ReadCache has a getter run again only when the state of its contract changed, or a minute after it ran.
+	ReadCache bool `toml:"read_cache"`
 }
 
 // ContractsCfg holds the contract keys in base58. The last eight are empty
@@ -190,7 +192,7 @@ func defaults() Config {
 	d := func(v time.Duration) Duration { return Duration{v} }
 	return Config{
 		Credits: CreditsCfg{MaxFeeCS: "0.1", Confirmations: minConfirmations, MinBalanceCS: "20", MaxInFlight: 8,
-			SubmitTurn: d(15 * time.Second)},
+			SubmitTurn: d(15 * time.Second), ReadCache: true},
 		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "2", QueuePayments: true,
 			QueueMinUSDC: "0.1"},
 		Relayer: RelayerCfg{

@@ -16,6 +16,8 @@ max_in_flight = 8
 submit_turn = "15s"
 # Depth at which a Credits record is signed (at least 10).
 confirmations = 10
+# A getter is run again only when the state of its contract changed, or a minute after it ran.
+read_cache = true
 # Alarm when the node wallet holds less CS than this.
 min_balance_cs = "20"
 

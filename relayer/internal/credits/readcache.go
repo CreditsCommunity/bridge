@@ -1,0 +1,277 @@
+package credits
+
+import (
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/apache/thrift/lib/go/thrift"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/meter"
+)
+
+// A plain getter is a function of the state of its contract, the caller, the method and the parameters: the bridge's
+// contracts read no balance and call no other contract, and the getters of the block time are paid calls (ReadSigned).
+// So Read keeps an answer and gives it again while the contract's state is the same. The node tells the state without
+// running a getter: it is the objectState of SmartContractGet, the one a getter is run on.
+
+const (
+	// readCacheAge is how long after its getter ran an answer is given again; hits do not extend it, so that a dead
+	// or wrong executor does not stay hidden longer.
+	readCacheAge = time.Minute
+	// readCacheBackoff is how long the state of a contract is not asked after asking it failed.
+	readCacheBackoff = time.Minute
+	readCacheEntries = 4096
+	readCacheBytes   = 16 << 20 // of the keys and answers kept
+	readCacheAnswer  = 1 << 20  // a larger answer is not kept
+)
+
+type stateHash = [sha256.Size]byte
+
+// readCache is the answers kept, at most readCacheEntries of at most readCacheBytes, the oldest evicted first. It is
+// safe for concurrent use and never held over a call to the node.
+type readCache struct {
+	now func() time.Time
+
+	mu        sync.Mutex
+	byKey     map[string]*list.Element // of *keptAnswer
+	order     *list.List               // oldest first
+	bytes     int
+	contracts map[[32]byte]*keptContract
+}
+
+type keptContract struct {
+	state         stateHash // that of the answers kept
+	keys          map[string]struct{}
+	noMarkerUntil time.Time
+}
+
+type keptAnswer struct {
+	contract [32]byte
+	key      string
+	value    []byte // the Variant, encoded: every caller gets a decode of its own
+	ranAt    time.Time
+}
+
+func newReadCache() *readCache {
+	return &readCache{now: time.Now, byKey: map[string]*list.Element{}, order: list.New(),
+		contracts: map[[32]byte]*keptContract{}}
+}
+
+// EnableReadCache has Read keep the answers of getters while the state of their contract is the same. It is called
+// before the node is used; on a node of DialStranger it does nothing.
+func (n *Node) EnableReadCache() {
+	if !n.stranger {
+		n.cache = newReadCache()
+	}
+}
+
+// CachesReads reports whether EnableReadCache took effect.
+func (n *Node) CachesReads() bool { return n.cache != nil }
+
+func (c *readCache) contract(contract [32]byte) *keptContract {
+	k := c.contracts[contract]
+	if k == nil {
+		k = &keptContract{keys: map[string]struct{}{}}
+		c.contracts[contract] = k
+	}
+	return k
+}
+
+func (c *readCache) asks(contract [32]byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.now().Before(c.contract(contract).noMarkerUntil)
+}
+
+func (c *readCache) backOff(contract [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.contract(contract).noMarkerUntil = c.now().Add(readCacheBackoff)
+}
+
+// seen drops every answer of the contract kept under another state; the caller holds mu.
+func (c *readCache) seen(contract [32]byte, state stateHash) *keptContract {
+	k := c.contract(contract)
+	if k.state != state {
+		for key := range k.keys {
+			c.remove(c.byKey[key])
+		}
+		k.state = state
+	}
+	return k
+}
+
+func (c *readCache) remove(e *list.Element) {
+	a := c.order.Remove(e).(*keptAnswer)
+	delete(c.byKey, a.key)
+	delete(c.contracts[a.contract].keys, a.key)
+	c.bytes -= len(a.key) + len(a.value)
+}
+
+func (c *readCache) get(contract [32]byte, state stateHash, key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seen(contract, state)
+	e := c.byKey[key]
+	if e == nil {
+		return nil, false
+	}
+	a := e.Value.(*keptAnswer)
+	if c.now().Sub(a.ranAt) > readCacheAge {
+		c.remove(e)
+		return nil, false
+	}
+	return a.value, true
+}
+
+// changed drops what was kept of the contract under a state other than state.
+func (c *readCache) changed(contract [32]byte, state stateHash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seen(contract, state)
+}
+
+func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, ranAt time.Time) {
+	size := len(key) + len(value)
+	if len(value) > readCacheAnswer || size > readCacheBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := c.seen(contract, state)
+	if e := c.byKey[key]; e != nil {
+		c.remove(e)
+	}
+	for c.order.Len() >= readCacheEntries || c.bytes+size > readCacheBytes {
+		c.remove(c.order.Front())
+	}
+	c.byKey[key] = c.order.PushBack(&keptAnswer{contract: contract, key: key, value: value, ranAt: ranAt})
+	k.keys[key] = struct{}{}
+	c.bytes += size
+}
+
+func (c *readCache) size() (entries, bytes int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.order.Len(), c.bytes
+}
+
+// thriftBytes is what write writes, in Thrift's binary protocol.
+func thriftBytes(write func(context.Context, thrift.TProtocol) error) ([]byte, error) {
+	buf := thrift.NewTMemoryBuffer()
+	if err := write(context.Background(), thrift.NewTBinaryProtocolConf(buf, nil)); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// readKey names a getter and what it is asked: every part is written with its type and length.
+func readKey(source, contract [32]byte, method string, params []*general.Variant) (string, error) {
+	b, err := thriftBytes(func(ctx context.Context, p thrift.TProtocol) error {
+		if err := errors.Join(p.WriteBinary(ctx, contract[:]), p.WriteBinary(ctx, source[:]),
+			p.WriteString(ctx, method), p.WriteI32(ctx, int32(len(params)))); err != nil {
+			return err
+		}
+		for _, v := range params {
+			if err := v.Write(ctx, p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return string(b), err
+}
+
+func decodeVariant(b []byte) (*general.Variant, error) {
+	buf := thrift.NewTMemoryBuffer()
+	buf.Write(b)
+	v := general.NewVariant()
+	if err := v.Read(context.Background(), thrift.NewTBinaryProtocolConf(buf, nil)); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// marker is the hash of the contract's state, asked now; kept is false for an empty state, which marks nothing.
+func (n *Node) marker(ctx context.Context, contract [32]byte) (state stateHash, kept bool, err error) {
+	defer meter.Cache(contract, "marker", time.Now())
+	var r *api.SmartContractGetResult_
+	err = n.query(ctx, func(c *api.APIClient) (err error) {
+		r, err = c.SmartContractGet(context.Background(), contract[:])
+		return err
+	})
+	if err == nil {
+		err = checkStatus(r.Status)
+	}
+	if err == nil && r.SmartContract == nil {
+		err = badResponse("no contract")
+	}
+	if err != nil || len(r.SmartContract.ObjectState) == 0 {
+		return stateHash{}, false, err
+	}
+	return sha256.Sum256(r.SmartContract.ObjectState), true, nil
+}
+
+// hung reports an error after which the node is not asked a second time: a timeout or the end of ctx.
+func hung(ctx context.Context, err error) bool {
+	var timeout net.Error
+	return ctx.Err() != nil || errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// cachedRead is Read through the cache. The state is asked for every read, after it began, so that who saw a block
+// reads a state at least as new: an answer is kept only when the state was the same before and after its getter.
+func (n *Node) cachedRead(ctx context.Context, tx *api.Transaction, source, contract [32]byte, method string,
+	params []*general.Variant) (*general.Variant, error) {
+	began := time.Now()
+	run := func() (*general.Variant, error) { return n.runGetter(ctx, tx, contract, method) }
+	key, err := readKey(source, contract, method, params)
+	if err != nil || !n.cache.asks(contract) {
+		return run()
+	}
+	before, kept, err := n.marker(ctx, contract)
+	if err != nil {
+		if hung(ctx, err) {
+			return nil, err
+		}
+		n.cache.backOff(contract)
+		return run()
+	}
+	if !kept {
+		return run()
+	}
+	if b, ok := n.cache.get(contract, before, key); ok {
+		if v, err := decodeVariant(b); err == nil {
+			meter.Cache(contract, "hit", began)
+			return v, nil
+		}
+	}
+	ranAt := n.cache.now()
+	v, err := run()
+	meter.Cache(contract, "miss", began)
+	if err != nil {
+		return nil, err
+	}
+	// the answer just read is given whatever the second marker says
+	after, kept, err := n.marker(ctx, contract)
+	switch {
+	case err != nil:
+		if !hung(ctx, err) {
+			n.cache.backOff(contract)
+		}
+	case !kept || after != before:
+		meter.Cache(contract, "changed", began)
+		n.cache.changed(contract, after)
+	default:
+		if b, err := thriftBytes(v.Write); err == nil {
+			n.cache.put(contract, after, key, b, ranAt)
+		}
+	}
+	return v, nil
+}

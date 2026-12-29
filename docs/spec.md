@@ -1,6 +1,7 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
+Status: draft, revision 9.33 (2026-12-29, relayer only: a free getter is run again only when the state of its
+contract changed, §7.4); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
 defaults are 1 donor and a largest share of 100 %, D18); revision 9.31 (2026-12-28, relayer only: no depositor is turned away from the delivery queue, §7.6); revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
 time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
 §7.6; revision 9.28, 2026-12-27, relayer only: a paid read that fails does not give its subject up for the day,
@@ -75,6 +76,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.33 | 2026-12-29 | Relayer only. A relayer keeps the answer of a free getter while the state of its contract is the same, at most a minute after the getter ran (`credits.read_cache`, on by default). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
 | 9.30 | 2026-12-28 | Approved by the owner, 2026-12-28. Exchange **`getMarket`**, **`getCreditWindow`** and Token **`getPause`** no longer read the block time: they take the time of the contract's last recorded call, so all three are free getters on a real node. Answer formats unchanged; every other getter and every state-changing method keep the block time. `vwap7` is that of the 7 days before the day of the last recorded call; `getCreditWindow`'s room is the real one or less (hours since that call are not rolled out); `getPause` can still say `kind` 2 after `fullUntil` when no call came since, so the reader compares `fullUntil` with the time of the node's last block (§5.7.3, §5.10). New: Exchange **`getAsksFrom(from, count)`**, a page of the order book from index `from` in `getAsks`' order and format, at most 100 lines (§5.7.3). The relayer believes a plain `getPause` only when it is no older than what it already knows (§5.10) |
@@ -3496,6 +3498,19 @@ real node: the node answers status 0 and the value `Credits Node error: Failure:
 **signed call** (`forgetNewState` false) or computes the value from its own clock; the executor harness does not show the
 difference. A wallet credited only by relays (`MintOrder`, `ExchangeDebits`) is not in the node's token holder list
 (`TokenBalancesGet`) until it makes a standard `transfer`, though `balanceOf` is right ([§13.1](#131-verified)).
+
+**Keeping what a free getter answered** (revision 9.33, relayer only; `credits.read_cache`, on by default). A free
+getter is a function of the state of its contract, the caller, the method and the parameters: the bridge's contracts
+read no balance and call no other contract, and the getters of the block time are signed calls, which are never kept.
+The node tells a contract's state without running a getter (`objectState` of `SmartContractGet`), and a relayer asks it
+for every read, after that read began, never taking one asked earlier: whoever saw a block reads a state at least as
+new. An answer kept under the same state, caller, method and parameters, whose getter ran at most 60 s before, is given
+again; hits do not extend the 60 s, so a dead or wrong executor shows within a minute. Otherwise the getter is run and
+the state asked once more, and the answer is kept only if both states are the same. Errors are never kept, an empty
+state marks nothing, and where the state cannot be had (other than by a timeout, which fails the read) the getter is
+run as before and the state of that contract is not asked for 60 s. The number and size of the answers kept are
+bounded. Only the relayer's reads from its own node's getters are kept: not balances, histories or blocks, nor anything
+read from a node somebody else named.
 
 **Deadlines the contracts enforce** (revision 9.9, [§5.4](#54-certificates)). A `Decision` is delivered within 14 days of
 its `executedAt`: for a subject its target has not seen, an older one is `done` and is not applied, and one dated more

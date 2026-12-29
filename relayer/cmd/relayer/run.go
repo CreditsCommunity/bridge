@@ -231,7 +231,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 		}
 	}
 
-	node := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
+	node := ownNode(cfg)
 	if err := node.SetWallet(credits.WalletOptions{MaxInFlight: cfg.Credits.MaxInFlight, Store: st}); err != nil {
 		return err
 	}
@@ -294,4 +294,13 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 	err = r.Run(ctx)
 	cancel()
 	return errors.Join(err, <-served)
+}
+
+// ownNode is the client of the operator's own node that the running relayer reads and sends through.
+func ownNode(cfg config.Config) *credits.Node {
+	n := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
+	if cfg.Credits.ReadCache {
+		n.EnableReadCache()
+	}
+	return n
 }

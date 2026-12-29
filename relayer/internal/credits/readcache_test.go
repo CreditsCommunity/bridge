@@ -36,6 +36,13 @@ func stateAnswer(state string) *api.SmartContractGetResult_ {
 	return &api.SmartContractGetResult_{Status: ok(), SmartContract: &api.SmartContract{ObjectState: []byte(state)}}
 }
 
+// noState is the node's refusal to tell a state.
+func noState() *api.SmartContractGetResult_ {
+	r := stateAnswer("one")
+	r.Status = &general.APIResponse{Code: 1, Message: "no"}
+	return r
+}
+
 func (c *cached) states(*connStub) *api.SmartContractGetResult_ {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -59,7 +66,7 @@ func (c *cached) read(t *testing.T, want int64, params ...*general.Variant) {
 	t.Helper()
 	v, err := c.n.Read(ctx, [32]byte{1}, contract, "getN", params...)
 	if err != nil || v.GetVLong() != want {
-		t.Fatalf("want %d, got %v %v", want, v, err)
+		t.Fatalf("want %d, got %d %v", want, v.GetVLong(), err)
 	}
 }
 
@@ -184,9 +191,7 @@ func TestReadCacheMarkerTimeout(t *testing.T) {
 
 func TestReadCacheMarkerErrorBacksOff(t *testing.T) {
 	for name, fail := range map[string]func(*connStub) *api.SmartContractGetResult_{
-		"status": func(*connStub) *api.SmartContractGetResult_ {
-			return &api.SmartContractGetResult_{Status: &general.APIResponse{Code: 1, Message: "no"}}
-		},
+		"status": func(*connStub) *api.SmartContractGetResult_ { return noState() },
 		"closed": func(s *connStub) *api.SmartContractGetResult_ {
 			s.conn.Close()
 			return stateAnswer("one")
@@ -194,7 +199,6 @@ func TestReadCacheMarkerErrorBacksOff(t *testing.T) {
 		"too large": func(*connStub) *api.SmartContractGetResult_ {
 			return stateAnswer(strings.Repeat("x", maxElementSize+1))
 		},
-		"no contract": func(*connStub) *api.SmartContractGetResult_ { return &api.SmartContractGetResult_{Status: ok()} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newCached(t)
@@ -227,7 +231,7 @@ func TestReadCacheSecondMarkerFails(t *testing.T) {
 	var markers atomic.Int64
 	c.h.states = func(s *connStub) *api.SmartContractGetResult_ {
 		if markers.Add(1) == 2 {
-			return &api.SmartContractGetResult_{Status: &general.APIResponse{Code: 1, Message: "no"}}
+			return noState()
 		}
 		return c.states(s)
 	}

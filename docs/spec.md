@@ -1,7 +1,7 @@
 # USDC bridge for Credits: specification
 
 Status: draft, revision 9.33 (2026-12-29, relayer only: a free getter is run again only when the state of its
-contract changed, §7.4); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
+contract changed, §7.10); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
 defaults are 1 donor and a largest share of 100 %, D18); revision 9.31 (2026-12-28, relayer only: no depositor is turned away from the delivery queue, §7.6); revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
 time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
 §7.6; revision 9.28, 2026-12-27, relayer only: a paid read that fails does not give its subject up for the day,

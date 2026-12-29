@@ -96,33 +96,35 @@ func TestReadCacheStateChange(t *testing.T) {
 	c.read(t, 4, VString("b"))
 }
 
+// What a getter answered while the state changed is of no known state: it is kept neither for the state before,
+// should the contract be back at it, nor for the state after.
 func TestReadCacheChangedDuringTheRead(t *testing.T) {
-	t.Run("before the getter ran", func(t *testing.T) {
-		c := newCached(t)
-		c.h.onFlow = func(n int) {
-			if n == 1 {
-				c.setState("two")
-			}
+	for _, when := range []string{"before the getter ran", "after the getter ran"} {
+		for _, then := range []string{"one", "two"} {
+			t.Run(when+", then "+then, func(t *testing.T) {
+				c := newCached(t)
+				var markers atomic.Int64
+				if when == "before the getter ran" {
+					c.h.onFlow = func(n int) {
+						if n == 1 {
+							c.setState("two")
+						}
+					}
+				} else {
+					c.h.states = func(s *connStub) *api.SmartContractGetResult_ {
+						if markers.Add(1) == 2 {
+							c.setState("two")
+						}
+						return c.states(s)
+					}
+				}
+				c.read(t, 1)
+				c.setState(then)
+				c.read(t, 2)
+				c.read(t, 2)
+			})
 		}
-		c.read(t, 1)
-		c.setState("one") // what was read may be of the state two
-		c.read(t, 2)
-		c.read(t, 2)
-	})
-	t.Run("after the getter ran", func(t *testing.T) {
-		c := newCached(t)
-		var markers atomic.Int64
-		c.h.states = func(s *connStub) *api.SmartContractGetResult_ {
-			if markers.Add(1) == 2 {
-				c.setState("two")
-			}
-			return c.states(s)
-		}
-		c.read(t, 1)
-		c.setState("one")
-		c.read(t, 2)
-		c.read(t, 2)
-	})
+	}
 }
 
 func TestReadCacheStoresNoError(t *testing.T) {

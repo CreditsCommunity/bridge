@@ -236,9 +236,12 @@ final class OutputsTest {
     static void testParamHardCapsAndRiskClasses() {
         CsUsdcAttest.Policy p = new CsUsdcAttest.Policy();
         Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "delegationMin", "499999.999999"));
-        Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "minDonors", "1"));
+        // one delegator is enough by default (spec 9.32)
+        Check.eq(1L, p.minDonors);
+        Check.eq(1_000_000L, p.maxShare);
+        Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "minDonors", "0"));
         Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "minDonors", "65"));
-        Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "maxDonorShare", "0.900001"));
+        Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "maxDonorShare", "1.000001"));
         Check.throwsPrefix("cap", () -> p.risk(K_PARAM, "maxDonorShare", "0"));
         Check.throwsPrefix("mismatch", () -> p.risk(K_PARAM, "minDonors", "2.5"));
         Check.throwsPrefix("mismatch", () -> p.risk(K_PARAM, "delegationMin", "1e6"));
@@ -248,7 +251,7 @@ final class OutputsTest {
         Check.eq(CsUsdcAttest.Decisions.RISK_LOWER, p.risk(K_PARAM, "delegationMin", "600000"));
         Check.eq(CsUsdcAttest.Decisions.RISK_LOWER, p.risk(K_PARAM, "minDonors", "3"));
         Check.eq(CsUsdcAttest.Decisions.RISK_LOWER, p.risk(K_PARAM, "maxDonorShare", "0.5"));
-        Check.eq(CsUsdcAttest.Decisions.RISK_RAISE, p.risk(K_PARAM, "maxDonorShare", "0.9"));
+        Check.eq(CsUsdcAttest.Decisions.RISK_LOWER, p.risk(K_PARAM, "maxDonorShare", "0.9"));
         p.apply(K_PARAM, "delegationMin", "600000", 1L, 0L, T0);
         p.apply(K_PARAM, "minDonors", "3", 2L, 0L, T0);
         p.apply(K_PARAM, "maxDonorShare", "0.50", 3L, 0L, T0);
@@ -257,8 +260,10 @@ final class OutputsTest {
         Check.eq(500_000L, p.maxShare);
         Check.eq(CsUsdcAttest.Decisions.RISK_RAISE, p.risk(K_PARAM, "delegationMin", "500000"));
         Check.eq(CsUsdcAttest.Decisions.RISK_RAISE, p.risk(K_PARAM, "minDonors", "2"));
+        Check.eq(CsUsdcAttest.Decisions.RISK_RAISE, p.risk(K_PARAM, "minDonors", "1"));
+        Check.eq(CsUsdcAttest.Decisions.RISK_RAISE, p.risk(K_PARAM, "maxDonorShare", "1.0"));
         // apply re-checks the caps: a value outside is skipped, never thrown
-        p.apply(K_PARAM, "minDonors", "1", 4L, 0L, T0);
+        p.apply(K_PARAM, "minDonors", "0", 4L, 0L, T0);
         Check.eq(3L, p.minDonors);
         Check.eq(2, p.threshold(K_PARAM, "minDonors", 3));
         Check.eq(8, p.threshold(K_BLOCK, "", 15));

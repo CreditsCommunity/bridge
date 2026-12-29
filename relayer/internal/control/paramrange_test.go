@@ -22,8 +22,10 @@ func TestProposeWarnsOfAParamItsTargetRefuses(t *testing.T) {
 		{"swapFee", "0.02", "Token and Mint take swapFee from 0 to 0.01"},
 		{"conversionRate", "0.2", "Mint takes conversionRate from 0 to 0.1"},
 		{"conversionMax", "101", "Mint takes conversionMax from 0 to 100"},
-		{"minDonors", "1", "Attest takes minDonors from 2 to 64"},
-		{"maxDonorShare", "0.95", "Attest takes maxDonorShare from 0.000001 to 0.9"},
+		{"minDonors", "0", "Attest takes minDonors from 1 to 64"},
+		{"minDonors", "65", "Attest takes minDonors from 1 to 64"},
+		{"maxDonorShare", "0", "Attest takes maxDonorShare from 0.000001 to 1"},
+		{"maxDonorShare", "1.000001", "Attest takes maxDonorShare from 0.000001 to 1"},
 		{"delegationMin", "1000", "Attest takes delegationMin from 500000 to 100000000"},
 		{"creditsConfirmations", "5", "Custody takes creditsConfirmations from 10 to 10000"},
 	} {
@@ -34,6 +36,7 @@ func TestProposeWarnsOfAParamItsTargetRefuses(t *testing.T) {
 	}
 	for _, c := range [][2]string{{"ownerShare", "0.5"}, {"ownerShare", "0.8"}, {"bridgeFeeRate", "0.01"},
 		{"bridgeFeeRate", "0"}, {"bridgeFee", "0.05"}, {"minDonors", "64"}, {"creditsConfirmations", "10"},
+		{"minDonors", "1"}, {"maxDonorShare", "1.0"},
 		{"bandDown", "9"}, {"minWithdrawal", "0"}, {"ownerShare", "not a number"}} {
 		p := g.prepare(t, control.Op{Kind: "propose", ProposalKind: "param", Key: c[0], Value: c[1]})
 		for _, w := range p.Warnings {

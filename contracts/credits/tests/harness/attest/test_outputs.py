@@ -135,10 +135,10 @@ def test_text_getter_formats(deploy, clock):
 # ---- decisions -----------------------------------------------------------------------------------------------------
 
 def test_delegation_param_caps(deploy, clock):
-    """Hard caps (`cap`): delegationMin at least 500,000 CS, minDonors 2 to 64, maxDonorShare above 0 and at most 0.90; a
+    """Hard caps (`cap`): delegationMin at least 500,000 CS, minDonors 1 to 64, maxDonorShare above 0 and at most 1.0; a
     stricter value applies at once, a looser one after 7 days; a majority of the copy; the channel counts each id once."""
     a = setup(deploy, clock)
-    assert a.getj("getParams") == {"delegationMin": "500000.000000", "minDonors": 2, "maxDonorShare": "0.700000",
+    assert a.getj("getParams") == {"delegationMin": "500000.000000", "minDonors": 1, "maxDonorShare": "1.000000",
                                    "blocked": False, "pending": 0}
     pid = 1
 
@@ -148,9 +148,9 @@ def test_delegation_param_caps(deploy, clock):
         cert = a.decision(pid, K_PARAM, *args, **kw)
         return a.refused_cert(cert, prefix)
     refused("cap", "delegationMin", "499999.999999")
-    refused("cap", "minDonors", "1")
+    refused("cap", "minDonors", "0")
     refused("cap", "minDonors", "65")
-    refused("cap", "maxDonorShare", "0.91")
+    refused("cap", "maxDonorShare", "1.000001")
     refused("cap", "maxDonorShare", "0")
     refused("mismatch", "minDonors", "2.5")
     refused("state", "bridgeFee", "0.1")

@@ -38,12 +38,14 @@ func TestReportCountsReadsByStepAndByGetter(t *testing.T) {
 func TestReportCountsTheReadCache(t *testing.T) {
 	on = true
 	defer func() { on = false }()
-	for _, what := range []string{"marker", "marker", "hit", "miss new", "miss blocks", "miss age", "miss behind", "changed"} {
+	for _, what := range []string{"marker", "marker", "hit confirmed", "hit provisional", "miss new", "miss blocks",
+		"miss age", "miss behind", "changed"} {
 		Cache([32]byte{1}, what, time.Now().Add(-20*time.Millisecond))
 	}
 	var out bytes.Buffer
 	all.report(&out, time.Now())
-	for _, want := range []string{` marker","n":2,"ms":40`, ` hit","n":1`, ` miss new","n":1`, ` miss blocks","n":1`, ` miss age","n":1`, ` changed","n":1`} {
+	for _, want := range []string{` marker","n":2,"ms":40`, ` hit confirmed","n":1`, ` hit provisional","n":1`,
+		` miss behind","n":1`, ` miss new","n":1`, ` miss blocks","n":1`, ` miss age","n":1`, ` changed","n":1`} {
 		if !strings.Contains(out.String(), `"kind":"cache"`) || !strings.Contains(out.String(), want) {
 			t.Errorf("no %s in\n%s", want, out.String())
 		}

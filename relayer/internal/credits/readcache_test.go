@@ -57,7 +57,7 @@ func newCached(t *testing.T) *cached {
 	c.h.states = c.states
 	c.h.decide = func(*api.Transaction) *api.TransactionFlowResult_ { return value(VLong(c.runs.Add(1))) }
 	c.n = dial(c.h)
-	c.n.EnableReadCache()
+	c.n.EnableReadCache(10)
 	start := time.Unix(1_700_000_000, 0)
 	c.n.cache.now = func() time.Time { return start.Add(time.Duration(c.at.Load())) }
 	c.n.latest.Store(100)
@@ -351,14 +351,15 @@ func TestReadCacheBlocksApart(t *testing.T) {
 
 // A round dates what it sees by the head of its step, which may be far behind the node: here an observation dated 100
 // while the node is at 108, and the round that confirms it at 110.
-// A step whose head is a confirmation depth behind the node runs its getters with no state asked, and keeps nothing.
+// A step whose head is a confirmation depth behind the node asks the state and is given no provisional answer; what
+// it runs is noted, and is not given to a round at the node's head.
 func TestReadCacheStepBehindTheNode(t *testing.T) {
 	c := newCached(t)
 	c.blocks(8)
 	c.round(100)
 	c.read(t, 1)
 	c.read(t, 2)
-	if n, _ := c.n.cache.size(); n != 0 || c.h.countCalls("SmartContractGet") != 0 {
+	if n, _ := c.n.cache.size(); n != 1 || c.h.countCalls("SmartContractGet") != 4 {
 		t.Fatal(n, c.h.countCalls("SmartContractGet"))
 	}
 	c.blocks(2)
@@ -366,18 +367,18 @@ func TestReadCacheStepBehindTheNode(t *testing.T) {
 	c.read(t, 3)
 }
 
-// A step whose head is behind is not given what a round at the node's head ran, though the answer is recent, and
-// leaves it to the others.
+// A step whose head is behind is not given what a round at the node's head ran, though the answer is recent; its own
+// run takes its place.
 func TestReadCacheAskingStepBehindTheNode(t *testing.T) {
 	c := newCached(t)
 	c.read(t, 1) // of a round at block 100
 	c.round(95)
 	c.read(t, 2)
-	if asked := c.h.countCalls("SmartContractGet"); asked != 2 {
+	if asked := c.h.countCalls("SmartContractGet"); asked != 4 {
 		t.Fatal(asked)
 	}
 	c.round(0)
-	c.read(t, 1)
+	c.read(t, 3)
 }
 
 func TestReadCacheHitLowersTheAnswer(t *testing.T) {
@@ -501,6 +502,7 @@ func TestRoundMarks(t *testing.T) {
 
 func TestReadCacheMissCauses(t *testing.T) {
 	c := newCached(t)
+	c.constant()
 	state := sha256.Sum256([]byte("one"))
 	key, err := readKey([32]byte{1}, contract, "getN", nil)
 	if err != nil {
@@ -514,15 +516,322 @@ func TestReadCacheMissCauses(t *testing.T) {
 		}
 	}
 	why("miss new")
-	c.read(t, 1)
-	why("hit")
-	c.later()
+	c.read(t, 7)
+	why("hit provisional")
+	c.blocks(5)
+	why("miss behind")
+	c.round(0)
 	why("miss blocks")
-	why("miss new")
-	c.read(t, 2)
-	c.at.Add(int64(6 * time.Second))
+	why("miss blocks") // the run stays, for a later one to confirm
+	c.after(5, 10*time.Second)
+	c.read(t, 7)
+	why("hit confirmed")
+	c.round(50)
+	why("hit confirmed")
+	c.after(0, time.Minute)
 	why("miss age")
-	why("miss new")
+}
+
+// constant has every getter run answer 7 until the returned value is changed; runs counts them.
+func (c *cached) constant() *atomic.Int64 {
+	answer := &atomic.Int64{}
+	answer.Store(7)
+	c.h.decide = func(*api.Transaction) *api.TransactionFlowResult_ {
+		c.runs.Add(1)
+		return value(VLong(answer.Load()))
+	}
+	return answer
+}
+
+// after lets blocks and time pass and begins a round at the node's head.
+func (c *cached) after(blocks int64, d time.Duration) {
+	c.blocks(blocks)
+	c.at.Add(int64(d))
+	c.round(0)
+}
+
+// ran reads the constant answer and says whether a getter ran for it.
+func (c *cached) ran(t *testing.T, answer int64) bool {
+	t.Helper()
+	runs := c.runs.Load()
+	c.read(t, answer)
+	return c.runs.Load() != runs
+}
+
+// confirmed says whether a round far after every run so far, and past the age of a provisional answer, is given the
+// answer kept.
+func (c *cached) confirmed(t *testing.T) bool {
+	t.Helper()
+	c.after(100, 6*time.Second)
+	return !c.ran(t, 7)
+}
+
+// A run that begins at least the gap in blocks and 10 s after the first ended, and answers the same, confirms it.
+func TestReadCacheTwoRuns(t *testing.T) {
+	for _, x := range []struct {
+		gap, blocks int64
+		after       time.Duration
+		confirms    bool
+	}{
+		{10, 10, 10 * time.Second, true},
+		{10, 9, time.Minute, false},
+		{10, 10, 10*time.Second - 1, false}, // the node's head jumped
+		{30, 29, time.Minute, false},
+		{30, 30, 10 * time.Second, true},
+	} {
+		c := newCached(t)
+		c.n.cache.gap = x.gap
+		c.constant()
+		c.read(t, 7)
+		c.after(x.blocks, x.after)
+		if !c.ran(t, 7) {
+			t.Fatal(x, "no second run")
+		}
+		if got := c.confirmed(t); got != x.confirms {
+			t.Fatal(x, got)
+		}
+	}
+}
+
+// The gap is counted from the end of the first run.
+func TestReadCacheGapFromTheEnd(t *testing.T) {
+	for name, passes := range map[string]func(*cached){
+		"blocks": func(c *cached) { c.blocks(1) },
+		"time":   func(c *cached) { c.at.Add(int64(time.Second)) },
+	} {
+		c := newCached(t)
+		c.constant()
+		decide := c.h.decide
+		c.h.decide = func(tx *api.Transaction) *api.TransactionFlowResult_ {
+			if c.runs.Load() == 0 {
+				passes(c)
+			}
+			return decide(tx)
+		}
+		c.read(t, 7)
+		c.after(10, 10*time.Second)
+		switch name {
+		case "blocks":
+			c.blocks(-1)
+		case "time":
+			c.at.Add(-int64(time.Second))
+		}
+		c.round(0)
+		c.ran(t, 7)
+		if c.confirmed(t) {
+			t.Fatal(name, "confirmed")
+		}
+	}
+}
+
+// An equal run that comes too early is the latest the provisional answer is counted from; the gap is still counted
+// from the first.
+func TestReadCacheEarlyRun(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.read(t, 7)
+	c.after(5, 6*time.Second)
+	if !c.ran(t, 7) {
+		t.Fatal("no second run")
+	}
+	c.after(4, 4*time.Second) // within 5 blocks and 5 s of the second
+	if c.ran(t, 7) {
+		t.Fatal("the early run did not renew the answer")
+	}
+	c.after(1, time.Second)
+	if !c.ran(t, 7) {
+		t.Fatal("no third run")
+	}
+	if !c.confirmed(t) {
+		t.Fatal("not confirmed from the first run")
+	}
+}
+
+// A round behind the node is given a confirmed answer and not a provisional one, and its run is evidence like any.
+func TestReadCacheBehindRounds(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.blocks(20)
+	c.round(100)
+	c.read(t, 7)
+	c.at.Add(int64(time.Second))
+	if !c.ran(t, 7) {
+		t.Fatal("given a provisional answer")
+	}
+	c.after(10, 10*time.Second)
+	c.read(t, 7)
+	c.blocks(50)
+	c.round(100)
+	if c.ran(t, 7) {
+		t.Fatal("not given the confirmed answer")
+	}
+}
+
+// A confirmed answer is given for 60 s from the start of the last run that confirmed it, and a later equal run renews
+// it.
+func TestReadCacheConfirmedFor60s(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.read(t, 7)
+	c.after(10, 10*time.Second)
+	decide := c.h.decide
+	c.h.decide = func(tx *api.Transaction) *api.TransactionFlowResult_ {
+		if c.runs.Load() == 1 {
+			c.at.Add(int64(3 * time.Second)) // the confirming run takes its time
+		}
+		return decide(tx)
+	}
+	c.read(t, 7)
+	c.after(1000, 57*time.Second-1)
+	if c.ran(t, 7) {
+		t.Fatal("not for 60 s")
+	}
+	c.after(0, 1)
+	if !c.ran(t, 7) {
+		t.Fatal("longer than 60 s from the start of the run")
+	}
+	c.after(1000, time.Minute-1)
+	if c.ran(t, 7) {
+		t.Fatal("not renewed")
+	}
+	c.after(0, 1)
+	if !c.ran(t, 7) {
+		t.Fatal("renewed by a hit")
+	}
+}
+
+// A run that began before the one that confirmed last, and is noted after it, does not shorten the 60 s.
+func TestReadCacheLateRunDoesNotShorten(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.read(t, 7)
+	key, err := readKey([32]byte{1}, contract, "getN", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.after(10, 10*time.Second)
+	early := c.n.stamp()
+	c.after(1, time.Second)
+	c.read(t, 7) // confirms
+	e := c.n.cache.byKey[key].Value.(*keptAnswer)
+	confirmed := e.confirmed
+	c.n.cache.put(contract, sha256.Sum256([]byte("one")), key, e.value, early, early, early.block, 0)
+	if confirmed.IsZero() || !e.confirmed.Equal(confirmed) {
+		t.Fatal(confirmed, e.confirmed)
+	}
+}
+
+// A different answer takes the place of the kept one, confirmed or not: it is provisional, and the run is its first.
+func TestReadCacheDifferentAnswer(t *testing.T) {
+	c := newCached(t)
+	answer := c.constant()
+	c.read(t, 7)
+	c.after(10, 10*time.Second)
+	c.read(t, 7)
+	answer.Store(8)
+	c.after(10, time.Minute)
+	c.read(t, 8)
+	answer.Store(7)
+	c.after(10, 10*time.Second)
+	if !c.ran(t, 7) {
+		t.Fatal("given")
+	}
+	c.after(5, 6*time.Second)
+	if !c.ran(t, 7) {
+		t.Fatal("confirmed against a run before the different one")
+	}
+}
+
+// One wrong answer between two right ones: none confirms another.
+func TestReadCacheOneWrongAnswerBetween(t *testing.T) {
+	c := newCached(t)
+	answer := c.constant()
+	c.read(t, 7)
+	for _, a := range []int64{8, 7} {
+		answer.Store(a)
+		c.after(10, 10*time.Second)
+		c.read(t, a)
+	}
+	c.after(5, 6*time.Second)
+	if !c.ran(t, 7) {
+		t.Fatal("confirmed")
+	}
+}
+
+// Two runs under way at once do not confirm each other, though the state was A at both their markers, both ran while
+// it was B and far more than the gap passed meanwhile.
+func TestReadCacheOverlappingRuns(t *testing.T) {
+	c := newCached(t)
+	var running atomic.Int64
+	release := make(chan struct{})
+	c.h.decide = func(*api.Transaction) *api.TransactionFlowResult_ {
+		if c.runs.Add(1) <= 2 {
+			running.Add(1)
+			<-release
+		}
+		return value(VLong(7)) // of B
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, err := c.n.Read(c.ctx(), [32]byte{1}, contract, "getN")
+			if err != nil || v.GetVLong() != 7 {
+				t.Error(v, err)
+			}
+		}()
+	}
+	for i := 0; running.Load() < 2; i++ {
+		if i > 1000 {
+			t.Fatal("the getters do not run at once", running.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.blocks(100)
+	c.at.Add(int64(time.Minute))
+	close(release)
+	wg.Wait()
+	if c.confirmed(t) {
+		t.Fatal("confirmed")
+	}
+}
+
+// Two Syncs under way may answer out of order: that is no step back.
+func TestReadCacheSyncOutOfOrder(t *testing.T) {
+	c := newCached(t)
+	c.read(t, 1)
+	answer := func(last int64) *api.SyncStateResult_ {
+		return &api.SyncStateResult_{Status: ok(), LastBlock: last, CurrRound: last}
+	}
+	var calls atomic.Int64
+	c.h.syncs = func() *api.SyncStateResult_ {
+		if calls.Add(1) > 1 {
+			return answer(101)
+		}
+		// the other begins after this one and answers before it
+		if _, err := c.n.Sync(ctx); err != nil {
+			t.Error(err)
+		}
+		return answer(100)
+	}
+	if _, err := c.n.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := c.n.cache.size(); n != 1 || c.n.latest.Load() != 101 {
+		t.Fatal("dropped", n, c.n.latest.Load())
+	}
+	// one that begins after latest was raised and answers lower is a step back
+	if _, err := c.n.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.h.syncs = func() *api.SyncStateResult_ { return answer(100) }
+	if _, err := c.n.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := c.n.cache.size(); n != 0 {
+		t.Fatal("kept", n)
+	}
 }
 
 func TestReadCacheKeys(t *testing.T) {
@@ -635,7 +944,7 @@ func TestReadCacheOffAndStrangers(t *testing.T) {
 	c := newCached(t)
 	off := dial(c.h)
 	stranger := DialStranger(c.h.addr, 5*time.Second, nil)
-	stranger.EnableReadCache()
+	stranger.EnableReadCache(10)
 	for i, n := range []*Node{off, stranger} {
 		if n.CachesReads() {
 			t.Fatal(i)
@@ -670,7 +979,8 @@ func TestReadCacheConcurrent(t *testing.T) {
 				}
 				least := version.Load()
 				if i == 1 && k%2 == 0 {
-					c.blocks(1)
+					c.blocks(4)
+					c.at.Add(int64(3 * time.Second))
 				}
 				round := c.n.Round(ctx, 0)
 				v, err := c.n.Read(round, [32]byte{1}, contract, "getN", VLong(int64(k%3)))

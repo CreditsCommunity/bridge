@@ -134,7 +134,7 @@ func serve(t *testing.T, s api.API) *credits.Node {
 		wg.Wait()
 	})
 	n := credits.Dial(l.Addr().String(), 5*time.Second)
-	n.EnableReadCache()
+	n.EnableReadCache(contracts.RolledBackBlocks)
 	return n
 }
 

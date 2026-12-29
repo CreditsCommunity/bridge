@@ -38,6 +38,8 @@ type stub struct {
 	states    func(c *connStub) *api.SmartContractGetResult_
 	count     *api.WalletTransactionsCountGetResult_
 	sync      *api.SyncStateResult_
+	// syncs, when not nil, answers SyncStateGet instead of sync; it runs without the lock
+	syncs     func() *api.SyncStateResult_
 	pool      *api.PoolInfoGetResult_
 	pools     *api.PoolListGetResult_
 	wallet    *api.WalletDataGetResult_
@@ -192,6 +194,9 @@ func (h *stub) WalletTransactionsCountGet(context.Context, general.Address) (*ap
 
 func (h *stub) SyncStateGet(context.Context) (*api.SyncStateResult_, error) {
 	h.called("SyncStateGet")
+	if h.syncs != nil {
+		return h.syncs(), nil
+	}
 	return h.sync, nil
 }
 

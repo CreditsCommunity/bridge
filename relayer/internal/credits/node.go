@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -92,8 +93,9 @@ type Node struct {
 	control   func(network, address string, c syscall.RawConn) error
 	maxAnswer int
 
-	stranger bool       // a node somebody else named (DialStranger)
-	cache    *readCache // nil: every Read runs the getter
+	stranger bool         // a node somebody else named (DialStranger)
+	cache    *readCache   // nil: every Read runs the getter
+	latest   atomic.Int64 // the highest block Sync has answered
 }
 
 // Dial makes the client of the node at addr (host:port); it connects on first use.
@@ -289,8 +291,8 @@ func (n *Node) Read(ctx context.Context, source, contract [32]byte, method strin
 	if err := checkInvocation(tx.SmartContract); err != nil {
 		return nil, err
 	}
-	if mark, ok := RoundOf(ctx); ok && n.cache != nil {
-		return n.cachedRead(ctx, mark, tx, source, contract, method, params)
+	if low, ok := RoundOf(ctx); ok && n.cache != nil && n.latest.Load() > 0 {
+		return n.cachedRead(ctx, low, tx, source, contract, method, params)
 	}
 	return n.runGetter(ctx, tx, contract, method)
 }

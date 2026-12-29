@@ -157,6 +157,9 @@ func (n *Node) Sync(ctx context.Context) (SyncInfo, error) {
 	if r.LastBlock < 0 || r.CurrRound < 0 {
 		return SyncInfo{}, badResponse("negative sync state")
 	}
+	for latest := n.latest.Load(); r.LastBlock > latest && !n.latest.CompareAndSwap(latest, r.LastBlock); {
+		latest = n.latest.Load()
+	}
 	return SyncInfo{LastBlock: r.LastBlock, CurrRound: r.CurrRound}, nil
 }
 

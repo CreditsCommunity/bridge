@@ -22,8 +22,13 @@ import (
 // running a getter: it is the objectState of SmartContractGet, the one a getter is run on.
 //
 // The same state before and after a getter does not say what it ran on (a block removed in between), and an executor
-// may answer wrongly once. Checks that wait for depth must not be handed such an answer again by the cache, so an
-// answer is shared only within a round (Round): each round reads on its own.
+// may answer wrongly once. Checks that wait for depth must not be handed such an answer again by the cache, so one
+// getter run is never the answer in two rounds that are ReadCacheBlocks or more apart.
+
+// ReadCacheBlocks is how far apart two rounds (Round) may not be and still be given the same answer: below a
+// confirmation depth and what an older pause state has to stand, so that a confirming round has a getter run of its
+// own.
+const ReadCacheBlocks = 5
 
 const (
 	// readCacheAge is how long after its getter ran an answer is given again; hits do not extend it, so that a dead
@@ -40,16 +45,27 @@ const (
 
 type roundKey struct{}
 
-// Round marks ctx as of a round that begins now: a Read with it takes a kept answer only if its getter started at or
-// after this. A Read with an unmarked ctx does not use the cache at all. Marking a marked ctx sets the newer mark.
-func Round(ctx context.Context) context.Context {
-	return context.WithValue(ctx, roundKey{}, time.Now())
+// Round marks ctx as of a round: one run of a step, whose values are of block head (0: none). The mark is the lowest
+// block the round may date what it sees by: head, or the highest block Sync has answered if that is lower or head is 0.
+// A Read with an unmarked ctx does not use the cache at all, nor does any before the first Sync. Marking a marked ctx
+// sets the newer mark.
+func (n *Node) Round(ctx context.Context, head int64) context.Context {
+	low := n.latest.Load()
+	if head > 0 {
+		low = min(low, head)
+	}
+	return context.WithValue(ctx, roundKey{}, low)
 }
 
-// RoundOf is when the round of ctx began; ok is false for an unmarked ctx.
-func RoundOf(ctx context.Context) (began time.Time, ok bool) {
-	began, ok = ctx.Value(roundKey{}).(time.Time)
-	return began, ok
+// NoRound is ctx without the mark of a round.
+func NoRound(ctx context.Context) context.Context {
+	return context.WithValue(ctx, roundKey{}, int64(0))
+}
+
+// RoundOf is the mark of the round of ctx; ok is false for an unmarked ctx.
+func RoundOf(ctx context.Context) (low int64, ok bool) {
+	low, _ = ctx.Value(roundKey{}).(int64)
+	return low, low > 0
 }
 
 type stateHash = [sha256.Size]byte
@@ -77,6 +93,7 @@ type keptAnswer struct {
 	key      string
 	value    []byte // the Variant, encoded: every caller gets a decode of its own
 	ranAt    time.Time
+	low      int64 // the lowest mark of the rounds it was given to
 }
 
 func newReadCache() *readCache {
@@ -135,9 +152,10 @@ func (c *readCache) remove(e *list.Element) {
 	c.bytes -= len(a.key) + len(a.value)
 }
 
-// get is the answer kept for a round that began at mark, why "hit"; else why says what is missing: "miss new" (no
-// answer under this state), "miss round" (its getter ran before the round) or "miss age".
-func (c *readCache) get(contract [32]byte, state stateHash, key string, mark time.Time) (value []byte, why string) {
+// get is the answer kept for a round of mark low, latest being the node's highest block now, why "hit"; else why says
+// what is missing: "miss new" (no answer under this state), "miss blocks" (ReadCacheBlocks passed since a round it was
+// given to, or this one began) or "miss age".
+func (c *readCache) get(contract [32]byte, state stateHash, key string, low, latest int64) (value []byte, why string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seen(contract, state)
@@ -146,16 +164,18 @@ func (c *readCache) get(contract [32]byte, state stateHash, key string, mark tim
 		return nil, "miss new"
 	}
 	a := e.Value.(*keptAnswer)
-	old := c.now().Sub(a.ranAt) > readCacheAge
-	if old {
+	old := c.now().Sub(a.ranAt) >= readCacheAge
+	// neither passes: no later round is given it
+	if old || latest-a.low >= ReadCacheBlocks {
 		c.remove(e)
 	}
 	switch {
-	case a.ranAt.Before(mark):
-		return nil, "miss round"
+	case latest-min(a.low, low) >= ReadCacheBlocks:
+		return nil, "miss blocks"
 	case old:
 		return nil, "miss age"
 	}
+	a.low = min(a.low, low)
 	return a.value, "hit"
 }
 
@@ -166,7 +186,7 @@ func (c *readCache) changed(contract [32]byte, state stateHash) {
 	c.seen(contract, state)
 }
 
-func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, ranAt time.Time) {
+func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, ranAt time.Time, low int64) {
 	size := len(key) + len(value)
 	if len(value) > readCacheAnswer || size > readCacheBytes {
 		return
@@ -180,7 +200,7 @@ func (c *readCache) put(contract [32]byte, state stateHash, key string, value []
 	for c.order.Len() >= readCacheEntries || c.bytes+size > readCacheBytes {
 		c.remove(c.order.Front())
 	}
-	c.byKey[key] = c.order.PushBack(&keptAnswer{contract: contract, key: key, value: value, ranAt: ranAt})
+	c.byKey[key] = c.order.PushBack(&keptAnswer{contract: contract, key: key, value: value, ranAt: ranAt, low: low})
 	k.keys[key] = struct{}{}
 	c.bytes += size
 }
@@ -253,10 +273,10 @@ func hung(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.As(err, &timeout) && timeout.Timeout()
 }
 
-// cachedRead is Read through the cache, for a round that began at mark. The state is asked for every read, after it
+// cachedRead is Read through the cache, for a round of mark low. The state is asked for every read, after it
 // began, so that who saw a block reads a state at least as new: an answer is kept only when the state was the same
 // before and after its getter. A failed marker leaves the contract's alone for readCacheBackoff.
-func (n *Node) cachedRead(ctx context.Context, mark time.Time, tx *api.Transaction, source, contract [32]byte,
+func (n *Node) cachedRead(ctx context.Context, low int64, tx *api.Transaction, source, contract [32]byte,
 	method string, params []*general.Variant) (*general.Variant, error) {
 	began := time.Now()
 	run := func() (*general.Variant, error) { return n.runGetter(ctx, tx, contract, method) }
@@ -281,7 +301,7 @@ func (n *Node) cachedRead(ctx context.Context, mark time.Time, tx *api.Transacti
 	if !kept {
 		return run()
 	}
-	b, why := n.cache.get(contract, before, key, mark)
+	b, why := n.cache.get(contract, before, key, low, n.latest.Load())
 	if why == "hit" {
 		if v, err := decodeVariant(b); err == nil {
 			meter.Cache(contract, why, began)
@@ -306,7 +326,7 @@ func (n *Node) cachedRead(ctx context.Context, mark time.Time, tx *api.Transacti
 		n.cache.changed(contract, after)
 	default:
 		if b, err := thriftBytes(v.Write); err == nil {
-			n.cache.put(contract, after, key, b, ranAt)
+			n.cache.put(contract, after, key, b, ranAt, low)
 		}
 	}
 	return v, nil

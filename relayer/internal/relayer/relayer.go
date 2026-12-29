@@ -883,6 +883,11 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 	if t.env != nil {
 		t.env.Stopped = stopped
 	}
+	// the head of the values the step starts with: it dates by it what it reads, or by a newer one
+	var head int64
+	if t.env != nil {
+		head = t.env.Health.Head
+	}
 	// the timer first: it measures the wait, not the step's start
 	timer := r.d.After(t.wait)
 	done := make(chan struct{})
@@ -909,8 +914,7 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 			r.d.OnStep(t.name)
 		}
 		mctx, end := meter.In(sctx, t.name)
-		// what a run of a step reads is not taken from the runs before it
-		o.err = t.run(credits.Round(mctx))
+		o.err = t.run(r.round(mctx, head))
 		end()
 		if t.env != nil {
 			o.alarms = slices.Clone(t.env.Alarms)
@@ -937,6 +941,21 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 		leave()
 		return false
 	}
+}
+
+// rounder is a chain whose reads are cached by rounds: the node, when it is a credits.Node.
+type rounder interface {
+	Round(ctx context.Context, head int64) context.Context
+}
+
+var _ rounder = (*credits.Node)(nil)
+
+// round marks what a run of a step reads as of one round, of the head its values are of.
+func (r *Relayer) round(ctx context.Context, head int64) context.Context {
+	if c, ok := r.d.Chain.(rounder); ok {
+		return c.Round(ctx, head)
+	}
+	return ctx
 }
 
 // groupBusy says that another task of t's group is alive.

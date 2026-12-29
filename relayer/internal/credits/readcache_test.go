@@ -216,14 +216,19 @@ func TestReadCacheMarkerTimeout(t *testing.T) {
 func TestReadCacheCallerGoneIsNoBackOff(t *testing.T) {
 	c := newCached(t)
 	asked := c.hang(t, 1)
-	ended, cancel := context.WithTimeout(c.ctx(), 50*time.Millisecond)
-	defer cancel()
-	cancelled, stop := context.WithCancel(c.ctx())
-	time.AfterFunc(50*time.Millisecond, stop)
-	for i, gone := range []context.Context{ended, cancelled} {
-		if _, err := c.n.Read(gone, [32]byte{1}, contract, "getN"); err == nil || c.runs.Load() != 0 ||
-			asked.Load() != int64(i+1) {
-			t.Fatal(err, c.runs.Load(), asked.Load())
+	for i, gone := range []func() (context.Context, context.CancelFunc){
+		func() (context.Context, context.CancelFunc) { return context.WithTimeout(c.ctx(), 50*time.Millisecond) },
+		func() (context.Context, context.CancelFunc) {
+			of, stop := context.WithCancel(c.ctx())
+			time.AfterFunc(50*time.Millisecond, stop)
+			return of, stop
+		},
+	} {
+		of, stop := gone()
+		_, err := c.n.Read(of, [32]byte{1}, contract, "getN")
+		stop()
+		if err == nil || c.runs.Load() != 0 || asked.Load() != int64(i+1) {
+			t.Fatal(i, err, c.runs.Load(), asked.Load())
 		}
 	}
 }

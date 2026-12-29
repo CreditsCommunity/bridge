@@ -19,6 +19,8 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // stateNode is a node in the process for one contract of the sim: its state is the contract's channel ends as they are
@@ -176,38 +178,35 @@ func (s *answering) TransactionFlow(context.Context, *api.Transaction) (*api.Tra
 		SmartContractResult_: credits.VString(s.answer(s.runs.Add(1)))}, nil
 }
 
-// cachedClaims is Custody whose false claims are read through a node with the read cache.
-type cachedClaims struct {
-	contracts.Custody
+// cachedSupply is Token whose total supply is read through a node with the read cache.
+type cachedSupply struct {
+	contracts.Token
 	node *credits.Node
 }
 
-func (c cachedClaims) FalseClaim(ctx context.Context, id uint64) (rec contracts.FalseClaimRec, ok bool, err error) {
-	v, err := c.node.Read(ctx, [32]byte{1}, [32]byte{7}, "getFalseClaim", credits.VLong(int64(id)))
+func (c cachedSupply) TotalSupply(ctx context.Context) (supply units.CsUSDC, err error) {
+	v, err := c.node.Read(ctx, [32]byte{1}, [32]byte{7}, "totalSupply")
 	if err != nil {
-		return rec, false, err
+		return 0, err
 	}
-	err = json.Unmarshal([]byte(v.GetVString()), &rec)
-	return rec, err == nil, err
+	err = json.Unmarshal([]byte(v.GetVString()), &supply)
+	return supply, err
 }
 
 // One wrong answer, the right ones after it: the suspicion is not confirmed by the first one given again.
 func TestOneWrongAnswerIsNotConfirmedByTheReadCache(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 3)
-	rec := c.genuine(t)
-	wrong := rec
-	wrong.Signer = c.W.Identities[0].Signer.Address()
-	stub := &answering{answer: func(n int64) string {
-		answered := rec
-		if n == 1 {
-			answered = wrong
-		}
-		b, _ := json.Marshal(answered)
-		return string(b)
-	}}
 	e := c.Envs[0]
-	e.L.Ten.Custody = cachedClaims{e.L.Ten.Custody, serve(t, stub)}
+	real, err := e.L.Ten.Token.TotalSupply(ctx)
+	must(t, err)
+	stub := &answering{answer: func(n int64) string {
+		if n == 1 {
+			return strconv.FormatInt(int64(real)+1_000_000_000_000, 10)
+		}
+		return strconv.FormatInt(int64(real), 10)
+	}}
+	e.L.Ten.Token = cachedSupply{e.L.Ten.Token, serve(t, stub)}
 	c.round(t, e)
 	if e.L.WatchdogOK || stub.runs.Load() != 1 {
 		t.Fatal("the wrong answer is no suspicion", e.L.Alarms, stub.runs.Load())
@@ -216,7 +215,7 @@ func TestOneWrongAnswerIsNotConfirmedByTheReadCache(t *testing.T) {
 		c.round(t, e)
 	}
 	if len(failures(e)) != 0 || !e.L.WatchdogOK || c.pauseKind() != 0 || c.vaultPaused(t) {
-		t.Fatalf("confirmed: %v ok %v runs %d", e.L.Alarms, e.L.WatchdogOK, stub.runs.Load())
+		t.Fatalf("confirmed: %v ok %v runs %d pause %d", e.L.Alarms, e.L.WatchdogOK, stub.runs.Load(), c.pauseKind())
 	}
 }
 

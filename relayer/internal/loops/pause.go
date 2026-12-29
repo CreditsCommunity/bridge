@@ -408,7 +408,12 @@ func (r *PauseReads) read(ctx context.Context, token contracts.Token, bound limi
 		}
 		c = &pauseRead{done: make(chan struct{})}
 		r.running = c
-		own, cancel := bound(context.WithoutCancel(ctx), pauseReadEnd)
+		kept := context.WithoutCancel(ctx)
+		if _, marked := credits.RoundOf(kept); marked {
+			// others join this read, of newer rounds than the step's that starts it
+			kept = credits.Round(kept)
+		}
+		own, cancel := bound(kept, pauseReadEnd)
 		stop := context.AfterFunc(r.base, cancel)
 		r.wg.Add(1)
 		go func() {

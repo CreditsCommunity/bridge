@@ -909,7 +909,8 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 			r.d.OnStep(t.name)
 		}
 		mctx, end := meter.In(sctx, t.name)
-		o.err = t.run(mctx)
+		// what a run of a step reads is not taken from the runs before it
+		o.err = t.run(credits.Round(mctx))
 		end()
 		if t.env != nil {
 			o.alarms = slices.Clone(t.env.Alarms)

@@ -14,17 +14,15 @@ import (
 )
 
 type rounds struct {
-	mu       sync.Mutex
-	marks    []time.Time
-	unmarked int
+	mu    sync.Mutex
+	marks []time.Time
 }
 
-func (r *rounds) take() (marks []time.Time, unmarked int) {
+func (r *rounds) take() (marks []time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	marks, r.marks = r.marks, nil
-	unmarked, r.unmarked = r.unmarked, 0
-	return marks, unmarked
+	return marks
 }
 
 type roundToken struct {
@@ -34,13 +32,12 @@ type roundToken struct {
 
 func (t roundToken) Pause(ctx context.Context) (contracts.PauseState, error) {
 	mark, ok := credits.RoundOf(ctx)
-	t.seen.mu.Lock()
+	// what is read outside a step (the restart checks) has no mark, and is not taken from the cache
 	if ok {
+		t.seen.mu.Lock()
 		t.seen.marks = append(t.seen.marks, mark)
-	} else {
-		t.seen.unmarked++
+		t.seen.mu.Unlock()
 	}
-	t.seen.mu.Unlock()
 	return t.Token.Pause(ctx)
 }
 
@@ -53,12 +50,12 @@ func TestEachRunOfAStepIsARound(t *testing.T) {
 	x.change = func(d *relayer.Deps) { d.GuardTen = d.Ten; d.GuardTen.Token = roundToken{d.Ten.Token, seen} }
 	x.restart(t)
 	x.cycle(t)
-	first, unmarked := seen.take()
+	first := seen.take()
 	time.Sleep(time.Millisecond)
 	x.cycle(t)
-	second, again := seen.take()
-	if len(first) == 0 || len(second) == 0 || unmarked+again != 0 {
-		t.Fatal(len(first), len(second), unmarked, again)
+	second := seen.take()
+	if len(first) == 0 || len(second) == 0 {
+		t.Fatal(len(first), len(second))
 	}
 	if !slices.MinFunc(second, time.Time.Compare).After(slices.MaxFunc(first, time.Time.Compare)) {
 		t.Fatal("a mark is kept from a run to the next", first, second)

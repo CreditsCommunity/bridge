@@ -96,7 +96,7 @@ type CreditsCfg struct {
 	MaxInFlight int `toml:"max_in_flight"`
 	// SubmitTurn is how long each relayer waits for the one before it to send a certificate to Credits.
 	SubmitTurn Duration `toml:"submit_turn"`
-	// ReadCache has a getter run again only when the state of its contract changed, or a minute after it ran.
+	// ReadCache lets a run of a step take again what it read of a contract whose state is unchanged, for 5 s.
 	ReadCache bool `toml:"read_cache"`
 }
 

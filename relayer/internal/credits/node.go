@@ -282,15 +282,15 @@ func flow(tx *api.Transaction, r **api.TransactionFlowResult_) func(*api.APIClie
 }
 
 // Read runs a getter on the node's own executor: nothing is sent to the network
-// and no fee is paid. A getter that throws is ErrGetterFailed. With EnableReadCache the getter is run only when its
-// answer may have changed.
+// and no fee is paid. A getter that throws is ErrGetterFailed. With EnableReadCache and a ctx of a Round, an answer
+// already read in that round may be given instead.
 func (n *Node) Read(ctx context.Context, source, contract [32]byte, method string, params ...*general.Variant) (*general.Variant, error) {
 	tx := NewGetter(source, contract, method, params, time.Now())
 	if err := checkInvocation(tx.SmartContract); err != nil {
 		return nil, err
 	}
-	if n.cache != nil {
-		return n.cachedRead(ctx, tx, source, contract, method, params)
+	if mark, ok := RoundOf(ctx); ok && n.cache != nil {
+		return n.cachedRead(ctx, mark, tx, source, contract, method, params)
 	}
 	return n.runGetter(ctx, tx, contract, method)
 }

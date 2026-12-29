@@ -128,6 +128,10 @@ func (e *Env) ClaimViaPage(ctx context.Context, i int, id uint64, from PolygonUs
 
 // PageClaim is ClaimViaPage with all that the page saw.
 func (e *Env) PageClaim(ctx context.Context, i int, id uint64, from PolygonUser) (PageClaim, error) {
+	return e.pageClaim(ctx, "https://"+e.founders[i].spec.Listen+"/", id, from)
+}
+
+func (e *Env) pageClaim(ctx context.Context, root string, id uint64, from PolygonUser) (PageClaim, error) {
 	var r PageClaim
 	if err := e.Anvil.fund(ctx, from.Address); err != nil {
 		return r, err
@@ -138,7 +142,7 @@ func (e *Env) PageClaim(ctx context.Context, i int, id uint64, from PolygonUser)
 	out, err := run(ctx, "", []string{"NODE_EXTRA_CA_CERTS=" + e.caPEM}, nil, "node",
 		filepath.Join(e.opts.repo, "relayer", "e2e", "harness", "claimpage.mjs"),
 		filepath.Join(e.opts.repo, "relayer", "claimpage"), e.Anvil.URL, strconv.Itoa(chainID), e.Vault.Hex(), bridge,
-		strconv.FormatUint(id, 10), "https://"+e.founders[i].spec.Listen+"/", from.Address.Hex())
+		strconv.FormatUint(id, 10), root, from.Address.Hex())
 	if err != nil {
 		return r, err
 	}

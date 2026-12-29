@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,7 +37,7 @@ type Anvil struct {
 }
 
 func startAnvil(ctx context.Context, work string) (*Anvil, error) {
-	port, err := freePort()
+	port, err := anvilPort()
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +68,14 @@ func startAnvil(ctx context.Context, work string) (*Anvil, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+// anvilPort is E2E_ANVIL_PORT (a network that stays up has a fixed one, for tunnels), or a free port.
+func anvilPort() (int, error) {
+	if v := os.Getenv("E2E_ANVIL_PORT"); v != "" {
+		return strconv.Atoi(v)
+	}
+	return freePort()
 }
 
 // advance moves the chain's clock by d and mines enough blocks for the finalized one to be of the new time.

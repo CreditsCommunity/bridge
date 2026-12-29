@@ -4,6 +4,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 
 import credits_hook
@@ -13,6 +14,12 @@ class EndNetwork(unittest.TestCase):
     def process(self, directory):
         p = subprocess.Popen(["sleep", "30"], env=dict(os.environ, E2E_LIVE_DIR=directory))
         self.addCleanup(p.kill)
+        # Popen returns while exec may still be laying out the new environment
+        environ = pathlib.Path(f"/proc/{p.pid}/environ")
+        for _ in range(1000):
+            if f"E2E_LIVE_DIR={directory}".encode() in environ.read_bytes():
+                break
+            time.sleep(0.005)
         return p
 
     def test_live_network_ends_its_run(self):

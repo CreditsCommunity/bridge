@@ -9,11 +9,15 @@ so run.sh (CONTRACTS=1 TOKENS=1 FUND=1) runs it as
 It runs $RELAYER_E2E_BIN (relayer/e2e/run.sh with E2E_BUILD_ONLY=1 built it, and the relayers next to it) in the network
 mode on that network and exits with its code; <work_dir>/e2e.json is its report. The environment is run.sh's:
 RELAYER_E2E_BIN, E2E_REPO, CREDITS_NODE, HARNESS_JAR, HARNESS_JDK, E2E_USERS and, when not 7, E2E_RELAYERS.
+
+A network that stays up (live.sh, suite network-live) sets E2E_LIVE_DIR: the hook then ends run.sh when the suite ends,
+by the process id live.sh wrote there.
 """
 import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -62,6 +66,24 @@ def add_node_info(work, node_dir):
     report.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def end_network(environ, code):
+    """Ends run.sh, which would wait for its target sequence, a network that stays up never reaches."""
+    live = environ.get("E2E_LIVE_DIR")
+    if not live:
+        if code:
+            print(f"network suite failed ({code}): stopping run.sh", flush=True)
+            subprocess.run(["pkill", "-TERM", "-f", "ci/testnet/run.sh"])
+        return
+    # only the run.sh of this network: a process id used again does not carry its mark
+    try:
+        pid = int((pathlib.Path(live) / "run.pid").read_text())
+        if f"E2E_LIVE_DIR={live}".encode() in pathlib.Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+            print(f"the network of {live} ends (suite exit {code}): stopping run.sh", flush=True)
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError) as e:
+        print(f"run.sh of {live} is not there: {e}", flush=True)
+
+
 def main(args):
     argv, env = command(args[0], int(args[1]), os.environ)
     code = subprocess.run(argv, env=env).returncode
@@ -70,10 +92,7 @@ def main(args):
     report = pathlib.Path(args[0]) / "e2e.json"
     if out and report.exists():
         shutil.copy(report, out)
-    if code:
-        # run.sh would wait for its target sequence before it reports the failure: stop it now
-        print(f"network suite failed ({code}): stopping run.sh", flush=True)
-        subprocess.run(["pkill", "-TERM", "-f", "ci/testnet/run.sh"])
+    end_network(env, code)
     return code
 
 

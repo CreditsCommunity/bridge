@@ -28,7 +28,7 @@ func TestLiveUsage(t *testing.T) {
 		}
 	}
 	// the usage text says what AMOUNT is and whom a claim pays
-	for _, want := range []string{"before the bridge's fee", "needs no key", "orders "} {
+	for _, want := range []string{"before the bridge's fee", "needs no key", "orders ", "conversion is over"} {
 		if !strings.Contains(liveUsage, want) {
 			t.Errorf("the usage text does not say %q", want)
 		}

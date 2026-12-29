@@ -46,6 +46,10 @@ on:
         type: choice
         options: ['', flows, votes, epoch, release, operator, faults, faults-chain, recovery, network, network-smoke, network-live]
         default: ''
+      wallet_ref:
+        description: With network-live, run the live test of CreditsCommunity/wallet at this ref instead of live_check.sh
+        type: string
+        default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
         type: boolean
@@ -96,7 +100,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.e2e_fresh_executor }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.wallet_ref }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.e2e_fresh_executor }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
   cancel-in-progress: true
 
 permissions:
@@ -698,12 +702,12 @@ jobs:
     needs: e2e-network-node
     if: inputs.e2e == 'network-live'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: ${{ inputs.wallet_ref && 150 || 75 }}
     env:
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       LIVE_DIR: /tmp/credits-live
-      E2E_LIVE_HOURS: '0.1667'
+      E2E_LIVE_HOURS: ${{ inputs.wallet_ref && '1.5' || '0.1667' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -764,8 +768,37 @@ jobs:
             relayer/e2e/live.sh start
 
       - name: Status, fund, deposit, claim, orders and stop
+        if: inputs.wallet_ref == ''
         timeout-minutes: 12
         run: relayer/e2e/live_check.sh
+
+      # the node wallet's own test: it wants a network on which nobody has traded yet
+      - uses: actions/checkout@v4
+        if: inputs.wallet_ref != ''
+        with:
+          repository: CreditsCommunity/wallet
+          ref: ${{ inputs.wallet_ref }}
+          path: wallet
+          submodules: true
+
+      - uses: actions/setup-go@v5
+        if: inputs.wallet_ref != ''
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: wallet/go.sum
+
+      - name: The node wallet's live test
+        if: inputs.wallet_ref != ''
+        timeout-minutes: 65
+        working-directory: wallet
+        run: |
+          git log -1 --format='wallet %H'
+          go generate ./thrift
+          export CREDITS_WALLET_BRIDGE_LIVE="$LIVE_DIR/live.json" CREDITS_WALLET_BRIDGE_LIVE_SH="$GITHUB_WORKSPACE/relayer/e2e/live.sh"
+          export CREDITS_WALLET_BRIDGE_TESTNET_FILE="$LIVE_DIR/wallet-testnet.json"
+          go test -tags bridge_testnet -count=1 -timeout 60m -v -run '^TestBridgeLive$' ./cmd/credits-wallet 2>&1 | tee "$RUNNER_TEMP/wallet.log"
+          grep -q -- '--- PASS: TestBridgeLive ' "$RUNNER_TEMP/wallet.log" # not skipped
+          { echo '### What each wallet action cost'; echo '```'; grep COST "$RUNNER_TEMP/wallet.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stop, and no process of it left
         if: always()

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -52,7 +54,7 @@ func (s *stateNode) TransactionFlow(context.Context, *api.Transaction) (*api.Tra
 }
 
 // serve gives a client of s, with the read cache.
-func serve(t *testing.T, s *stateNode) *credits.Node {
+func serve(t *testing.T, s api.API) *credits.Node {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
@@ -119,6 +121,18 @@ func (b cachedBonds) Channels(ctx context.Context) (ends []contracts.ChannelEnd,
 	return ends, err
 }
 
+// round is one cycle of the watchdog of e, a confirmation depth after the one before, with reads of its own round as
+// the relayer marks each run of a step.
+func (c *wdCluster) round(t *testing.T, e *env) {
+	t.Helper()
+	c.jump(t, 20*time.Second)
+	token := c.W.Address(cert.TargetToken)
+	e.L.Cfg.Contracts.Token = base58.Encode(token[:])
+	of := credits.Round(ctx)
+	must(t, e.L.Refresh(of))
+	must(t, loops.WatchdogStep(of, e.L))
+}
+
 // A slash made from a false claim that Custody never recorded, landed between two rounds of the watchdog, is seen in
 // the next one with the read cache on.
 func TestFalseClaimBetweenRoundsSeenWithReadCache(t *testing.T) {
@@ -127,17 +141,137 @@ func TestFalseClaimBetweenRoundsSeenWithReadCache(t *testing.T) {
 	e := c.Envs[0]
 	stub := &stateNode{of: e.L.Ten.Bonds}
 	e.L.Ten.Bonds = cachedBonds{e.L.Ten.Bonds, serve(t, stub), c.W.Address(cert.TargetBonds)}
-	c.judged(t, e)
+	c.round(t, e)
+	c.round(t, e)
 	e.healthyWatch(t)
 	runs := stub.runs.Load()
-	watch(t, e)
+	c.round(t, e)
 	e.healthyWatch(t)
-	if runs == 0 || stub.runs.Load() != runs {
-		t.Fatal("the unchanged contract is read again", runs, stub.runs.Load())
+	if runs == 0 || stub.runs.Load() == runs {
+		t.Fatal("a round takes what an earlier one read", runs, stub.runs.Load())
 	}
 	c.fabricated(t)
-	c.judged(t, e)
-	if !slices.Contains(checksOf(t, e), "fabricated-slash") || c.pauseKind() == 0 || stub.runs.Load() == runs {
+	c.round(t, e)
+	c.round(t, e)
+	if !slices.Contains(checksOf(t, e), "fabricated-slash") || c.pauseKind() == 0 {
 		t.Fatalf("%v runs %d %d", e.L.Alarms, runs, stub.runs.Load())
 	}
+}
+
+// answering is a node whose contract stays at one state while its getter answers what answer says of its n-th run: a
+// wrong executor, or a block removed while the getter ran.
+type answering struct {
+	api.API
+	runs   atomic.Int64
+	answer func(n int64) string
+}
+
+func (s *answering) SmartContractGet(context.Context, general.Address) (*api.SmartContractGetResult_, error) {
+	return &api.SmartContractGetResult_{Status: &general.APIResponse{},
+		SmartContract: &api.SmartContract{ObjectState: []byte("the state")}}, nil
+}
+
+func (s *answering) TransactionFlow(context.Context, *api.Transaction) (*api.TransactionFlowResult_, error) {
+	return &api.TransactionFlowResult_{Status: &general.APIResponse{}, ID: &api.TransactionId{}, Fee: &general.Amount{},
+		SmartContractResult_: credits.VString(s.answer(s.runs.Add(1)))}, nil
+}
+
+// cachedClaims is Custody whose false claims are read through a node with the read cache.
+type cachedClaims struct {
+	contracts.Custody
+	node *credits.Node
+}
+
+func (c cachedClaims) FalseClaim(ctx context.Context, id uint64) (rec contracts.FalseClaimRec, ok bool, err error) {
+	v, err := c.node.Read(ctx, [32]byte{1}, [32]byte{7}, "getFalseClaim", credits.VLong(int64(id)))
+	if err != nil {
+		return rec, false, err
+	}
+	err = json.Unmarshal([]byte(v.GetVString()), &rec)
+	return rec, err == nil, err
+}
+
+// One wrong answer, the right ones after it: the suspicion is not confirmed by the first one given again.
+func TestOneWrongAnswerIsNotConfirmedByTheReadCache(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	rec := c.genuine(t)
+	wrong := rec
+	wrong.Signer = c.W.Identities[0].Signer.Address()
+	stub := &answering{answer: func(n int64) string {
+		answered := rec
+		if n == 1 {
+			answered = wrong
+		}
+		b, _ := json.Marshal(answered)
+		return string(b)
+	}}
+	e := c.Envs[0]
+	e.L.Ten.Custody = cachedClaims{e.L.Ten.Custody, serve(t, stub)}
+	c.round(t, e)
+	if e.L.WatchdogOK || stub.runs.Load() != 1 {
+		t.Fatal("the wrong answer is no suspicion", e.L.Alarms, stub.runs.Load())
+	}
+	for range 2 {
+		c.round(t, e)
+	}
+	if len(failures(e)) != 0 || !e.L.WatchdogOK || c.pauseKind() != 0 || c.vaultPaused(t) {
+		t.Fatalf("confirmed: %v ok %v runs %d", e.L.Alarms, e.L.WatchdogOK, stub.runs.Load())
+	}
+}
+
+// getPause answers older than the believed one are believed only when they come again over some blocks: one such
+// answer, kept and given again, would come again by itself.
+func TestOneOlderPauseIsNotConfirmedByTheReadCache(t *testing.T) {
+	t.Parallel()
+	stub := &answering{answer: func(n int64) string {
+		if n == 2 {
+			return "1" // the episode before the believed one
+		}
+		return "2"
+	}}
+	node := serve(t, stub)
+	history := &pauses{}
+	head := int64(100)
+	source := contracts.PauseSource{History: history,
+		Members: func(context.Context) ([][32]byte, error) { return [][32]byte{{5}}, nil },
+		Head:    func(context.Context) (int64, error) { return head, nil },
+		Now:     func(context.Context) (int64, error) { return head * 1000, nil },
+		Read: func(ctx context.Context) (contracts.PauseState, error) {
+			v, err := node.Read(ctx, [32]byte{1}, [32]byte{7}, "getPause")
+			if err != nil {
+				return contracts.PauseState{}, err
+			}
+			nonce, err := strconv.ParseUint(v.GetVString(), 10, 64)
+			return contracts.PauseState{Nonce: nonce}, err
+		}}
+	var watch contracts.PauseWatch
+	history.call(90)
+	if p, err := watch.State(credits.Round(ctx), source); err != nil || p.Nonce != 2 {
+		t.Fatal(p, err)
+	}
+	history.call(101) // calls for a read: answered with the episode before
+	head = 110
+	if p, err := watch.State(credits.Round(ctx), source); err == nil && p.Nonce != 2 {
+		t.Fatal("believed at once", p)
+	}
+	head = 130 // well over the blocks an older answer has to stand
+	if p, err := watch.State(credits.Round(ctx), source); err != nil || p.Nonce != 2 {
+		t.Fatal("the older answer was given again and believed", p, err, stub.runs.Load())
+	}
+}
+
+// pauses is a history of pause calls of the member 5, the newest first.
+type pauses struct{ rows []credits.ContractTx }
+
+func (p *pauses) call(seq int64) {
+	p.rows = append([]credits.ContractTx{{ID: credits.TxID{Seq: seq}, Kind: credits.KindCall, Source: [32]byte{5},
+		Method: "pause", State: credits.StateSuccess, StateTx: credits.TxID{Seq: seq + 1}}}, p.rows...)
+}
+
+func (p *pauses) ContractTxs(_ context.Context, _ [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if offset >= int64(len(p.rows)) {
+		return nil, nil
+	}
+	return p.rows[offset:min(offset+limit, int64(len(p.rows)))], nil
 }

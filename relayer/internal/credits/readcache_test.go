@@ -798,6 +798,83 @@ func TestReadCacheOverlappingRuns(t *testing.T) {
 	}
 }
 
+// An equal run that began more than 2 minutes after the one before is a first run: what was answered hours ago
+// confirms nothing now.
+func TestReadCacheOldEvidence(t *testing.T) {
+	for _, x := range []struct {
+		after    time.Duration
+		confirms bool
+	}{{2 * time.Minute, true}, {2*time.Minute + 1, false}, {3 * time.Hour, false}} {
+		c := newCached(t)
+		c.constant()
+		c.read(t, 7)
+		c.after(100, x.after)
+		c.read(t, 7)
+		c.after(5, 6*time.Second)
+		if got := !c.ran(t, 7); got != x.confirms {
+			t.Fatal(x, got)
+		}
+		// the old run being left, the new one is confirmed as any first run is
+		c.after(10, 10*time.Second)
+		c.read(t, 7)
+		if !c.confirmed(t) {
+			t.Fatal(x, "not confirmed again")
+		}
+	}
+}
+
+// A key read again as its 60 s end stays confirmed, however long ago its first run was.
+func TestReadCacheRegularlyReadStaysConfirmed(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.read(t, 7)
+	c.after(10, 10*time.Second)
+	c.read(t, 7)
+	for i := range 10 {
+		c.after(60, time.Duration(60+i)*time.Second)
+		if !c.ran(t, 7) {
+			t.Fatal(i, "not expired")
+		}
+		c.after(30, 50*time.Second)
+		if c.ran(t, 7) {
+			t.Fatal(i, "provisional again")
+		}
+		c.at.Add(-int64(50 * time.Second)) // the next begins 60 to 70 s after the run
+	}
+}
+
+// A confirmed answer is of its state: a changed one has the getter run.
+func TestReadCacheConfirmedAndStateChange(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.read(t, 7)
+	c.after(10, 10*time.Second)
+	c.read(t, 7)
+	if c.ran(t, 7) {
+		t.Fatal("not confirmed")
+	}
+	c.setState("two")
+	if !c.ran(t, 7) {
+		t.Fatal("given under another state")
+	}
+}
+
+// A step back of the node spares no confirmed answer.
+func TestReadCacheConfirmedAndNodeWentBack(t *testing.T) {
+	c := newCached(t)
+	c.constant()
+	c.read(t, 7)
+	c.after(10, 10*time.Second)
+	c.read(t, 7)
+	if c.ran(t, 7) {
+		t.Fatal("not confirmed")
+	}
+	c.sync(t, 99)
+	if !c.ran(t, 7) {
+		t.Fatal("given after the node went back")
+	}
+}
+
 // Two Syncs under way may answer out of order: that is no step back.
 func TestReadCacheSyncOutOfOrder(t *testing.T) {
 	c := newCached(t)

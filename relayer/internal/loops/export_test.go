@@ -1,5 +1,11 @@
 package loops
 
+import (
+	"context"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+)
+
 // SetFoldBuckets sets the bucket roots of one of Custody's folds, so that a test does not need 262,144 records.
 func (e *Env) SetFoldBuckets(n uint64) { e.foldBuckets = n }
 
@@ -38,4 +44,10 @@ func CheckNames() (names []string, alarmOnly []bool) {
 		names, alarmOnly = append(names, c.name), append(alarmOnly, c.alarmOnly)
 	}
 	return names, alarmOnly
+}
+
+// ReadPause is the shared read of Token's pause.
+func ReadPause(r *PauseReads, ctx context.Context, token contracts.Token) error {
+	_, err := r.read(ctx, token, context.WithTimeout)
+	return err
 }

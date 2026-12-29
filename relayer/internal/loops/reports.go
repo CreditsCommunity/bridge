@@ -12,6 +12,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
 const (
@@ -174,7 +175,9 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 		if err := e.loadState(key, &st); err != nil {
 			return err
 		}
+		read := ctx
 		if st.Done && !st.Rechecked && e.Health.Uncertain() >= st.DoneHead {
+			read = credits.NoRound(ctx) // the one look back takes nothing from the read cache
 			// a report lost with its block is sent again, once: it affects only the score
 			st.Done, st.Rechecked, st.LastMs = false, true, 0
 		}
@@ -238,7 +241,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 		if sends+len(chunks) > maxReportSends || !e.verdictOK() { // computing may have outlived the cycle
 			break
 		}
-		n, err := e.sendReport(ctx, key, d, today, now, chunks, &st)
+		n, err := e.sendReport(read, key, d, today, now, chunks, &st)
 		sends += n
 		if err != nil {
 			return err

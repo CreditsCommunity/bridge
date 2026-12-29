@@ -117,6 +117,15 @@ func Read(ctx context.Context, contract [32]byte, method string, began time.Time
 	all.add(kind, who, took)
 }
 
+// Cache records one thing the read cache did for contract: what is "marker" (the state asked), "hit confirmed",
+// "hit provisional", "miss new", "miss blocks", "miss age", "miss behind" or "changed" (the state changed during a
+// read, so nothing was kept). None of them counts as a getter run.
+func Cache(contract [32]byte, what string, began time.Time) {
+	if on {
+		all.add("cache", base58.Encode(contract[:])[:6]+" "+what, time.Since(began))
+	}
+}
+
 // events are the moments, written as they happen: unlike the sums they say when.
 var events struct {
 	mu   sync.Mutex

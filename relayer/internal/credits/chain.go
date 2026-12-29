@@ -143,6 +143,7 @@ func (t ContractTx) Succeeded() bool {
 
 // Sync reads the node's synchronisation state.
 func (n *Node) Sync(ctx context.Context) (SyncInfo, error) {
+	since := n.raised()
 	var r *api.SyncStateResult_
 	err := n.query(ctx, func(c *api.APIClient) (err error) {
 		r, err = c.SyncStateGet(context.Background())
@@ -157,7 +158,31 @@ func (n *Node) Sync(ctx context.Context) (SyncInfo, error) {
 	if r.LastBlock < 0 || r.CurrRound < 0 {
 		return SyncInfo{}, badResponse("negative sync state")
 	}
+	n.saw(r.LastBlock, since)
 	return SyncInfo{LastBlock: r.LastBlock, CurrRound: r.CurrRound}, nil
+}
+
+// raised counts the times latest was raised.
+func (n *Node) raised() uint64 {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	return n.raises
+}
+
+// saw takes a head the node answered to a Sync that began when latest had been raised since times. A head below latest
+// may be of another chain: every answer kept, and every one being read, is dropped. Not when latest was raised after
+// that Sync began: two under way may answer out of order. latest is never lowered, so that no mark is lowered by an
+// older answer: after a real step back nothing is confirmed until the node passes it again.
+func (n *Node) saw(head int64, since uint64) {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	switch latest := n.latest.Load(); {
+	case head > latest:
+		n.latest.Store(head)
+		n.raises++
+	case head < latest && since == n.raises && n.cache != nil:
+		n.cache.drop()
+	}
 }
 
 // Block reads block seq; ErrNotFound if the node does not have it.

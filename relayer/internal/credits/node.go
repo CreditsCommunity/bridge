@@ -8,6 +8,8 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -91,6 +93,12 @@ type Node struct {
 	// of every connection: the check of the address dialled (nil: any) and the bytes one answer may hold
 	control   func(network, address string, c syscall.RawConn) error
 	maxAnswer int
+
+	stranger bool         // a node somebody else named (DialStranger)
+	cache    *readCache   // nil: every Read runs the getter
+	latest   atomic.Int64 // the highest block Sync has answered
+	syncMu   sync.Mutex   // held to raise latest, with raises
+	raises   uint64       // of latest
 }
 
 // Dial makes the client of the node at addr (host:port); it connects on first use.
@@ -117,7 +125,7 @@ func Dial(addr string, timeout time.Duration) *Node {
 // sending.
 func DialStranger(addr string, timeout time.Duration, control func(string, string, syscall.RawConn) error) *Node {
 	n := Dial(addr, timeout)
-	n.control, n.maxAnswer = control, maxStrangerBytes
+	n.control, n.maxAnswer, n.stranger = control, maxStrangerBytes, true
 	return n
 }
 
@@ -279,12 +287,21 @@ func flow(tx *api.Transaction, r **api.TransactionFlowResult_) func(*api.APIClie
 }
 
 // Read runs a getter on the node's own executor: nothing is sent to the network
-// and no fee is paid. A getter that throws is ErrGetterFailed.
+// and no fee is paid. A getter that throws is ErrGetterFailed. With EnableReadCache and a ctx of a Round, an answer
+// already read in that round may be given instead.
 func (n *Node) Read(ctx context.Context, source, contract [32]byte, method string, params ...*general.Variant) (*general.Variant, error) {
 	tx := NewGetter(source, contract, method, params, time.Now())
 	if err := checkInvocation(tx.SmartContract); err != nil {
 		return nil, err
 	}
+	if low, ok := RoundOf(ctx); ok && n.cache != nil && n.latest.Load() > 0 {
+		return n.cachedRead(ctx, low, tx, source, contract, method, params)
+	}
+	return n.runGetter(ctx, tx, contract, method)
+}
+
+// runGetter has the node run the getter of tx.
+func (n *Node) runGetter(ctx context.Context, tx *api.Transaction, contract [32]byte, method string) (*general.Variant, error) {
 	defer meter.Read(ctx, contract, method, time.Now())
 	var r *api.TransactionFlowResult_
 	if err := n.query(ctx, flow(tx, &r)); err != nil {

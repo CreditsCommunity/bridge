@@ -198,6 +198,18 @@ connection of the call in progress.
   of a call that was sent.
 - **Answers** are bounded (32 MiB, 2^18 elements or bytes per list or string, 128 levels of nesting) and checked;
   `Blocks` returns the blocks from `from` downwards, `ContractTxs` the newest transactions first, at most 100 each.
+
+**Read cache.** With `credits.read_cache` (default true) the running relayer's `Node.Read` keeps the answer of a plain
+getter and gives it again while the contract's state, asked with `SmartContractGet` for every read, stays the same
+(`internal/credits/readcache.go`; spec "Keeping what a free getter answered"). After one getter run the answer is
+provisional: for at most 5 s from its start, and never to two rounds 5 blocks or more apart. A second run that begins
+at least `credits.confirmations` blocks (never fewer than 10) and 10 s after the first ended, and answers the same,
+confirms it: it is then given to any round for 60 s. A round is one run of a step, marked by the relayer with
+`Node.Round` and the head of the step's values; a read without a mark, or before the node's first `Sync`, does not use
+the cache. The reads that confirm a relay or a report use no cache. `ReadSigned`, sends, balances, histories, blocks and `DialStranger` nodes are not cached. A binary with the
+`faults` tag counts, in the meter's `cache` lines, the hits (confirmed and provisional), the misses by cause, the reads during which the state
+changed and the states asked, with their time; the `read` lines count only getters that ran.
+
 ## Polygon sources
 
 `internal/evm` reads Polygon through at least 2 RPC providers (`polygon.rpc`); what it returns is what gets minted.

@@ -76,7 +76,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
+| 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth served by a confirmed answer is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
 | 9.30 | 2026-12-28 | Approved by the owner, 2026-12-28. Exchange **`getMarket`**, **`getCreditWindow`** and Token **`getPause`** no longer read the block time: they take the time of the contract's last recorded call, so all three are free getters on a real node. Answer formats unchanged; every other getter and every state-changing method keep the block time. `vwap7` is that of the 7 days before the day of the last recorded call; `getCreditWindow`'s room is the real one or less (hours since that call are not rolled out); `getPause` can still say `kind` 2 after `fullUntil` when no call came since, so the reader compares `fullUntil` with the time of the node's last block (§5.7.3, §5.10). New: Exchange **`getAsksFrom(from, count)`**, a page of the order book from index `from` in `getAsks`' order and format, at most 100 lines (§5.7.3). The relayer believes a plain `getPause` only when it is no older than what it already knows (§5.10) |
@@ -3521,9 +3521,13 @@ it**.
   it; a later equal run renews the 60 s, a hit does not.
 - An equal run that comes too early renews the provisional 5 s and 5 blocks and leaves the first run's end. A different
   answer replaces what was kept, and is provisional. A changed state drops everything kept of the contract.
+- **Evidence ages.** A run that begins more than 2 minutes after the last equal one started is a first run: provisional,
+  and what it repeats does not count. A wrong answer of hours ago and another now do not confirm each other; a key read
+  again as its 60 s end stays confirmed.
 
-**The limit of this rule.** A wait for depth is backed by two runs at least the gap apart that agree under the same
-state, but both may be older than the wait: an executor that is wrong for a full depth can act for up to 60 s longer
+**The limit of this rule.** A wait for depth served by a confirmed answer is backed by two runs at least the gap apart
+that agree under the same state; one served by provisional or direct reads has two different runs, which may be closer,
+as with direct reads alone. The two runs of a confirmed answer may both be older than the wait: an executor that is wrong for a full depth can act for up to 60 s longer
 than it would with direct reads.
 
 A node that answers a head below the highest one read may have gone back to another chain: everything kept, and what is

@@ -43,6 +43,10 @@ const (
 	readCacheApart = 10 * time.Second
 	// readCacheConfirmed is how long a confirmed answer is given, from the start of the last run that confirmed it.
 	readCacheConfirmed = time.Minute
+	// readCacheEvidence is how long after the start of an equal run the next one may begin and count with it: a wrong
+	// answer of hours ago and another now must not confirm each other. A key read again as its confirmed answer
+	// expires stays well within it.
+	readCacheEvidence = 2 * time.Minute
 	// readCacheBackoff is how long the state of a contract is not asked after asking it failed.
 	readCacheBackoff = time.Minute
 	// readCacheMarker is how long the state is waited for after a getter: its answer is there already.
@@ -237,7 +241,8 @@ func (c *readCache) changed(contract [32]byte, state stateHash) {
 }
 
 // put notes a getter run of a round of mark low that answered value, the state being the same before and after it. An
-// equal answer kept is renewed, and confirmed if the run is far enough from its first one; another one is replaced.
+// equal answer kept is renewed, and confirmed if the run is far enough from its first one; another one, or one whose
+// last run is older than readCacheEvidence, is replaced.
 // Nothing is noted of a run under way across a drop.
 func (c *readCache) put(contract [32]byte, state stateHash, key string, value []byte, begin, end stamp, low int64,
 	gen uint64) {
@@ -250,7 +255,7 @@ func (c *readCache) put(contract [32]byte, state stateHash, key string, value []
 	k := c.seen(contract, state)
 	if e := c.byKey[key]; e != nil {
 		a := e.Value.(*keptAnswer)
-		if bytes.Equal(a.value, value) {
+		if bytes.Equal(a.value, value) && begin.at.Sub(a.ranAt) <= readCacheEvidence {
 			if begin.block-a.first.block >= c.gap && begin.at.Sub(a.first.at) >= readCacheApart &&
 				begin.at.After(a.confirmed) {
 				a.confirmed = begin.at

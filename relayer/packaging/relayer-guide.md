@@ -10,7 +10,8 @@ prepare the keys now; the bond and the application come with a signed release.
 
 - A trusted Credits node with the full history (not a pruned one).
 - 100,000 CS in the node's wallet that are **not delegated**, plus a little for fees (the current design; the
-  contracts give the final figure). Other conditions, such as delegations received, are shown by the relayer.
+  contracts give the final figure). Other conditions are shown by the relayer: the node's wallet needs at
+  least 500,000 CS of one-year delegations from other wallets (one donor is enough; a vote can ask for more).
 - At least 6 GB of memory for the node and the relayer together.
 - POL: at least 2 POL on the relayer's gas address, and a few cents on your own Polygon wallet.
 - Your own Polygon wallet (for example MetaMask or a hardware wallet). **Never put its key or recovery phrase
@@ -110,8 +111,8 @@ configuration.
 
 ### Before you vote on an applicant
 
-After the launch you also vote on new applicants. The delegations of an applicant may come from wallets of one
-holder. The relayer shows what may link them:
+After the launch you also vote on new applicants. The delegations of an applicant may come from one wallet, or from
+wallets of one holder, its own included. The relayer shows what may link them:
 
 ```sh
 sudo -u credits-relayer relayer ctl links -config /etc/credits-relayer/config.toml <relayer id or wallet>

@@ -2,12 +2,10 @@ name: State size probe
 
 # How the time of one contract call grows with the serialized state size (0.25 to 8 MB), on the
 # official 1518 and the community executor. Results: artifact state-size-<run id> (state-size-*.csv, .md).
+#
+# An exploratory probe, run by hand only: it drives the executor out of memory on purpose and is always red.
 
 on:
-  push:
-    paths:
-      - 'probes/state-size/**'
-      - '.github/workflows/state-size.yml'
   workflow_dispatch:
 
 concurrency:

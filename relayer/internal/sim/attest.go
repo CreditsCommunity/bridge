@@ -37,7 +37,7 @@ const (
 
 	minDelegation = 500_000_000_000
 	maxDelegation = 100_000_000_000_000
-	maxShare      = 900_000
+	maxShare      = 1_000_000
 )
 
 type exactKey struct {
@@ -232,7 +232,7 @@ func newAttest() *attestModel {
 		base: base{target: cert.TargetAttest, ends: ends("sets", "statuses", ">flags.attest", ">conditionsDays",
 			">participation.attest", "decisions.attest")},
 		flags: flagTable{source: cert.TargetAttest}, exact: map[exactKey]*exactTally{}, elems: map[uint64]*elemTally{},
-		versions: versionSet{}, delegationMin: minDelegation, minDonors: 2, donorMax: 700_000,
+		versions: versionSet{}, delegationMin: minDelegation, minDonors: 1, donorMax: maxShare,
 		out: attestOutputs{days: map[uint64]string{}, open: map[uint64]map[[32]byte]*[3]int64{},
 			closed: map[uint64]string{}},
 	}
@@ -954,7 +954,7 @@ func attestFits(key string, v int64) bool {
 	case "delegationMin":
 		return v >= minDelegation && v <= maxDelegation
 	case "minDonors":
-		return v >= 2 && v <= 64
+		return v >= 1 && v <= 64
 	}
 	return v > 0 && v <= maxShare
 }

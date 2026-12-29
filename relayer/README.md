@@ -1282,7 +1282,8 @@ Notes:
 
 ## Linked wallets behind an applicant
 
-The delegation rule counts donors by wallet, so one holder can fund two wallets and delegate from both. No
+One donor is enough by default (500,000 CS of one-year delegations from wallets other than the node wallet; a vote
+can ask for more donors), and a donor may be a wallet the applicant's holder funds. No
 condition excludes that: one more hop would evade it, it would hit honest donors, and anybody could disqualify a
 rival by sending CS to its donors. Instead, whoever votes is shown what may link the wallets. It changes no
 condition, attestation, vote or signature.
@@ -1586,7 +1587,7 @@ Gov checks only the format of a `param` value; its range is checked by the contr
 the vote, and a decision it refuses is lost with its week. So `propose` and `vote proposal` also warn when a `param`
 value is outside the fixed range of its target: `ownerShare` 0.5 to 0.8, `bridgeFeeRate` and `swapFee` 0 to 0.01,
 `bridgeFee` 0 to 1, `conversionRate` 0 to 0.1, `conversionMax` 0 to 100, `delegationMin` 500000 to 100000000,
-`minDonors` 2 to 64, `maxDonorShare` up to 0.9, `creditsConfirmations` 10 to 10000. Rates and shares are fractions
+`minDonors` 1 to 64, `maxDonorShare` up to 1, `creditsConfirmations` 10 to 10000. Rates and shares are fractions
 (0.005 is 0.5 %). Limits that depend on another value (the fee against the smallest deposit or withdrawal,
 `conversionMin` against `conversionMax`) are not checked before the vote.
 

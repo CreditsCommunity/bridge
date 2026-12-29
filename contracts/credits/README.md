@@ -1433,7 +1433,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getFlag(String nodeWallet, int reason)` | `String` | on flags.attest: seq\|on\|at, all 0 for a flag never set (reason 2: conditions). |
 | `getConditionsDay(long day)` | `String` | The ConditionsDay of an ended day as day\|payloadHash\|payload (payload the ids sorted, `,`-joined), "" when none (or once 4 later ones exist). |
 | `getParticipation(long epoch)` | `String` | The Participation of a closed epoch as epoch\|source\|payloadHash\|payload (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). |
-| `getParams()` | `String` | delegationMin\|minDonors\|maxDonorShare\|blocked(0\|1)\|pending: what the relayers read for the D condition; pending decisions. |
+| `getParams()` | `String` | delegationMin\|minDonors\|maxDonorShare\|blocked(0\|1)\|pending: what the relayers read for the D condition (defaults `500000.000000\|1\|1.000000`: one delegator is enough; a vote sets `minDonors` 1 to 64 and `maxDonorShare` above 0, at most 1.0); pending decisions. |
 | `getVersions()` | `String` | The admitted versions: one version\|retiresAt line each, `\n`-joined (retiresAt -1 = not retiring). |
 
 #### Tally (`CsUsdcTally`)

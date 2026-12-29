@@ -23,8 +23,8 @@ var paramRanges = map[string]paramRange{
 	"conversionMax":        {"Mint takes", "0", "100"},
 	"ownerShare":           {"Rewards takes", "0.5", "0.8"},
 	"delegationMin":        {"Attest takes", "500000", "100000000"},
-	"minDonors":            {"Attest takes", "2", "64"},
-	"maxDonorShare":        {"Attest takes", "0.000001", "0.9"},
+	"minDonors":            {"Attest takes", "1", "64"},
+	"maxDonorShare":        {"Attest takes", "0.000001", "1"},
 	"creditsConfirmations": {"Custody takes", "10", "10000"},
 }
 

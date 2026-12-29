@@ -1,0 +1,9 @@
+{"args":[],"type":"string","ret":"0|0|0"}
+{"args":[],"type":"string","ret":"3|0|3"}
+{"args":[],"type":"string","ret":"4|0|4"}
+{"args":[],"type":"string","ret":"5|0|5"}
+{"args":[],"type":"string","ret":"45|0|45"}
+{"args":[],"type":"string","ret":"59|0|59"}
+{"args":[],"type":"string","ret":"66|0|66"}
+{"args":[],"type":"string","ret":"78|0|78"}
+{"args":[],"type":"string","ret":"79|0|79"}

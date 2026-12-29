@@ -1,0 +1,1158 @@
+name: Relayer
+
+# The bridge relayer (relayer/, see relayer/README.md). Jobs are added below `unit` by the later
+# tasks of the plan (docs/superpowers/plans/2026-12-11-relayer.md); each one is a new key under `jobs:`.
+# Heavy suites run on GitHub Actions only, on dispatch (plan, Global Constraints).
+
+on:
+  push:
+    paths:
+      - 'relayer/**'
+      - 'testvectors/**'
+      - 'probes/network/bridge_net.py'
+      - 'contracts/evm/src/**'
+      - 'contracts/evm/foundry.toml'
+      - 'contracts/evm/remappings.txt'
+      - 'contracts/credits/tools/**'
+      - 'contracts/credits/gen/**'
+      - 'contracts/credits/manifest.json'
+      - '.github/actions/credits-executors/**'
+      - '.github/workflows/relayer.yml'
+  pull_request:
+    paths:
+      - 'relayer/**'
+      - 'testvectors/**'
+      - 'probes/network/bridge_net.py'
+      - 'contracts/evm/src/**'
+      - 'contracts/evm/foundry.toml'
+      - 'contracts/evm/remappings.txt'
+      - 'contracts/credits/tools/**'
+      - 'contracts/credits/gen/**'
+      - 'contracts/credits/manifest.json'
+      - '.github/actions/credits-executors/**'
+      - '.github/workflows/relayer.yml'
+  workflow_dispatch:
+    inputs:
+      replay:
+        description: Replay the recorded histories on the real executor, confined (about 27 minutes)
+        type: boolean
+        default: false
+      load:
+        description: Measure the load suite of the end-to-end harness (plan Task 38c, about 20 minutes)
+        type: boolean
+        default: false
+      e2e:
+        description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
+        type: choice
+        options: ['', flows, votes, epoch, release, operator, faults, faults-chain, recovery, network, network-smoke]
+        default: ''
+      attacks:
+        description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
+        type: boolean
+        default: false
+      attack_suite:
+        description: Run only this attack suite, on both executors
+        type: choice
+        options: ['', attacks, attacks-coalition, attacks-burn, attacks-credit, attacks-debits]
+        default: ''
+      stress:
+        description: Run one stress test of the relayer on the simulated chains, and nothing else
+        type: string
+        default: ''
+      stress_seed:
+        description: The first seed of the stress test
+        type: string
+        default: '1'
+      e2e_stress:
+        description: Run one stress suite of the end-to-end harness, and nothing else
+        type: choice
+        options: ['', stress-load, stress-attack, stress-soak, stress-outage, network-stress]
+        default: ''
+      e2e_stress_args:
+        description: Its settings (relayer/e2e/scenarios/stress.go), e.g. n=20+100,seed=1,minutes=300
+        type: string
+        default: ''
+      e2e_stress_relayers:
+        description: Its relayers (network-stress too, on the five nodes)
+        type: string
+        default: '7'
+      e2e_stress_turn:
+        description: Its relayers' submit_turn (15s is the default of operators)
+        type: string
+        default: '5s'
+      e2e_readers:
+        description: In the load and stress suites, an executor of its own for each relayer's reads
+        type: boolean
+        default: false
+      e2e_fresh_executor:
+        description: In the stress suites on the simulated chains, a fresh executor per wave
+        type: boolean
+        default: false
+      fixtures:
+        description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
+        type: boolean
+        default: false
+
+# one run per ref at a time
+concurrency:
+  # a dispatched suite cancels neither the push's run nor another suite's
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.e2e_fresh_executor }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: '1.22'
+  GOTOOLCHAIN: local
+
+jobs:
+  unit:
+    name: Unit (Thrift generation, go vet, go test)
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Generate, vet, test
+        run: make -C relayer gen test
+
+      # the release archive: its layout, and the same bytes from two builds
+      - name: Release archive
+        run: relayer/scripts/test-dist.sh
+
+      # the fault switches (internal/faults) exist only with this tag; the run above is the build without them
+      - name: Vet and test with fault injection
+        run: cd relayer && go vet -tags faults ./... && go test -tags faults -timeout 20m ./...
+
+  # The acceptance scenarios of plan Task 36: relayers with fault injection on the simulated chains. Their own tag
+  # keeps them out of `unit`. The last group takes whatever the others do not, so no new test is left out.
+  sim-acceptance:
+    name: Acceptance on the simulated chains (${{ matrix.group }})
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: withheld
+            tests: -run 'Withheld|NMinus' -skip 'WithheldPerType'
+          - group: withheld-types
+            tests: -run 'WithheldPerType' -skip 'WithheldPerType/^(Payout|Participation|ConditionsDay)$'
+          # the three types that need a week or two days lived hour by hour
+          - group: withheld-weekly
+            tests: -run 'WithheldPerType/^(Payout|Participation|ConditionsDay)$'
+          - group: slashing
+            tests: -run 'Slash|Coalition|FalseClaim' -skip 'Withheld|NMinus'
+          - group: load
+            tests: -run 'Pause|Spam|Offline|Timed' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
+          - group: scenario16
+            tests: -run 'Scenario16' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed'
+          - group: members
+            tests: -run 'Rotation|Genesis|MajorityShrink|Unbonded'
+          - group: two-lives-and-bar
+            tests: -run 'Rotates16|LeaversRaise'
+          - group: rest
+            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed|Scenario16|Rotat|Genesis|MajorityShrink|LeaversRaise|Unbonded'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Scenarios
+        env:
+          TMPDIR: /dev/shm
+        run: |
+          make -C relayer gen
+          cd relayer
+          go vet -tags 'faults acceptance' ./internal/acceptance
+          go test -v -tags 'faults acceptance' -parallel 4 -timeout 9m ${{ matrix.tests }} ./internal/acceptance
+
+  claim-page:
+    name: Claim page (node --test, vendored ethers)
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Vendored ethers is the committed file
+        working-directory: relayer/claimpage/vendor
+        run: sha256sum -c SHA256SUMS
+      - name: Tests
+        run: node --test relayer/claimpage/
+      - name: Console page script
+        run: node --test relayer/internal/console/assets/
+
+  tx-vectors:
+    name: Credits transaction vectors (regenerate and diff)
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # the node's signing scripts and IDL (0b6e6d0, as scripts/fetch-idl.sh) the vectors come from
+      NODE_REF: 46e60fcfc760d1574a701da55f88defb8e215a5d
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Regenerate and diff
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+          "$RUNNER_TEMP/venv/bin/python" relayer/scripts/gen_tx_vectors.py node
+          git diff --exit-code -- relayer/internal/credits/testdata/tx_vectors.json
+
+  vault-abi:
+    name: Vault ABI (regenerate and diff)
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Install dependencies (pinned, see contracts/evm/README.md)
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+      - name: Regenerate and diff
+        run: |
+          make -C relayer abi
+          git diff --exit-code -- relayer/internal/evm/vaultabi/vault.json
+
+  # the relayer against the real vault on a local Anvil (plan Task 37): no public RPC, fixed test keys
+  anvil:
+    name: Vault round trips, pause gas and call traces on Anvil
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ANVIL_REQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Build the vault
+        working-directory: contracts/evm
+        run: |
+          "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+          forge build --skip test --skip script
+
+      - name: Anvil tests
+        run: |
+          make -C relayer gen
+          cd relayer && go test -tags anvil -count=1 -timeout 5m -v ./internal/evm -run Anvil
+
+  # the harness node (relayer/e2e/harnessnode) on the real contracts, the Polygon RPC proxy on a real Anvil and the
+  # relayer's Credits client against the harness node; one executor (plan Task 38)
+  harness-node:
+    name: Harness node, RPC proxy (executor, Anvil)
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # the node's executor harness and Thrift IDL; its executor is executor-community-4, started in its module form
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      HARNESS_REQUIRE_EXECUTOR: '1'
+      E2E_REQUIRE_ANVIL: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # the version evm-vault.yml pins
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      - name: Harness node
+        run: |
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            python3 -m pytest relayer/e2e/harnessnode -v -p no:cacheprovider
+
+      - name: RPC proxy
+        run: make -C relayer gen && cd relayer && go test -v -count=1 ./e2e/rpcproxy
+
+      - name: The relayer's Credits client against the harness node
+        run: |
+          cd relayer
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            go test -tags e2enode -v -count=1 -timeout 10m ./e2e/harnessnode
+
+      # one history of the harness node through internal/archive, on its confined executor (short: the histories of the
+      # whole scenario are the `replay` job's, on a dispatch)
+      - name: Replay of a contract history of the harness node
+        run: |
+          cd relayer
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            go test -tags 'e2enode replay' -v -count=1 -timeout 10m -run TestReplayHarnessNodeHistory ./e2e/harnessnode
+
+  # the real relayer processes against the ten real contracts (harness node) and the real vault (Anvil), each relayer as
+  # an OS user of its own (plan Task 38, relayer/e2e); everything local, fixed test keys
+  e2e-smoke:
+    name: End-to-end smoke (3 relayers, one executor, ${{ matrix.build }} build)
+    if: ${{ !inputs.stress && !inputs.e2e_stress }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # release: built as released, with no tags, so without the fault switches
+        build: [faults, release]
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_USERS: relayer1,relayer2,relayer3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Smoke
+        env:
+          E2E_RELEASE: ${{ matrix.build == 'release' && '1' || '' }}
+        run: HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work smoke
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-smoke-logs-${{ matrix.build }}
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+          retention-days: 7
+
+  # one suite of the end-to-end harness with seven relayers, on demand, on both executors (plan Task 39)
+  e2e-harness:
+    name: End-to-end ${{ inputs.e2e }} (${{ matrix.executor }} executor)
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e != '' && !startsWith(inputs.e2e, 'network')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        executor: [community, official]
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_USERS: relayer1,relayer2,relayer3,relayer4,relayer5,relayer6,relayer7
+      E2E_RELAYERS: '7'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Suite
+        env:
+          SUITE: ${{ inputs.e2e }}
+          EXECUTOR: ${{ matrix.executor }}
+          # what each step, read and getter took, minute by minute (relayer/internal/meter, e2e/harnessnode/meter.py)
+          E2E_METER: ${{ inputs.e2e == 'epoch' && '60' || '' }}
+          E2E_FRESH_EXECUTOR: ${{ inputs.e2e == 'epoch' && '1' || '' }}
+        run: |
+          jar="$COMMUNITY_JAR"
+          [ "$EXECUTOR" = official ] && jar="$OFFICIAL_JAR"
+          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ inputs.e2e }}-${{ matrix.executor }}
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+          retention-days: 7
+
+  # the network suite on five real nodes (plan Task 40). The node is built by a job of its own: the caches it saves
+  # keep the run's job within its time
+  e2e-network-node:
+    name: Node of the private network (build and cache)
+    if: github.event_name == 'workflow_dispatch' && (startsWith(inputs.e2e, 'network') || inputs.e2e_stress == 'network-stress')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: community-v4.2.532-community.20.5.2
+          hook: relayer/e2e/credits_hook.py
+
+  # three suites, each with a network of its own: one does not fit 75 minutes
+  e2e-network:
+    name: End-to-end ${{ matrix.suite }} on five real nodes
+    needs: e2e-network-node
+    concurrency:
+      group: e2e-network-${{ github.ref }}-${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        # the restart test stops the last node, once, in the suite network; network-smoke runs alone, first
+        suite: ${{ fromJSON(inputs.e2e_stress == 'network-stress' && '["network-stress"]' || inputs.e2e == 'network-smoke' && '["network-smoke"]' || '["network","network-faults","network-false-claim","network-coalition"]') }}
+    env:
+      E2E_NET_SUITE: ${{ matrix.suite }}
+      E2E_STRESS: ${{ inputs.e2e_stress_args }}
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
+      # each node runs its own executor: with at most five relayers, each reads on one of its own
+      E2E_RELAYERS: ${{ inputs.e2e_stress == 'network-stress' && inputs.e2e_stress_relayers || '' }}
+      E2E_RELAYER_METER: '10'
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_REPO: ${{ github.workspace }}
+      E2E_USERS: relayer1,relayer2,relayer3,relayer4,relayer5,relayer6,relayer7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node, executors and the network suite as tokens.py
+        uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: ${{ env.NODE_REF }}
+          hook: relayer/e2e/credits_hook.py
+
+      # the relayers replay, and the odd nodes run, the community executor of the node's own release
+      - name: Executors of the node's release
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it, and the run's
+      # directories are under /tmp
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Relayer binaries
+        run: |
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk E2E_BUILD_ONLY=1 relayer/e2e/run.sh /tmp/e2e-build
+          echo "RELAYER_E2E_BIN=/tmp/e2e-build/bin/relayer-e2e" >> "$GITHUB_ENV"
+
+      - name: Run private network
+        timeout-minutes: 68
+        working-directory: node
+        env:
+          NODES: '5'
+          # the suites are over by about block 3500; at 1.8 blocks a second 6000 took all of the 55 minutes
+          TARGET_SEQ: ${{ matrix.suite == 'network-stress' && '6000' || '5000' }}
+          TIMEOUT_MIN: '55'
+          RESTART_AT: ${{ matrix.suite == 'network' && '3000' || '0' }}
+          CONTRACTS: '1'
+          TOKENS: '1'
+          TOKENS_VIA: '1'
+          FUND: '1'
+          LOAD_SECONDS: '60'
+          WORK: /tmp/testnet-run
+        run: |
+          export EXECUTOR_JAR="$COMMUNITY_JAR" EXECUTOR_JAR_ALT="$OFFICIAL_JAR" JAVA_HOME="$PROBE_JDK"
+          export HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk
+          ci/testnet/run.sh build/client/node
+
+      - name: Scenario result
+        if: always()
+        run: |
+          tail -150 /tmp/testnet-run/tokens.log 2>/dev/null || echo "no tokens.log"
+          cat /tmp/testnet-run/e2e.json 2>/dev/null || echo "no e2e.json"
+          { echo '```'; cat /tmp/testnet-run/e2e/summary.txt 2>/dev/null || echo "no summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # the logs hold no key: keys are in the relayers' own directories and the nodes' folders, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.suite }}
+          path: |
+            /tmp/testnet-run/e2e.json
+            /tmp/testnet-run/e2e/logs
+            /tmp/testnet-run/e2e/summary.txt
+            /tmp/testnet-run/tokens.log
+            /tmp/testnet-run/fund.log
+            /tmp/testnet-run/n*/node.log
+            /tmp/testnet-run/n*/executor.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # the attack suites, on demand: one bridge and one job each
+  e2e-attacks:
+    name: End-to-end ${{ matrix.suite }} (${{ matrix.executor }} executor)
+    if: github.event_name == 'workflow_dispatch' && (inputs.attacks || inputs.attack_suite != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.attack_suite && format('["{0}"]', inputs.attack_suite) || '["attacks","attacks-coalition","attacks-burn","attacks-credit","attacks-debits"]') }}
+        executor: [community, official]
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_USERS: relayer1,relayer2,relayer3,relayer4,relayer5,relayer6,relayer7
+      E2E_RELAYERS: '7'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Suite
+        env:
+          SUITE: ${{ matrix.suite }}
+          EXECUTOR: ${{ matrix.executor }}
+        run: |
+          jar="$COMMUNITY_JAR"
+          [ "$EXECUTOR" = official ] && jar="$OFFICIAL_JAR"
+          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.suite }}-${{ matrix.executor }}
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+          retention-days: 7
+
+  # the load suite, on demand: the measurement of several transactions in flight
+  e2e-load:
+    name: End-to-end load (20 deposits together)
+    if: github.event_name == 'workflow_dispatch' && inputs.load
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_USERS: relayer1,relayer2,relayer3
+      E2E_READERS: ${{ inputs.e2e_readers && '1' || '' }}
+      E2E_RELAYER_METER: '10'
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Load
+        run: HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work load
+
+      - name: Figures
+        if: always()
+        run: |
+          { echo '```'; cat /tmp/e2e-work/summary.txt 2>/dev/null || echo "no summary.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-load-logs
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+            /tmp/e2e-work/load.json
+            /tmp/e2e-work/summary.txt
+          retention-days: 7
+
+  # the stress suites, on demand: one bridge, one job (relayer/e2e/scenarios/stress.go)
+  e2e-stress:
+    name: End-to-end ${{ inputs.e2e_stress }} (${{ inputs.e2e_stress_relayers }} relayers, ${{ inputs.e2e_stress_args }})
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.e2e_stress, 'stress-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_RELAYERS: ${{ inputs.e2e_stress_relayers }}
+      E2E_STRESS: ${{ inputs.e2e_stress_args }}
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
+      E2E_READERS: ${{ inputs.e2e_readers && '1' || '' }}
+      E2E_FRESH_EXECUTOR: ${{ inputs.e2e_fresh_executor && '1' || '' }}
+      E2E_RELAYER_METER: '10'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          E2E_USERS=$(seq -s, -f 'relayer%g' 1 "$E2E_RELAYERS")
+          echo "E2E_USERS=$E2E_USERS" >> "$GITHUB_ENV"
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      # vmstat says whether the runner, and not the bridge, is what gave
+      - name: Suite
+        timeout-minutes: 345
+        env:
+          SUITE: ${{ inputs.e2e_stress }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/machine"
+          nproc && free -m
+          vmstat -t 30 > "$RUNNER_TEMP/machine/vmstat.log" &
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
+
+      - name: Figures
+        if: always()
+        run: |
+          { echo '```'; cat /tmp/e2e-work/summary.txt 2>/dev/null || echo "no summary.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_relayers }}-${{ github.run_id }}
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+            /tmp/e2e-work/summary.txt
+            ${{ runner.temp }}/machine
+          retention-days: 7
+
+  fixtures:
+    name: Contract fixtures (real answers of the ten contracts, generated twice)
+    if: github.event_name == 'workflow_dispatch' && inputs.fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75        # two runs of about 22 minutes each
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+      # the node whose executor harness the contract tests use (contract.yml NODE_REF)
+      NODE_REF: community-v4.2.532-community.16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet pytest thriftpy2 base58 -r tools/vectors/requirements.txt
+
+      - name: Generate twice and compare
+        run: |
+          for n in 1 2; do
+            python3 relayer/scripts/gen_fixtures.py --node node --jar "$OFFICIAL_JAR" --jdk "$PROBE_JDK" \
+              --executor official --work "fixtures-run-$n" --out "testdata-$n"
+          done
+          diff -r testdata-1 testdata-2
+          du -sh testdata-1
+
+      # drift: the committed fixtures are what the built contracts answer today (the upload below has the new ones)
+      - name: Compare with the committed fixtures
+        run: diff -r relayer/internal/contracts/testdata testdata-1
+
+      - name: Upload fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 7
+          name: contract-fixtures-${{ github.run_id }}
+          path: |
+            testdata-1/
+            fixtures-run-1/executor/executor.log
+          if-no-files-found: ignore
+
+  # the replayer of the source archive on the real contracts and a real executor (plan Task 20): the contracts are
+  # driven through the scenario of the fixtures, and each replayed history must answer as the contract does
+  replay:
+    if: github.event_name == 'workflow_dispatch' && inputs.replay   # about 27 minutes: before a review gate and after changes to internal/archive
+    name: Replay of the contracts' history (community executor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      REPLAY_REQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2==0.7.3 base58==2.2.0 -r tools/vectors/requirements.txt
+
+      # fails within a minute when the JVM does not run under the Landlock rules and the seccomp filter
+      - name: The executor starts confined
+        run: |
+          make -C relayer gen
+          cd relayer
+          REPLAY_JAR="$COMMUNITY_JAR" REPLAY_JDK="$PROBE_JDK" \
+            go test -tags replay -v -count=1 -timeout 5m -run TestRealExecutorStartsConfined ./internal/archive
+
+      - name: Histories of the real contracts
+        run: |
+          python3 relayer/scripts/gen_replay_history.py --node node --jar "$COMMUNITY_JAR" --jdk "$PROBE_JDK" \
+            --executor community --work "$RUNNER_TEMP/replay-run" --out "$RUNNER_TEMP/replay"
+
+      - name: Replay them
+        run: |
+          cd relayer
+          REPLAY_HISTORY="$RUNNER_TEMP/replay" REPLAY_JAR="$COMMUNITY_JAR" REPLAY_JDK="$PROBE_JDK" \
+            go test -tags replay -v -count=1 -timeout 30m -run TestReplayRealContracts ./internal/archive
+
+      - name: Upload the histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 7
+          name: replay-histories-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay/*.json
+          if-no-files-found: ignore
+
+  # The stress tests on the simulated chains (relayer/internal/acceptance/chaos_test.go and those beside it),
+  # on a dispatch only. A failure names its seed; CHAOS_SEED repeats it on any machine.
+  stress:
+    name: Stress (${{ inputs.stress }}, part ${{ matrix.part }})
+    if: github.event_name == 'workflow_dispatch' && inputs.stress != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: ${{ fromJSON(startsWith(inputs.stress, 'chaos') && '[0, 1, 2, 3]' || startsWith(inputs.stress, 'life') && '[0, 1]' || inputs.stress == 'store' && '[0, 1, 2]' || '[0]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Stress
+        env:
+          TMPDIR: ${{ inputs.stress != 'store' && '/dev/shm' || '' }}
+          STRESS: ${{ inputs.stress }}
+          SEED: ${{ inputs.stress_seed }}
+          PART: ${{ matrix.part }}
+        run: |
+          make -C relayer gen
+          cd relayer
+          go test -c -tags 'faults acceptance' -o "$RUNNER_TEMP/stress.test" ./internal/acceptance
+          cd internal/acceptance
+          case "$STRESS" in
+            chaos)    export CHAOS_SEEDS=60 CHAOS_SEED=$((SEED + PART * 60)) run=TestChaos ;;
+            chaos-hard)  export CHAOS_STORM=60 CHAOS_ROUNDS=200 CHAOS_SEEDS=30 CHAOS_SEED=$((SEED + PART * 30)) run=TestChaos ;;
+            chaos-liars) export CHAOS_LIARS=2 CHAOS_SEEDS=30 CHAOS_SEED=$((SEED + PART * 30)) run=TestChaos ;;
+            chaos-16) export CHAOS_N=16 CHAOS_SEEDS=12 CHAOS_SEED=$((SEED + PART * 12)) run=TestChaos ;;
+            life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            # a fault of a relayer about every two weeks, a key change a month, a member less every other month
+            life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-30)  export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_GENESIS=1 LIFE_STOP=30 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SELLERS=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-genesis) export LIFE_DAYS=180 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            # without the cycles a real hour has: a signer set then waits for ever for the history of Bonds, and the bridge pauses
+            life-pause) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_STOP=96 LIFE_SELLERS=0 LIFE_CATCHUP=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            faults)   export STRESS_FAULTS=1 run='TestStress.*' ;;
+            costs)    export COSTS_N=3,7,16 run=TestCosts ;;
+            store)    sizes=(100000 300000 1000000); export STORE_RECORDS=${sizes[$PART]} run=TestLargeStore ;;
+            *)        echo "no stress test $STRESS: chaos, chaos-hard, chaos-liars, chaos-16, life, life-calm, life-30, life-60, life-genesis, life-pause, life-16, store, costs, faults"; exit 1 ;;
+          esac
+          set -o pipefail
+          "$RUNNER_TEMP/stress.test" -test.run "^$run\$" -test.v -test.parallel 4 -test.timeout 340m 2>&1 \
+            | tee "$RUNNER_TEMP/stress.log" | grep -vE '^ +chaos_test.go:[0-9]+: (round|relayer) |^  TRACE'
+          # a run that found no test, or skipped it, is no result
+          grep -q '^--- PASS' "$RUNNER_TEMP/stress.log"
+          ! grep -q -- '--- SKIP' "$RUNNER_TEMP/stress.log"
+
+      - name: Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-${{ inputs.stress }}-${{ inputs.stress_seed }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/stress.log
+          retention-days: 7

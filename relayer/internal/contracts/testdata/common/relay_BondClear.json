@@ -1,0 +1,19 @@
+{
+ "contract": "Bonds",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "BondClear"
+  },
+  {
+   "v_string": "0x971014c3541c2926d4ceb82be9fb2f9ab3a4c2969504e6b4763d4cbc72ff5d06|3|1714521600000"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0x74120cfd0564cda0bef6405e5ec36d2f12f24a3f333339d8f020aba86a1e36a210c6d3fe957378f40ed2dde2767fce3b7064530ae7acdb9ca085471ba85a74691b0xd3770d4df1f47685bd3a7e7b1d68ebbef0f3b5c61776d2b490e70b34fc78b772636ce8d60d72704dc86a9beea0bc137591394c0e0ff86061d0471ffbc07a584b1b"
+  }
+ ],
+ "answer": "applied"
+}

@@ -1,0 +1,2 @@
+{"args":[],"type":"string","ret":""}
+{"args":[],"type":"string","ret":"0x5a000833189fe78d41fa62059488a10bc7cc804652306b6f99378f7e186e8e47"}

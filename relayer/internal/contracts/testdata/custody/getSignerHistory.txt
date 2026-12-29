@@ -1,0 +1,4 @@
+{"args":[{"v_int":0},{"v_int":3}],"type":"string","ret":""}
+{"args":[{"v_int":999999},{"v_int":3}],"type":"string","ret":""}
+{"args":[{"v_int":0},{"v_int":3}],"type":"string","ret":"0x1244ba2ae718a5541f6d28d813dcdc7b08794fdc|9qBZzmpWRseQwv5MnbsMycGtUc9rF9oddv5p7uezpB9p|0\n0x217fd8407ce9034ae72d358b9ec7507c7d829777|BfLPHt7sVc4DDxiHVZ8NjHFyFUbCzC62DUbiDEUfDPLn|0\n0x26f42c434a0ac441771e628db0a036cd9260453a|EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa|0"}
+{"args":[{"v_int":0},{"v_int":3}],"type":"string","ret":"0x1244ba2ae718a5541f6d28d813dcdc7b08794fdc|9qBZzmpWRseQwv5MnbsMycGtUc9rF9oddv5p7uezpB9p|0\n0x217fd8407ce9034ae72d358b9ec7507c7d829777|BfLPHt7sVc4DDxiHVZ8NjHFyFUbCzC62DUbiDEUfDPLn|0\n0x26f42c434a0ac441771e628db0a036cd9260453a|EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa|1"}

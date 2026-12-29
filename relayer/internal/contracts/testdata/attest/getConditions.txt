@@ -1,0 +1,9 @@
+{"args":[{"v_long":0}],"type":"string","ret":""}
+{"args":[{"v_long":5}],"type":"string","ret":""}
+{"args":[{"v_long":999999}],"type":"string","ret":""}
+{"args":[{"v_long":0}],"type":"string","ret":"0|0|0|0|uuuu|uuuu|0|0|1|CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4"}
+{"args":[{"v_long":5}],"type":"string","ret":"5|0|0|0|uuuu|uuuu|0|5|0|BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}
+{"args":[{"v_long":5}],"type":"string","ret":"5|1699920000000|0|19675|uuuu|1111|0|5|1|BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}
+{"args":[{"v_long":5}],"type":"string","ret":"5|1699920000000|0|19675|uuuu|uuuu|0|5|1|BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}
+{"args":[{"v_long":5}],"type":"string","ret":"5|1699920000000|0|19808|uuuu|uuuu|0|5|1|BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}
+{"args":[{"v_long":5}],"type":"string","ret":"5|1699920000000|0|19808|uuuu|uuuu|0|5|2|BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}

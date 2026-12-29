@@ -1,0 +1,7 @@
+{"args":[{"v_string":"Genesis"},{"v_string":"0"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"SignerSet"},{"v_string":"1"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"Slashed"},{"v_string":"0"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"SignerSet"},{"v_string":"2"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"SignerSet"},{"v_string":"3"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"SignerSet"},{"v_string":"4"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"SignerSet"},{"v_string":"5"}],"type":"string","ret":"applied"}

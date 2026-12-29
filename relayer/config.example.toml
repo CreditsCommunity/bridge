@@ -1,0 +1,154 @@
+# Relayer configuration. Copy it, fill in the empty values and keep it readable
+# by the relayer user only if the RPC URLs carry API keys.
+# An unknown key is an error. Durations are written as "2s", "5m", "1h".
+# Paths must be absolute.
+
+[credits]
+# Thrift API of the operator's own Credits node (host:port).
+node_api = "127.0.0.1:9090"
+# The relayer's own 0600 copy of the node wallet key, inside keys.dir.
+node_key_file = "/var/lib/credits-relayer/keys/node.key"
+# Maximum fee of each Credits call, in CS (at least 0.03).
+max_fee_cs = "0.1"
+# transactions of the node wallet at once, besides the two places kept for the emergency pause and its reads (1 to 32)
+max_in_flight = 8
+# how long each relayer waits for the one before it to send a certificate to Credits (0 to 60s)
+submit_turn = "15s"
+# Depth at which a Credits record is signed (at least 10).
+confirmations = 10
+# Alarm when the node wallet holds less CS than this.
+min_balance_cs = "20"
+
+[contracts]
+# Contract keys in base58. Registry and Bonds exist from the first wave.
+registry = ""
+bonds = ""
+# The other eight stay empty until the second wave is deployed.
+token = ""
+mint = ""
+custody = ""
+exchange = ""
+attest = ""
+tally = ""
+rewards = ""
+gov = ""
+
+[polygon]
+# Polygon Amoy testnet. Mainnet is chain_id = 137, for example with
+# https://polygon-rpc.com and https://polygon-bor-rpc.publicnode.com.
+# Endpoint availability is TO VERIFY at deployment (spec 13.2 item 12).
+chain_id = 80002
+# Address of the UsdcVault contract; empty before the genesis.
+vault = ""
+# Block the vault was deployed in (required with vault): the deposit scan
+# starts there. A higher value raises the alarm deposit-gap.
+vault_deploy_block = 0
+# At least two independent RPC sources; they must agree.
+rpc = [
+  "https://rpc-amoy.polygon.technology",
+  "https://polygon-amoy-bor-rpc.publicnode.com",
+]
+# Polygon signing key (evmSigner), inside keys.dir. relayer setup makes it, and writes its address to
+# RelayerSignerPublic.txt beside it.
+signer_key_file = "/var/lib/credits-relayer/keys/RelayerSignerPrivate.txt"
+# Key of the account that pays the vault transactions, inside keys.dir.
+submitter_key_file = "/var/lib/credits-relayer/keys/RelayerGasPrivate.txt"
+# The operator's Polygon wallet (0x address); not the signing key's address.
+polygon_wallet = ""
+# A claim sent through another contract is read from debug_traceTransaction. Two RPCs above must give it and agree;
+# true takes one alone, which could hide a claim from you (it cannot frame anyone).
+trust_one_trace_source = false
+# Blocks per log query.
+log_window = 5000
+# Alarm below this POL balance: the submitter pays vault gas first and is
+# refunded by the gas pool; keep a small POL balance.
+min_submitter_pol = "2"
+# Pay the vault's queued claims from the submitter. The gas is not refunded (spec 7.10).
+queue_payments = true
+# A queued claim below this many USDC is left to the claim page's button. 0.1 is about the gas of one payment at the
+# highest price the relayer pays (200,000 gas at 500 gwei = 0.1 POL), taking POL at 1 USD or less.
+queue_min_usdc = "0.1"
+
+[keys]
+# Key directory: mode 0700, key files 0600, owned by the relayer user.
+dir = "/var/lib/credits-relayer/keys"
+# The node's data directory; keys.dir must be outside it.
+node_data_dir = "/var/lib/credits-node"
+# OS user of the node; the relayer refuses to run as it.
+node_user = "credits"
+# Test networks only (chain_id 31337): allow the node's user.
+insecure_same_user = false
+
+[publish]
+# Directory of the published files (certificates, claims, archive).
+dir = "/var/lib/credits-relayer/public"
+# Listen address of the HTTP server; empty if another server serves dir.
+listen = ":8443"
+# TLS certificate and key of that server (both or neither).
+tls_cert = ""
+tls_key = ""
+# Public URL under which peers and users reach the published files.
+public_url = ""
+# Directory of the claim page; empty to serve none.
+claim_page_dir = ""
+
+[store]
+# The relayer's database.
+path = "/var/lib/credits-relayer/db/store.db"
+
+[relayer]
+# Pause between two cycles.
+cycle_interval = "2s"
+# Minimum age, in blocks, of the block asked in the full-node check.
+full_node_min_age = 1000000
+# Accept plain http signature URLs of peers (test networks).
+allow_http_peers = false
+# A complete certificate is submitted after a random delay up to this (at most 60s).
+submit_delay_max = "60s"
+# Same for signed vault updates (at most 120s).
+update_delay_max = "120s"
+# Publish through "post" after this long without a peer's signature.
+post_after = "2m"
+# Alarm, then pause, when a relay lags this long.
+relay_lag_alarm = "1h"
+relay_lag_pause = "24h"
+# Alarm, then pause, when a contract's copy lags this long.
+copy_lag_alarm = "1h"
+copy_lag_pause = "24h"
+# Alarm when a channel's counters differ by more records than this.
+channel_lag_alarm = 64
+# Budget of paid reads of block-time getters (at least 50).
+timed_reads_per_day = 500
+# Alarm when a Gov decision is still undelivered after this (below 14 days).
+decision_age_alarm = "240h"
+# Only for a server that cannot reach its own public URL (NAT without hairpin). The relayer then signs without
+# comparing with what that URL serves: a lost or older store is caught by the local files and Registry's posts alone.
+own_url_unreachable = false
+# Genesis only (read while Registry is in Bootstrap): the node wallets (base58) of the agreed founders, 3 to 8,
+# yours included, the same list at every founder. activateBootstrap is sent only when all of them have applied and are
+# qualified and no other applicant is; empty, this relayer never sends it. See "Setup commands, bootstrap and genesis".
+founders = []
+
+[control]
+# Unix socket of "relayer ctl".
+socket = "/var/lib/credits-relayer/control/ctl.sock"
+# Local web console: a loopback address such as "127.0.0.1:8547" and a token file made with
+# relayer console-token -out FILE; empty disables it. Reach it through an SSH tunnel only, never expose it.
+console_listen = ""
+console_token_file = ""
+
+[replay]
+# The contract executor that re-executes the contracts' history (spec 7.10 "Replay"), needed once all ten
+# contracts are linked: the community executor at the version your node pins, and its JDK 11.
+executor_jar = ""
+jdk = ""
+# Loopback port of that executor while a replay runs.
+port = 9180
+# The sha256_classes of your own reproducible build of the deployed contracts
+# (contracts/credits/tools/build.py writes it to report.json); the replay runs no other byte code.
+# Fill in: classes = { token = "...", mint = "...", custody = "...", exchange = "..." }
+classes = {}
+# The executor is confined with Linux Landlock, which needs Linux 6.7 or later. On an older kernel no replay
+# runs unless this is true; then it runs with less protection (it could destroy files of the relayer's user) and
+# raises the alarm replay-unconfined. See "Source archive and replay" in README.md.
+allow_unconfined = false

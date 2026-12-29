@@ -1,0 +1,113 @@
+name: Credits private network
+description: >
+  Prepare a private Credits network run (ci/testnet/run.sh of CreditsCommunity/node) whose
+  tokens.py is a script of ours: run.sh has no hook for outside scripts, so the hook takes the place
+  of tokens.py and the original is kept as node_tokens.py. Checks out the node with its submodules
+  into node/, builds it with CREDITS_TESTNET=ON (the configuration of the probes.yml network job),
+  fetches the official executor 1518 and the community executor (.github/actions/credits-executors)
+  and exports EXECUTOR_JAR (community) besides OFFICIAL_JAR, COMMUNITY_JAR and PROBE_JDK; the job
+  sets EXECUTOR_JAR_ALT=$OFFICIAL_JAR for mixed executors (even nodes 1518). Needs actions/checkout
+  of this repository first; the job then runs `ci/testnet/run.sh build/client/node` in node/.
+
+inputs:
+  node-ref:
+    description: CreditsCommunity/node ref for the network scripts and the node build
+    default: community-v4.2.532-community.16
+  hook:
+    description: Path (in this repository) of the script run.sh runs as tokens.py
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout CreditsCommunity/node
+      uses: actions/checkout@v4
+      with:
+        repository: CreditsCommunity/node
+        ref: ${{ inputs.node-ref }}
+        path: node
+
+    - name: Checkout submodules
+      shell: bash
+      working-directory: node
+      run: |
+        git submodule update --init -- cscrypto p2p \
+          third-party/berkeleydb third-party/thrift third-party/thrift-interface-definitions \
+          third-party/googletest third-party/lmdb third-party/lmdbxx third-party/nameof third-party/rocksdb
+        git -C cscrypto submodule update --init
+        git -C p2p submodule update --init
+
+    - name: Install build tools and Python packages
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq cmake ninja-build flex bison autoconf automake libtool pkg-config ccache python3-nacl python3-base58
+        python3 -m pip install --user --quiet --break-system-packages thriftpy2 -r tools/vectors/requirements.txt
+
+    - name: Restore Boost
+      id: cache-boost
+      uses: actions/cache@v4
+      with:
+        path: /home/runner/boost
+        key: boost-1.83.0-static-rt-ubuntu-24.04-v1
+
+    - name: Build Boost
+      if: steps.cache-boost.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BOOST_VERSION: 1.83.0
+        BOOST_SHA256: 6478edfe2f3305127cffe8caf73ea0176c53769f4bf1585be237eb30798c3b8e
+        BOOST_PREFIX: /home/runner/boost
+      run: |
+        v=${BOOST_VERSION//./_}
+        curl -sSfL -o boost.tar.bz2 "https://archives.boost.io/release/${BOOST_VERSION}/source/boost_${v}.tar.bz2"
+        echo "${BOOST_SHA256}  boost.tar.bz2" | sha256sum -c
+        tar xjf boost.tar.bz2
+        cd "boost_${v}"
+        ./bootstrap.sh --with-libraries=system,filesystem,program_options,date_time,regex,log,iostreams,thread,serialization,atomic,chrono
+        ./b2 -j"$(nproc)" -d0 variant=release link=static runtime-link=static threading=multi \
+          cxxflags=-fPIC --layout=tagged -sNO_BZIP2=1 -sNO_ZSTD=1 -sNO_LZMA=1 \
+          install --prefix="${BOOST_PREFIX}"
+        cd .. && rm -rf "boost_${v}" boost.tar.bz2
+
+    - name: Restore ccache
+      uses: actions/cache@v4
+      with:
+        path: /home/runner/.ccache
+        key: ccache-testnet-${{ inputs.node-ref }}-${{ github.run_id }}
+        restore-keys: ccache-testnet-${{ inputs.node-ref }}-
+
+    # the configuration of the node's own testnet workflow (as the probes.yml network job)
+    - name: Build node (testnet)
+      shell: bash
+      working-directory: node
+      env:
+        CCACHE_DIR: /home/runner/.ccache
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DENABLE_TESTS=ON \
+          -DBoost_ROOT=/home/runner/boost \
+          -DBoost_NO_SYSTEM_PATHS=ON \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_FLAGS="-include cstdint -include cstddef" \
+          -DWITH_HASKELL=OFF \
+          -DCREDITS_TESTNET=ON
+        ccache --max-size=2G
+        cmake --build build -j"$(nproc)" --target node
+
+    # the node's own contract-executor action gives the official executor only; mixed executors need
+    # both: the community one for the odd nodes (EXECUTOR_JAR), 1518 for the even ones (EXECUTOR_JAR_ALT)
+    - name: Executors (official 1518 and community)
+      uses: ./.github/actions/credits-executors
+
+    - name: Put the hook in place of tokens.py
+      shell: bash
+      env:
+        HOOK: ${{ inputs.hook }}
+      run: |
+        test -f "$HOOK"
+        cp node/ci/testnet/tokens.py node/ci/testnet/node_tokens.py
+        cp "$HOOK" node/ci/testnet/tokens.py
+        echo "EXECUTOR_JAR=$COMMUNITY_JAR" >> "$GITHUB_ENV"

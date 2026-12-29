@@ -1,0 +1,9 @@
+{"args":[],"type":"string","ret":"0|-1|0|0|0|-1"}
+{"args":[],"type":"string","ret":"3|0|2|2|3|19675"}
+{"args":[],"type":"string","ret":"3|1|2|2|3|19676"}
+{"args":[],"type":"string","ret":"3|1|2|2|5|19684"}
+{"args":[],"type":"string","ret":"3|1|2|2|45|19796"}
+{"args":[],"type":"string","ret":"3|1|2|3|59|19810"}
+{"args":[],"type":"string","ret":"3|3|2|3|66|19827"}
+{"args":[],"type":"string","ret":"3|4|2|3|78|19859"}
+{"args":[],"type":"string","ret":"3|5|2|3|79|19859"}

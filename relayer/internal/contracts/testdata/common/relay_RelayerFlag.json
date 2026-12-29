@@ -1,0 +1,19 @@
+{
+ "contract": "Registry",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "RelayerFlag"
+  },
+  {
+   "v_string": "10|1|0x971014c3541c2926d4ceb82be9fb2f9ab3a4c2969504e6b4763d4cbc72ff5d06|1|1|1711667802000"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0x40644b6a64158b4ef3b7dd1cfc770e2c486e535411224efb164bb75f674d051c583942368ae6f1b42392f63157f2c23ea0c931075fcf284065294271d85fdb861c0x8b90d932bd5ad63ed25ba457bb180fbe7d4d836e0f3e08eae4c7f5a6d2dc98af59fda7ad3176ccf497846c510a3727bc50b715003c5bfb5634d7ee1ea61f18491c0x5e239cb428a05036e124d0674fb6d22f7caab5d0ba737f8717779c7e570f6ca944b5446c898a9f021e475f71a5326cf0b8f376dbb56cf80e78b8ba7de3c581631b"
+  }
+ ],
+ "answer": "applied"
+}

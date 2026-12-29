@@ -1,0 +1,9 @@
+# Python bytecode (pytest, harness imports)
+__pycache__/
+
+# Credits contract builds (tools/build.py) and the compiled API stubs
+contracts/credits/build/
+contracts/credits/tests/stubs-classes/
+
+# the link the legacy tests need (contracts/credits/README.md, "Running the legacy tests")
+contracts/testvectors

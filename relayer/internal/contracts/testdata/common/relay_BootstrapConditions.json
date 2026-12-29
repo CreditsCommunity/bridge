@@ -1,0 +1,19 @@
+{
+ "contract": "Registry",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "BootstrapConditions"
+  },
+  {
+   "v_string": "19675|0x1c8754012abeb5a159150c46b71b6f9805267e1acf18a89ef447f584a84c35bb"
+  },
+  {
+   "v_string": "0:1111,1:1111,2:1111,3:1111,4:1111"
+  },
+  {
+   "v_string": "0x80a9d8895986ede59908ad68361aa2af3673fb91eb733fb65c87656073bb3c294aa7a6e49a091b68dac7b3c3fc3a903e306f6f2ff953ac4b3dcd9f8fc12ad9b71b"
+  }
+ ],
+ "answer": "applied"
+}

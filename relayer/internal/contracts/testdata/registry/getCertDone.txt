@@ -1,0 +1,16 @@
+{"args":[{"v_string":"BootstrapConditions"},{"v_string":"19675"}],"type":"string","ret":"none"}
+{"args":[{"v_string":"Genesis"},{"v_string":"0"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19675"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"VoteOutcome"},{"v_string":"5:1700000002000"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"Decision"},{"v_string":"7"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19802"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19803"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19804"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19805"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19806"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19807"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"Slashed"},{"v_string":"0"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"RelayerFlag"},{"v_string":"10:BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7:1:1"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"ConditionsDay"},{"v_string":"19808"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"Decision"},{"v_string":"11"}],"type":"string","ret":"applied"}
+{"args":[{"v_string":"RelayerFlag"},{"v_string":"1:dTTTXCdkdp3PGTkLbR97an1vCWAcbuEjys7HSx1oNxF:16:1"}],"type":"string","ret":"applied"}

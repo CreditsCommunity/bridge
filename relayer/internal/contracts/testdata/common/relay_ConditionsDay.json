@@ -1,0 +1,19 @@
+{
+ "contract": "Registry",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "ConditionsDay"
+  },
+  {
+   "v_string": "19675|0xceebf77a833b30520287ddd9478ff51abbdffa30aa90a8d655dba0e8a79ce0c1"
+  },
+  {
+   "v_string": "5"
+  },
+  {
+   "v_string": "0x62b14c4bd5e2999ef9c990624156fba680b017093c3d59f9968ac225781acc1e66caacceed79398f8daebc8e43d3ea3d63a1a9428c7daf04847814a5a45f05611b0xefc0741e823d9bcddc451fd1fd27ff56876845a8d067cde1b11dc811ba7215dc5565a717721fd8a2de424cf547eb2e255a1a9cbc54de3cbe4ee66b74407b76131b0xf253767223f958e18ec0eaaa98562a3194fc8e7f2982f97662d83a057926303b15b9d1c9ecd655c21a6b9b4b373f4c5570d897a5daa38b08fb4383cbfbe1fcb91b"
+  }
+ ],
+ "answer": "applied"
+}

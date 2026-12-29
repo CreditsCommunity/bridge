@@ -1,0 +1,2 @@
+{"args":[{"v_string":"CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4"},{"v_int":8}],"type":"string","ret":"0|0|0"}
+{"args":[{"v_string":"EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa"},{"v_int":8}],"type":"string","ret":"0|0|0"}

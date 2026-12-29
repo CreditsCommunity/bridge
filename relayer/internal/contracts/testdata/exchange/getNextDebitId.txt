@@ -1,0 +1,8 @@
+{"args":[],"type":"int","ret":0}
+{"args":[],"type":"int","ret":3}
+{"args":[],"type":"int","ret":5}
+{"args":[],"type":"int","ret":45}
+{"args":[],"type":"int","ret":59}
+{"args":[],"type":"int","ret":66}
+{"args":[],"type":"int","ret":78}
+{"args":[],"type":"int","ret":79}

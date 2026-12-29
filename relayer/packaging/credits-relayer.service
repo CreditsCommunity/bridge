@@ -1,0 +1,27 @@
+# Credits USDC bridge relayer, /etc/systemd/system/credits-relayer.service. Off until the operator turns it on:
+#   sudo systemctl enable --now credits-relayer
+# If publish.dir or store.path is moved elsewhere, add those folders to ReadWritePaths= and nothing else. If the
+# node's folder is under /home or /root, ProtectHome=yes hides it and the start check fails: use
+# ProtectHome=read-only there.
+[Unit]
+Description=Credits USDC bridge relayer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=credits-relayer
+Group=credits-relayer
+ExecStart=/usr/local/bin/relayer run -config /etc/credits-relayer/config.toml
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# The store, the control socket and the published files; the keys stay read-only.
+ReadWritePaths=/var/lib/credits-relayer
+ReadOnlyPaths=/var/lib/credits-relayer/keys
+
+[Install]
+WantedBy=multi-user.target

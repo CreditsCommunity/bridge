@@ -1,0 +1,19 @@
+{
+ "contract": "Registry",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "VoteOutcome"
+  },
+  {
+   "v_string": "5|1700000002000|1|1700000002000"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0xfa1245ee764d13ec32e8137677b50d90a70b786a433bdfa18dd40410eed44ed325e9451948679c43c0e4bbdca3e20b10c03695a01377e14b4ea2d8dbb992fbba1c0x7b6cdca24063f65ca2d1c64b7e486cf10f0ac95231954141594fce2620c9294627bd6ada8314681e5d88dd0c9a861fac36e8402d7f8e7d8a96fbba475fbc5b921c0xdf983806138e5f05287555b860dc2fa4c099e0ac97a66492b742cb6427a4b6613c474c8db69042cac514762e1d677cee405484ae1ced6169ecc32c0087c42a8e1c"
+  }
+ ],
+ "answer": "applied"
+}

@@ -1,0 +1,21 @@
+{
+ "harness": [
+  {
+   "name": "beyond-2",
+   "executor": "official",
+   "path": "test_beyond.py",
+   "args": "-k Tally",
+   "seeds": "0",
+   "steps": "0"
+  },
+  {
+   "name": "beyond-2",
+   "executor": "community",
+   "path": "test_beyond.py",
+   "args": "-k Tally",
+   "seeds": "0",
+   "steps": "0"
+  }
+ ],
+ "vault": []
+}

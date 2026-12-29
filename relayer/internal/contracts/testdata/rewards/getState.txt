@@ -1,0 +1,7 @@
+{"args":[],"type":"string","ret":"{\"state\":0,\"copyNonce\":-1,\"n\":0,\"t\":0,\"relayers\":0,\"blocked\":false}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":0,\"n\":5,\"t\":3,\"relayers\":5,\"blocked\":false}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":1,\"n\":6,\"t\":4,\"relayers\":6,\"blocked\":false}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":1,\"n\":6,\"t\":4,\"relayers\":7,\"blocked\":false}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":3,\"n\":4,\"t\":3,\"relayers\":7,\"blocked\":false}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":4,\"n\":3,\"t\":2,\"relayers\":7,\"blocked\":false}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":5,\"n\":2,\"t\":2,\"relayers\":7,\"blocked\":true}"}

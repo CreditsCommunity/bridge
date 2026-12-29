@@ -1,0 +1,19 @@
+{
+ "contract": "Attest",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "RelayerStatus"
+  },
+  {
+   "v_string": "1|0|0xa909bd5ec3d272ec87ab01bc7cbc5134cd489195f7bc028e760d5d3ba95fef53|0|0x4fdc507c75b3f24dad13d6918fbb22163bc1a50abe2e32f403744ee90be46d64|0|0"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0xb956ab61c7654ab304e17fdc509a18645822b8a7ebc04ecb783037821810408a707a57a45477892f1cb4460d458d8f3a7ca52f150f45bd7562c9ae22b9a92f971b0xb7fa1a1151530714385fd7d1f93ec71cacd5fe157fa2c2e116c10fe32153cead27a10a35e88cc12f827fbc6549eac478ae782d584f270c6298fa57749a59e9361c0x623adeb320fa37225a6427486f56f9587c24dffb448366c967f05990d77dc9e535f2b348642badae4adae4d5ec1c73ce5adfef910774edf1411cce2ee7fe95ab1c"
+  }
+ ],
+ "answer": "applied"
+}

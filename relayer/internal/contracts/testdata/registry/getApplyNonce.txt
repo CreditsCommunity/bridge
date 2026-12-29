@@ -1,0 +1,3 @@
+{"args":[{"v_string":"CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4"}],"type":"int","ret":1}
+{"args":[{"v_string":"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}],"type":"int","ret":0}
+{"args":[{"v_string":"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}],"type":"int","ret":1}

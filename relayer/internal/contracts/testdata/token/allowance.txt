@@ -1,0 +1,1 @@
+{"args":[{"v_string":"DkmchDNegk5Vbv7smAy3Szje2aoqqMo3KUicG6D1L2gZ"},{"v_string":"5jtm3vFv9cvsut7ScMgYgWUdc4gYpjKWga33fMqyqdQw"}],"type":"string","ret":"0.000000"}

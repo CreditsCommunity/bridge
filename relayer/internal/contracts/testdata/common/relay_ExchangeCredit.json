@@ -1,0 +1,19 @@
+{
+ "contract": "Exchange",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "ExchangeCredit"
+  },
+  {
+   "v_string": "0|1|0xbd82aa29f41f9a2ea0118ae7f1a447c1ea6d42467c522b692836605aec247052|7952040|60000"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0xa6a1add34593e1c8c2871d018af5669e6ed57db1e8659b6042ba5922a0fad72316629f481895f7dac0db1d54c3bb680bf18746943b6c9507dea8267e0281291f1b0x3addcec988326638d1d7a2e74b5f10fd28bc189df38dfc46197cf6c1e2b26cd31e15edcc99f1af975abd70c90b69e7c74f4bb9b221a0d34782ee011062e234a91c0x607d71319e8a11a8f6ff4b0a08b919986440960682411f10bc2b542d92188aeb7f1fbe0db9c09a00d7a00ec3db78313a65873313a97cbff26c916c3231a62e121c"
+  }
+ ],
+ "answer": "applied"
+}

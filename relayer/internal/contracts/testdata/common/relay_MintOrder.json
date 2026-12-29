@@ -1,0 +1,19 @@
+{
+ "contract": "Token",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "MintOrder"
+  },
+  {
+   "v_string": "0|0xbd82aa29f41f9a2ea0118ae7f1a447c1ea6d42467c522b692836605aec247052|390040000|2007960|7952040|60000"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0xce9e7cdab2a0d886983f0e5290bee7378237b222fc73779cc679ebac6b4d613a1957659d056e7a538d28f276f95854f72f1e78c6f43e7b1f069f6d486cbf44c41b0x02f385f9602ed00967f1900f62ac4d8bd05c911f3f5c87eaa5b4d04f35a233a4152321fa21726b085adfd3bfe2e3dfec35c22fbf0a765508cb2748f1e44d517b1b0xfe81270a90caa2999f6a45d0b15c5f3e1e777beead6e65dbf4c1a6c251c44fda07ff4949438c302b31c55540a2882c85fe45938a8122c09c8c9c63fea336089d1b"
+  }
+ ],
+ "answer": "applied"
+}

@@ -1,0 +1,3 @@
+{"args":[],"type":"int","ret":0}
+{"args":[],"type":"int","ret":4}
+{"args":[],"type":"int","ret":5}

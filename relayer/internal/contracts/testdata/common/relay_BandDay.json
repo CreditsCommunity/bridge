@@ -1,0 +1,19 @@
+{
+ "contract": "Exchange",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "BandDay"
+  },
+  {
+   "v_string": "19676|47500|45125|57000"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0x7e6c08aa858a22f798743f41cc632104d7a8d5c1a3e3c00acab7a0ebb1c79789042635826d866d68065bc2f9649552cebf28af12cd29505ba721dd22ce2920ae1b0x50296acfa6f2af729abc67f5cb22c1032eb4962472966d6e10e0cc90f27915ad21058b87410f654a307c65cbc3dc7bc91665a88554e7b83a5665763399260d0e1b0xf20ba626600663733a87366c9742b58dae823064e55ec8afe304d2857a6f88df4d576ae075a8c808295c37f199325014edd1f15eb60ec9ca097af6395551c2bd1c"
+  }
+ ],
+ "answer": "applied"
+}

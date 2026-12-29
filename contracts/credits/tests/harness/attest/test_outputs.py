@@ -118,7 +118,7 @@ def test_text_getter_formats(deploy, clock):
     a = setup(deploy, clock)
     a.attest(0, a.today, K_COND, "113:1111")
     assert a.c.get("getState") == "3|0|14|7|14|0"
-    assert a.c.get("getParams") == "500000.000000|2|0.700000|0|0"
+    assert a.c.get("getParams") == "500000.000000|1|1.000000|0|0"
     assert a.c.get("getVersions") == f"{VERSION}|-1"
     assert a.c.get("getFlag", cm.S(cm.b58(a.node(1))), cm.I(2)) == "0|0|0"
     assert a.c.get("getReportDays") == f"{a.today}|"

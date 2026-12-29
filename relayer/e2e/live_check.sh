@@ -15,7 +15,7 @@ expect() {
 
 (cd / && "$live" status) | tee "$dir/status.json" # found from any folder
 expect "$dir/status.json" 'got["openAsks"] == 0 and not got["vaultPaused"] and got["registryState"] == "Normal"'
-python3 -I - "$dir" "${CREDITS_NODE:?}" <<'PY'
+python3 -P - "$dir" "${CREDITS_NODE:?}" <<'PY'
 import json, os, sys
 import thriftpy2
 from thriftpy2.protocol import TBinaryProtocolFactory

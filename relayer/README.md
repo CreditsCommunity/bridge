@@ -760,7 +760,7 @@ folder:
 | --- | --- |
 | `live.sh status` | The nodes' heads, the relayers, the pause state, the offers and the hours left. Exit 0 only while the network can trade. |
 | `live.sh fund PUBLIC_KEY [CS]` | Sends test CS to a wallet (default: 3 csUSDC worth at the day's reference price, and 10 CS). |
-| `live.sh deposit PUBLIC_KEY AMOUNT` | Mints test USDC and deposits it. AMOUNT is what the vault takes, before the bridge's fee. |
+| `live.sh deposit PUBLIC_KEY AMOUNT` | Mints test USDC and deposits it. AMOUNT is what the vault takes, before the bridge's fee. Returns when the csUSDC are credited and the deposit's conversion into CS is over (at most 8 minutes); prints what the conversion spent, what came back and the CS to collect. |
 | `live.sh claim WITHDRAWAL_ID` | Collects a withdrawal on Anvil. No key of the receiver is needed: another account sends it. |
 | `live.sh orders` | Places a few sell orders. Exchange's book is empty after `start`, so until then a deposit's conversion buys nothing. |
 | `live.sh stop` | Ends every process it started. |

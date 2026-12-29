@@ -19,10 +19,7 @@ type depositWorld struct {
 	broken     error
 }
 
-type fakeToken struct {
-	contracts.Token
-	w *depositWorld
-}
+type fakeToken struct{ w *depositWorld }
 
 func (f fakeToken) Applied(_ context.Context, id uint64, n int) ([]contracts.AppliedHash, error) {
 	return []contracts.AppliedHash{{Held: f.w.minted && id == 7}}, f.w.broken
@@ -49,20 +46,14 @@ func (f fakeToken) Debits(context.Context) (contracts.DebitsState, error) {
 	return contracts.DebitsState{Next: f.w.nextDebit}, nil
 }
 
-type fakeMint struct {
-	contracts.Mint
-	w *depositWorld
-}
+type fakeMint struct{ w *depositWorld }
 
 func (f fakeMint) Order(_ context.Context, id uint64) (contracts.OrderRecord, bool, error) {
 	return contracts.OrderRecord{DepositID: id, To: [32]byte{1}, Conversion: f.w.conversion, MaxCsPrice: 30_000},
 		id == 7, nil
 }
 
-type fakeExchange struct {
-	contracts.Exchange
-	w *depositWorld
-}
+type fakeExchange struct{ w *depositWorld }
 
 func (f fakeExchange) CreditApplied(_ context.Context, id uint64) (contracts.CreditApplied, error) {
 	a, ok := f.w.applied[id]

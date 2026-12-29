@@ -23,10 +23,14 @@ const liveUsage = `usage: relayer-e2e live -dir DIR COMMAND    (live.sh COMMAND)
                              exits 0 only while the network can trade
   fund PUBLIC_KEY [CS]       sends test CS to a Credits wallet and waits for them (without CS: the CS of
                              3 csUSDC at the day's reference price, and 10 CS)
-  deposit PUBLIC_KEY AMOUNT  mints AMOUNT test USDC, deposits it for that wallet and waits for the
-                             csUSDC. AMOUNT is what the vault takes, before the bridge's fee: the wallet
+  deposit PUBLIC_KEY AMOUNT  mints AMOUNT test USDC, deposits it for that wallet and returns when the
+                             csUSDC are in Token and the deposit's conversion is over (8 minutes at
+                             most). AMOUNT is what the vault takes, before the bridge's fee: the wallet
                              is credited AMOUNT less the fee (0.5 %, at least 0.05) and less the part
-                             converted into CS (2 % of the rest, at most 20)
+                             converted into CS (2 % of the rest, 1 to 20, and a swap fee of 0.1 % of
+                             it). What the conversion does not spend comes back as csUSDC: with an empty
+                             book, all of it but the swap fee. It prints what it spent, what came back
+                             and the CS the wallet has to collect in Exchange
   claim WITHDRAWAL_ID        collects a withdrawal with the relayers' signatures and prints the receiver's
                              USDC. It needs no key of the receiver: the vault pays the address the
                              withdrawal names, whoever sends (here another account of Anvil)
@@ -151,15 +155,33 @@ func liveCommand(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		fromCredit, err := e.Ten.Token.NextCreditID(ctx)
+		if err != nil {
+			return err
+		}
 		deposit, err := e.DepositUSDC(ctx, harness.TestUser("live depositor"), uint64(amount), key, csPrice)
 		if err != nil {
 			return err
 		}
-		var after units.CsUSDC
-		err = e.Wait(ctx, 8*time.Minute, fmt.Sprintf("deposit %d to be credited", deposit), func() (bool, error) {
-			after, err = e.Ten.Token.BalanceOf(ctx, key)
-			return err == nil && after > before, err
-		})
+		var conversion harness.Conversion
+		waiting := "Token to apply the mint order"
+		err = e.Wait(ctx, 8*time.Minute, fmt.Sprintf("deposit %d to be credited and converted", deposit),
+			func() (bool, error) {
+				c, w, err := e.DepositConversion(ctx, deposit, key, fromCredit)
+				if err != nil {
+					return false, err
+				}
+				conversion, waiting = c, w
+				return w == "", nil
+			})
+		if err != nil {
+			return fmt.Errorf("%w (waiting for %s)", err, waiting)
+		}
+		after, err := e.Ten.Token.BalanceOf(ctx, key)
+		if err != nil {
+			return err
+		}
+		claimable, err := e.Ten.Exchange.CsClaimable(ctx, key)
 		if err != nil {
 			return err
 		}
@@ -167,8 +189,14 @@ func liveCommand(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		what := "none"
+		if conversion.Credits > 0 {
+			what = "over"
+		}
 		return say(map[string]string{"deposit_id": strconv.FormatUint(deposit, 10),
-			"credited_csusdc": (after - before).String(), "csusdc": after.String(), "cs": have.String()})
+			"credited_csusdc": (after - before).String(), "csusdc": after.String(), "cs": have.String(),
+			"conversion": what, "conversion_spent_csusdc": conversion.Spent.String(),
+			"conversion_returned_csusdc": conversion.Returned.String(), "cs_to_collect": claimable.String()})
 	default: // claim
 		w, ok, err := e.Ten.Custody.Withdrawal(ctx, id)
 		if err != nil || !ok {

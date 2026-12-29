@@ -71,10 +71,12 @@ expect "$dir/fund.json" 'float(got["cs"]) == 165'
 from=$(date +%s)
 "$live" deposit "$depositor" 100 | tee "$dir/deposit.json"
 figures "during a deposit" "$from" "$(date +%s)"
-# 100 less the bridge's fee 0.5 and the conversion's 1.99, which the empty book may already have given back
-expect "$dir/deposit.json" '97.51 <= float(got["credited_csusdc"]) <= 99.5'
+# 100 less the bridge's fee 0.5 and the swap fee 0.00199 of the conversion's 1.99; the empty book gives 1.98801 back
+expect "$dir/deposit.json" 'got["credited_csusdc"] == "99.498010" and got["csusdc"] == "99.498010"'
+expect "$dir/deposit.json" 'got["conversion_spent_csusdc"] == "0.000000" and got["conversion_returned_csusdc"] == "1.988010" and float(got["cs_to_collect"]) == 0'
 "$live" deposit "$small" 20 | tee "$dir/deposit.json"
-expect "$dir/deposit.json" 'float(got["csusdc"]) >= 15'
+# 20 less the fee 0.1 and the swap fee 0.001 of the smallest conversion, 1
+expect "$dir/deposit.json" 'got["csusdc"] == "19.899000" and got["conversion_returned_csusdc"] == "0.999000"'
 
 withdrawal=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["test_withdrawal"]["id"])' "$dir/live.json")
 "$live" claim "$withdrawal" | tee "$dir/claim.json"

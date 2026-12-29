@@ -33,7 +33,9 @@ type stub struct {
 	// decide, when not nil, gives the answer of every transaction; it runs without the lock
 	decide func(tx *api.Transaction) *api.TransactionFlowResult_
 
-	block     chan struct{} // TransactionFlow waits on it, when not nil
+	block chan struct{} // TransactionFlow waits on it, when not nil
+	// states answers SmartContractGet; it runs without the lock
+	states    func(c *connStub) *api.SmartContractGetResult_
 	count     *api.WalletTransactionsCountGetResult_
 	sync      *api.SyncStateResult_
 	pool      *api.PoolInfoGetResult_
@@ -167,6 +169,15 @@ func (s *connStub) TransactionFlow(_ context.Context, tx *api.Transaction) (*api
 		a = answer(0, "Success: ")
 	}
 	return a, nil
+}
+
+func (s *connStub) SmartContractGet(context.Context, general.Address) (*api.SmartContractGetResult_, error) {
+	h := s.stub
+	h.called("SmartContractGet")
+	h.mu.Lock()
+	states := h.states
+	h.mu.Unlock()
+	return states(s), nil
 }
 
 func (h *stub) WalletTransactionsCountGet(context.Context, general.Address) (*api.WalletTransactionsCountGetResult_, error) {

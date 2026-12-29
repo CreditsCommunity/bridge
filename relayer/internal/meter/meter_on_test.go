@@ -34,6 +34,25 @@ func TestReportCountsReadsByStepAndByGetter(t *testing.T) {
 	}
 }
 
+// What the read cache does is counted apart from the getter runs, by contract and outcome.
+func TestReportCountsTheReadCache(t *testing.T) {
+	on = true
+	defer func() { on = false }()
+	for _, what := range []string{"marker", "marker", "hit", "miss", "changed"} {
+		Cache([32]byte{1}, what, time.Now().Add(-20*time.Millisecond))
+	}
+	var out bytes.Buffer
+	all.report(&out, time.Now())
+	for _, want := range []string{` marker","n":2,"ms":40`, ` hit","n":1`, ` miss","n":1`, ` changed","n":1`} {
+		if !strings.Contains(out.String(), `"kind":"cache"`) || !strings.Contains(out.String(), want) {
+			t.Errorf("no %s in\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), `"kind":"read`) {
+		t.Error("counted as a read:", out.String())
+	}
+}
+
 func TestNothingIsMeasuredUnlessAsked(t *testing.T) {
 	for _, every := range []string{"", "0", "-1", "x"} {
 		if start(every, nil) {

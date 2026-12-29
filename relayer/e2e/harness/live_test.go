@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -89,6 +90,7 @@ func TestLiveFilesRefused(t *testing.T) {
 	for name, change := range map[string]func(*LiveInfo){
 		"no claim page": func(i *LiveInfo) { i.ClaimPage = "" },
 		"uuid 0":        func(i *LiveInfo) { i.NetworkUUID = "0" },
+		"mainnet":       func(i *LiveInfo) { i.NetworkUUID = "11024959585341937636" },
 		"no uuid":       func(i *LiveInfo) { i.NetworkUUID = "" },
 		"no nodes":      func(i *LiveInfo) { i.Nodes = nil },
 		"no token":      func(i *LiveInfo) { i.Token = "" },
@@ -186,6 +188,7 @@ func TestCheckPrivate(t *testing.T) {
 		"a long chain":   {func(*LiveInfo) {}, maxTestHead + 1},
 		"a remote node":  {func(i *LiveInfo) { i.Nodes[0].API = "172.17.0.2:9090" }, 100},
 		"a remote diag":  {func(i *LiveInfo) { i.Nodes[0].Diag = "10.0.0.1:9401" }, 100},
+		"a remote rpc":   {func(i *LiveInfo) { i.AnvilRPC = "http://10.0.0.2:8545" }, 100},
 		"a remote anvil": {func(i *LiveInfo) { i.AnvilRPC = "https://polygon-rpc.com" }, 100},
 		"another chain":  {func(i *LiveInfo) { i.ChainID = 137 }, 100},
 	} {
@@ -538,5 +541,20 @@ func TestLiveScriptFromAnywhere(t *testing.T) {
 		if want := repo + " live -dir " + dir + " orders\n"; err != nil || string(out) != want {
 			t.Errorf("%s: %v %q, want %q", path, err, out, want)
 		}
+	}
+}
+
+// A process of the network that looks for the network's processes does not count itself: stop must not end it.
+func TestOwnedNeverItself(t *testing.T) {
+	if dir := os.Getenv("OWNED_CHILD_OF"); dir != "" {
+		fmt.Println("self listed:", slices.Contains(Owned(dir), os.Getpid()))
+		return
+	}
+	dir := t.TempDir()
+	child := exec.Command(os.Args[0], "-test.run", "^TestOwnedNeverItself$", "-test.v")
+	child.Env = append(os.Environ(), "E2E_LIVE_DIR="+dir, "OWNED_CHILD_OF="+dir)
+	out, err := child.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "self listed: false") {
+		t.Fatalf("%v: %s", err, out)
 	}
 }

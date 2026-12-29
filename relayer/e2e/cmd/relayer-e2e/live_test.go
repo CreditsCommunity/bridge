@@ -17,6 +17,8 @@ func TestLiveUsage(t *testing.T) {
 		{"live", "-dir", "/nonexistent", "deposit", "11111111111111111111111111111112"},
 		{"live", "-dir", "/nonexistent", "deposit", "11111111111111111111111111111112", "1e3"},
 		{"live", "-dir", "/nonexistent", "claim", "x"},
+		{"live", "-dir", "/nonexistent", "deposit", "11111111111111111111111111111112", "0"},
+		{"live", "-dir", "/nonexistent", "fund", "11111111111111111111111111111112", "0"},
 		{"live", "-dir", "/nonexistent", "send"},
 		{"live", "-dir", "/nonexistent", "orders", "1"},
 	} {

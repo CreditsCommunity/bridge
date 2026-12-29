@@ -356,6 +356,14 @@ func TestReadCacheStepBehindTheNode(t *testing.T) {
 	c.read(t, 2)
 }
 
+// A step whose head is behind is not given what a round at the node's head ran, though the answer is recent.
+func TestReadCacheAskingStepBehindTheNode(t *testing.T) {
+	c := newCached(t)
+	c.read(t, 1) // of a round at block 100
+	c.round(95)
+	c.read(t, 2)
+}
+
 func TestReadCacheHitLowersTheAnswer(t *testing.T) {
 	c := newCached(t)
 	c.read(t, 1) // low 100

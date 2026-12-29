@@ -24,8 +24,9 @@ type DelegationRule struct {
 	Coeff                  int8
 }
 
-// DefaultRule is the rule of the genesis: 500,000 CS of one-year delegations from 2 donors, none above 70 %.
-var DefaultRule = DelegationRule{MinTotal: 500_000 * 1_000_000, MinDonors: 2, MaxShareBps: 7000, Coeff: anni}
+// DefaultRule is the rule of the genesis: 500,000 CS of one-year delegations; one donor is enough (spec 9.32). A vote
+// can ask for more donors and a smaller largest share.
+var DefaultRule = DelegationRule{MinTotal: 500_000 * 1_000_000, MinDonors: 1, MaxShareBps: bpsWhole, Coeff: anni}
 
 // RuleFromParams is the rule of Attest's getParams: delegationMin (CS), minDonors and maxDonorShare (a fraction).
 func RuleFromParams(p map[string]string) (DelegationRule, error) {

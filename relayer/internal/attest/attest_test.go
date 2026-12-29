@@ -179,13 +179,53 @@ func TestCountDelegations(t *testing.T) {
 		t.Fatalf("66.7 %%: %+v", v)
 	}
 	ds[1].Sum = cs("150000")
-	if v = attest.CountDelegations(ds, self, now, attest.DefaultRule); v.OK || v.MaxShareBps != 7272 {
+	strict := votedRule(t, "2", "0.700000")
+	if v = attest.CountDelegations(ds, self, now, strict); v.OK || v.MaxShareBps != 7272 {
 		t.Fatalf("72.7 %%: %+v", v)
 	}
 	// two delegations of one donor are one donor
 	one := []credits.Delegation{ds[0], ds[0]}
-	if v = attest.CountDelegations(one, self, now, attest.DefaultRule); v.OK || v.Donors != 1 {
+	if v = attest.CountDelegations(one, self, now, strict); v.OK || v.Donors != 1 {
 		t.Fatalf("%+v", v)
+	}
+}
+
+// votedRule is the rule of Attest's parameters after a vote to these values.
+func votedRule(t *testing.T, donors, share string) attest.DelegationRule {
+	t.Helper()
+	r, err := attest.RuleFromParams(map[string]string{"delegationMin": "500000.000000", "minDonors": donors, "maxDonorShare": share})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// One donor is enough by default (spec 9.32): one one-year delegation of exactly the minimum meets the rule; the node
+// wallet's own one and one of another term do not count. A vote to two donors and 70 % is enforced again.
+func TestOneDelegatorMeetsTheRule(t *testing.T) {
+	now := int64(1_800_000_000)
+	self, donor := key(9), key(1)
+	year := now + 365*86400
+	one := func(from [32]byte, sum string, coeff int8) []credits.Delegation {
+		return []credits.Delegation{{From: from, Sum: cs(sum), ValidUntil: year, Coeff: coeff}}
+	}
+	v := attest.CountDelegations(one(donor, "500000", 4), self, now, attest.DefaultRule)
+	if !v.OK || v.Total != cs("500000") || v.Donors != 1 || v.MaxShareBps != 10_000 {
+		t.Fatalf("%+v", v)
+	}
+	for name, ds := range map[string][]credits.Delegation{"below the minimum": one(donor, "499999.999999", 4),
+		"the node wallet's own": one(self, "500000", 4), "not one year": one(donor, "500000", 3)} {
+		if v = attest.CountDelegations(ds, self, now, attest.DefaultRule); v.OK {
+			t.Fatalf("%s: %+v", name, v)
+		}
+	}
+	if def := votedRule(t, "1", "1.000000"); def != attest.DefaultRule {
+		t.Fatalf("%+v", def)
+	}
+	for _, r := range []attest.DelegationRule{votedRule(t, "2", "1.000000"), votedRule(t, "1", "0.700000")} {
+		if v = attest.CountDelegations(one(donor, "500000", 4), self, now, r); v.OK {
+			t.Fatalf("%+v: %+v", r, v)
+		}
 	}
 }
 

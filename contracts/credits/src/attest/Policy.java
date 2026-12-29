@@ -4,7 +4,7 @@
      * Attest's decision target (named so its class sorts after `Decisions$Target`: the executor defines the classes in name
      * order, an implementer first is `ClassNotFoundException`; spec §5.9.3, §11; plan Task 28): the kinds `admitVersion` (2) and `retireVersion` (3)
      * (key = the version, empty value; both at once, a retired version stays valid 14 days; at most 16 versions: `limit`),
-     * `param` (1: `delegationMin` CS, at least 500,000; `minDonors`, 2 to 64; `maxDonorShare`, above 0 and at most 0.90; a
+     * `param` (1: `delegationMin` CS, at least 500,000; `minDonors`, 1 to 64; `maxDonorShare`, above 0 and at most 1.0; a
      * decimal of at most 6 decimals) and `block` (9, at once; Attest's `attest` stays open when blocked, spec §5.12). All at
      * a majority of the copy. A parameter change that loosens a condition (a lower minimum, fewer donors, a larger share)
      * is risk-raising: the target holds it 7 days; a stricter one applies at once. The parameters are what the relayers
@@ -27,15 +27,15 @@
         static final long SKEW_MS = 3_600_000L;
         static final long MIN_DELEGATION = 500_000_000_000L;
         static final long MAX_DELEGATION = 100_000_000_000_000L;
-        static final long MAX_SHARE = 900_000L;
+        static final long MAX_SHARE = 1_000_000L;
         static final String[] KEYS = {"delegationMin", "minDonors", "maxDonorShare"};
         /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
         final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
         boolean blocked;
         /** Delegation minimum (10^-6 CS), donors, largest share of one donor (10^-6). */
         long delegationMin = MIN_DELEGATION;
-        long minDonors = 2L;
-        long maxShare = 700_000L;
+        long minDonors = 1L;
+        long maxShare = 1_000_000L;
 
         /** 1-80 printable characters (`version` otherwise). */
         static String check(String v) {
@@ -78,7 +78,7 @@
         }
 
         private static boolean fits(int i, long v) {
-            return i == 0 ? v >= MIN_DELEGATION && v <= MAX_DELEGATION : i == 1 ? v >= 2L && v <= 64L : v > 0L && v <= MAX_SHARE;
+            return i == 0 ? v >= MIN_DELEGATION && v <= MAX_DELEGATION : i == 1 ? v >= 1L && v <= 64L : v > 0L && v <= MAX_SHARE;
         }
 
         /** The value of a param in its own unit: whole donors, else a decimal of at most 6 decimals in 10^-6. */

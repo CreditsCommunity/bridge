@@ -141,7 +141,8 @@ def build_max(env):
     assert decide(aenv.K_PARAM, "minDonors", "3") == "applied"
     assert decide(aenv.K_PARAM, "delegationMin", "600000") == "applied"
     assert decide(aenv.K_PARAM, "delegationMin", "500000", seq=2).startswith("pending ")
-    assert decide(aenv.K_PARAM, "maxDonorShare", "0.9").startswith("pending ")
+    assert decide(aenv.K_PARAM, "maxDonorShare", "0.5") == "applied"
+    assert decide(aenv.K_PARAM, "maxDonorShare", "0.9", seq=2).startswith("pending ")
     # the first call of tomorrow emits the ConditionsDay of both days (relayer 0 attests tomorrow's, of a subject it is not)
     clock.advance(days=1)
     env.ok(ms[0].node, "attest", cm.L(today + 1), cm.S("conditions"), cm.S("101:uuuu"), cm.S(aenv.VERSION))

@@ -151,7 +151,7 @@ func TestUnreachableIsUnknown(t *testing.T) {
 		e.L.DialRemote = nil
 		t.Fatal("the seeded records share a node API: ", rec.NodeAPI)
 	}
-	c.delegations(ids[3].NodeWallet, 600_000) // one donor
+	c.delegations(ids[3].NodeWallet, 499_999) // below the minimum
 	e.conditions(t)
 	_, payloads := c.attestCalls(t, 0, "conditions")
 	got := entries(t, payloads[0])

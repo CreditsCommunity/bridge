@@ -640,7 +640,7 @@ jobs:
         env:
           NODES: '5'
           # the suites are over by about block 3500; at 1.8 blocks a second 6000 took all of the 55 minutes
-          TARGET_SEQ: ${{ matrix.suite == 'network-stress' && '6000' || '5000' }}
+          TARGET_SEQ: '5000'
           TIMEOUT_MIN: '55'
           RESTART_AT: ${{ matrix.suite == 'network' && '3000' || '0' }}
           CONTRACTS: '1'

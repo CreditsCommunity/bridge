@@ -10,7 +10,8 @@ installare e preparare le chiavi; la cauzione e la candidatura arrivano con una 
 
 - Un nodo Credits fidato con la storia completa (non un nodo "pruned").
 - 100.000 CS nel wallet del nodo, **non delegati**, più un po' per le commissioni (cifra del progetto attuale; i
-  contratti daranno quella definitiva). Le altre condizioni, come le deleghe ricevute, le mostra il relayer.
+  contratti daranno quella definitiva). Le altre condizioni le mostra il relayer: il wallet del nodo
+  deve ricevere almeno 500.000 CS di deleghe di un anno da altri wallet (basta un solo delegante; un voto può chiederne di più).
 - Almeno 6 GB di memoria per nodo e relayer insieme.
 - POL: almeno 2 POL sull'indirizzo del gas del relayer e pochi centesimi sul proprio wallet Polygon.
 - Un wallet Polygon personale (per esempio MetaMask o un hardware wallet). **La sua chiave o frase di recupero
@@ -111,8 +112,8 @@ attiva nella configurazione.
 
 ### Prima di votare un candidato
 
-Dopo il lancio si vota anche sui nuovi candidati. Le deleghe di un candidato possono venire da wallet della stessa
-persona. Il relayer mostra che cosa potrebbe collegarli:
+Dopo il lancio si vota anche sui nuovi candidati. Le deleghe di un candidato possono venire da un solo wallet, o da wallet
+della stessa persona, anche suoi. Il relayer mostra che cosa potrebbe collegarli:
 
 ```sh
 sudo -u credits-relayer relayer ctl links -config /etc/credits-relayer/config.toml <id del relayer o wallet>

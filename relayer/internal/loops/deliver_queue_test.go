@@ -1,7 +1,7 @@
 package loops_test
 
-// The queue of depositors holds every one whose claim Exchange holds: a depositor has no CS for the fee of claimCs, so
-// one that leaves the queue waits 30 days (spec 7.6).
+// The queue of depositors holds every one whose claim Exchange holds: its turn comes as soon as its credit is applied,
+// and a claim below 0.1 CS that leaves the queue waits 30 days (spec 7.6).
 
 import (
 	"strconv"
@@ -113,28 +113,20 @@ func TestARefusedDepositorStaysQueued(t *testing.T) {
 	}
 }
 
-// TestDustDoesNotTakeADepositorOut: anybody can send a new depositor 0.001 CS; only from 0.1 CS up does it pay the fee
-// of its claimCs, and only then is it left to collect its own.
-func TestDustDoesNotTakeADepositorOut(t *testing.T) {
+// TestWhatADepositorHoldsDoesNotStopItsDelivery: the CS a wallet has of its own changes nothing.
+func TestWhatADepositorHoldsDoesNotStopItsDelivery(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct {
-		own  units.CS
-		sent int
-	}{
-		"0.001 CS":    {1_000, 1},
-		"0.099999 CS": {99_999, 1},
-		"0.1 CS":      {100_000, 0},
-	} {
+	for name, own := range map[string]units.CS{"0.099999 CS": 99_999, "0.1 CS": 100_000, "1000 CS": 1000 * cs} {
 		t.Run(name, func(t *testing.T) {
 			x := newPressure(t, 3)
 			w := wallet(2000)
 			ws := wave(t, x.xcluster, 2000, 1)
-			x.W.SetBalance(w, c.own)
+			x.W.SetBalance(w, own)
 			for range 5 {
 				x.step(t, time.Minute, 0, 1, 2)
 			}
-			if got := x.delivered(t)[ws[0]]; got != c.sent {
-				t.Fatal("sent", got)
+			if got := x.delivered(t)[ws[0]]; got != 1 || x.claimCount(t) != 0 {
+				t.Fatal("sent", got, x.claimCount(t))
 			}
 			if len(x.book(t, 0).Depositors) != 0 {
 				t.Fatal("still queued")

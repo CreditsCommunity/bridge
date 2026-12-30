@@ -46,17 +46,36 @@ func (x *xcluster) deliver(t *testing.T, i int) {
 	must(t, loops.DeliverStep(ctx, e.L))
 }
 
-// claims gives n wallets, from first, a claim of CS by buying from one ask.
-func (x *xcluster) claims(t *testing.T, first, n int) (ws [][32]byte) {
+// claims gives n wallets, from first, a claim of 10 CS by buying from one ask.
+func (x *xcluster) claims(t *testing.T, first, n int) [][32]byte {
+	t.Helper()
+	return x.claimsOf(t, first, n, usd)
+}
+
+// claimsOf gives n wallets, from first, a claim of ten times amount from one ask at 0.1: by a buy, or below 1 csUSDC by
+// a conversion, since a buy opens no claim below 1 CS.
+func (x *xcluster) claimsOf(t *testing.T, first, n int, amount units.CsUSDC) (ws [][32]byte) {
 	t.Helper()
 	x.sell(t, wallet(1+first), units.CS(n+1)*20*cs, 100_000)
+	kind := uint8(0)
+	if amount < usd {
+		kind = 1
+	}
 	for i := range n {
 		w := wallet(first + i)
-		x.relayCredit(t, uint64(first+i)-2000, 0, w, usd, 0)
+		x.relayCredit(t, uint64(first+i)-2000, kind, w, amount, 0)
 		ws = append(ws, w)
 		x.W.Advance(time.Second)
 	}
 	return ws
+}
+
+// smallClaim is what buys 0.05 CS: a claim that is not worth a delivery before 30 days.
+const smallClaim = units.CsUSDC(5_000)
+
+func (x *xcluster) smallClaims(t *testing.T, first, n int) [][32]byte {
+	t.Helper()
+	return x.claimsOf(t, first, n, smallClaim)
 }
 
 // TestDepositorGetsCsDelivered: after the conversion the depositor, who has no CS, gets its claim by deliverCs, once,
@@ -99,8 +118,8 @@ func TestDepositorGetsCsDelivered(t *testing.T) {
 	}
 }
 
-// TestDepositorWithCsNotDelivered: a depositor who has CS of its own collects its claim itself.
-func TestDepositorWithCsNotDelivered(t *testing.T) {
+// TestDepositorWithCsGetsItDelivered: a depositor who has CS of its own gets what the conversion bought all the same.
+func TestDepositorWithCsGetsItDelivered(t *testing.T) {
 	t.Parallel()
 	x := newExchange(t, 3)
 	x.sell(t, wallet(1), 1000*cs, 100_000)
@@ -113,28 +132,29 @@ func TestDepositorWithCsNotDelivered(t *testing.T) {
 		must(t, loops.CreditStep(ctx, e.L))
 	}
 	x.pipe(t)
-	for range 3 {
-		x.deliver(t, 0)
-		x.W.Advance(61 * time.Second)
-	}
-	if n := total(x.delivered(t)); n != 0 {
-		t.Fatal(n)
+	x.deliver(t, 0) // the delay is drawn
+	x.W.Advance(61 * time.Second)
+	x.deliver(t, 0)
+	got, err := x.W.Exchange(0).CsClaimable(ctx, user(1))
+	must(t, err)
+	if m := x.delivered(t); m[user(1)] != 1 || total(m) != 1 || got != 0 {
+		t.Fatal(m, got)
 	}
 }
 
-// TestSweepUntouched30DaysAtMost16Oldest: claims untouched 30 days, at most 16 a cycle, the oldest first, none below
-// 0.001 CS, none younger.
+// TestSweepUntouched30DaysAtMost16Oldest: claims below 0.1 CS untouched 30 days, at most 16 a cycle, the oldest first,
+// none below 0.001 CS, none younger.
 func TestSweepUntouched30DaysAtMost16Oldest(t *testing.T) {
 	t.Parallel()
 	x := newExchange(t, 3)
-	old := x.claims(t, 2000, 40)
+	old := x.smallClaims(t, 2000, 40)
 	// below 0.001 CS: never called
 	x.relayCredit(t, 200, 1, wallet(3000), 50, 0)
 	if c, err := x.W.Exchange(0).CsClaimable(ctx, wallet(3000)); err != nil || c == 0 || c >= 1000 {
 		t.Fatal("no small claim", c, err)
 	}
 	x.jump(t, 2*dayDur)
-	late := x.claims(t, 2100, 1)
+	late := x.smallClaims(t, 2100, 1)
 	x.jump(t, 28*dayDur+time.Hour) // the first are 30 days old, the late one 28
 	x.deliver(t, 0)
 	x.W.Advance(61 * time.Second)

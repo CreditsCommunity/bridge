@@ -358,8 +358,11 @@ contract WithdrawalRefundTest is VaultTestBase {
         ReentrantSubmitter re = new ReentrantSubmitter();
         _register(address(re));
         _queueClaims(1, 5 * USDC);
-        bytes[2] memory inner =
-            [abi.encodeCall(vault.executeQueued, (10)), _claimData(Claim(99, 0, erin, 1, bytes32(0), address(0)))];
+        // no signatures: the guard comes first, and `receive` reads its payload from storage within the stipend
+        bytes[2] memory inner = [
+            abi.encodeCall(vault.executeQueued, (10)),
+            abi.encodeCall(vault.claim, (Claim(99, 0, erin, 1, bytes32(0), address(0)), new bytes[](0)))
+        ];
         for (uint256 i = 0; i < 2; i++) {
             re.arm(address(vault), inner[i]);
             assertEq(_refundOf(address(re), _claimData(_next(erin, 5 * USDC))), ONE);
@@ -386,15 +389,14 @@ contract WithdrawalRefundTest is VaultTestBase {
         assertEq(good.received(), 100 * USDC);
     }
 
+    /// @dev The target re-enters while it is called: the guard refuses it, so it pulls nothing and the fallback is paid.
     function test_Kind1_targetReentersDuringARefundedClaim() public {
         _start();
         ReentrantSuccessor target = new ReentrantSuccessor(usdc, address(vault));
         Claim memory c = _migrationTo(address(target));
-        assertEq(_refundOf(sub, _claimData(c)), ONE, "queued, refunded once");
-        assertEq(vault.queueTail(), 1);
+        assertEq(_refundOf(sub, _claimData(c)), ONE, "refunded once");
         assertEq(usdc.balanceOf(address(target)), 0);
-        assertEq(vault.gasPool(), POOL - ONE);
-        assertEq(_walk(10), 0, "fails and is set aside");
+        assertEq(usdc.balanceOf(erin), 100 * USDC);
         assertEq(vault.gasPool(), POOL - ONE);
     }
 

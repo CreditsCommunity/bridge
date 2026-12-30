@@ -44,9 +44,11 @@ library GasPoolLib {
 
     /// @dev Refunds `msg.sender` for `gasUsed` (measured by the vault, with 21,000 + 16 x calldata bytes added):
     ///      min(gasUsed x min(tx.gasprice, maxRefundGasPrice), maxRefundPerTx, pool, maxRefundPerHour -
-    ///      refundedWindow). Effects before the transfer, which forwards REFUND_STIPEND gas and copies no return
-    ///      data; a failed transfer restores both and never reverts.
-    function refund(GasPoolState storage g, uint256 gasUsed) external {
+    ///      refundedWindow). That is a signed update (`payments` = 0). A withdrawal (`payments` = 1 for a claim, or
+    ///      the queued entries a walk paid) is also at most MAX_GAS_FEE a payment, and leaves half of gasPoolTarget
+    ///      in the pool and half of maxRefundPerHour in the hour to the updates. Effects before the transfer, which
+    ///      forwards REFUND_STIPEND gas and copies no return data; a failed transfer restores both and never reverts.
+    function refund(GasPoolState storage g, uint256 gasUsed, uint256 payments) external {
         address to = msg.sender;
         if (!isEligible(g, to)) return;
         uint256 price = tx.gasprice;
@@ -54,9 +56,16 @@ library GasPoolLib {
         uint256 amount = gasUsed * price;
         if (amount > g.maxRefundPerTx) amount = g.maxRefundPerTx;
         uint256 pool = g.pool;
-        if (amount > pool) amount = pool;
-        uint256 window = refundedWindow(g);
         uint256 perHour = g.maxRefundPerHour;
+        uint256 reserve;
+        if (payments != 0) {
+            if (amount > payments * MAX_GAS_FEE) amount = payments * MAX_GAS_FEE;
+            reserve = g.gasPoolTarget / 2;
+            perHour /= 2;
+        }
+        uint256 spare = pool > reserve ? pool - reserve : 0;
+        if (amount > spare) amount = spare;
+        uint256 window = refundedWindow(g);
         uint256 room = perHour > window ? perHour - window : 0;
         if (amount > room) amount = room;
         if (amount == 0) return;

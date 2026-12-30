@@ -360,7 +360,15 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     /// @notice Pays a withdrawal burned on Credits, or queues it (spec 6.3). While fully paused: refused
     ///         (`FullyPaused`). While paused (D2, N2): paid only when it would be paid at once in normal mode and
     ///         is kind 0 below DELAY_THRESHOLD; otherwise `PausedClaimRefused`, with nothing marked or queued.
-    function claim(Claim calldata c, bytes[] calldata sigs) external nonReentrant returns (ClaimOutcome) {
+    ///         An eligible submitter is refunded, as one payment of the queue (spec 6.3 gas pool). `c.kind | 1` is 1
+    ///         for both kinds: it is read from the claim so that the compiler does not make a second copy of the
+    ///         refund for a literal 1, which would take the vault over the EIP-170 size limit.
+    function claim(Claim calldata c, bytes[] calldata sigs)
+        external
+        nonReentrant
+        refunded(c.kind | 1)
+        returns (ClaimOutcome)
+    {
         _applyPending();
         bool isPaused = _ps.paused;
         if (isPaused) {
@@ -414,7 +422,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice `executeQueuedFrom(queueHead, count)`.
     function executeQueued(uint256 count) external nonReentrant returns (uint256 paid) {
-        return _executeQueued(queueHead, count);
+        uint256 gasAtEntry = gasleft();
+        paid = _executeQueued(queueHead, count);
+        if (paid != 0) _refund(gasAtEntry, paid);
     }
 
     /// @notice Pays queued claims in FIFO order, examining at most `count` entries from index `from` (spec 6.3,
@@ -429,9 +439,12 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     ///         walk skips it and `queueHead` passes it; it is tried again, under the same cap rule, only as the
     ///         entry `from` of a call or behind `queueHead`. One entry never makes the call revert, but a payout is
     ///         tried only with PAYOUT_GAS left (`LowGas` otherwise). When `from <= queueHead`, `queueHead` then
-    ///         advances over the leading paid and set-aside entries among those examined.
+    ///         advances over the leading paid and set-aside entries among those examined. A call that paid at least one
+    ///         entry refunds an eligible submitter (spec 6.3 gas pool).
     function executeQueuedFrom(uint256 from, uint256 count) external nonReentrant returns (uint256 paid) {
-        return _executeQueued(from, count);
+        uint256 gasAtEntry = gasleft();
+        paid = _executeQueued(from, count);
+        if (paid != 0) _refund(gasAtEntry, paid);
     }
 
     function _executeQueued(uint256 from, uint256 count) internal returns (uint256 paid) {
@@ -608,7 +621,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     // ------------------------------------------------------- signer updates
 
     /// @notice A majority of the current signers (not `threshold()`, which is 7 from 14 signers: C-3 of the final review).
-    function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant refunded {
+    function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         if (s.nonce != signerNonce + 1) revert BadNonce();
         _validateSet(s);
@@ -654,7 +667,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice One signature of the founder itself: removed at once. Otherwise `threshold()` signatures:
     ///         removed after FOUNDER_REMOVAL_DELAY unless cancelled.
-    function requestFounderRemoval(FounderRemoval calldata r, bytes[] calldata sigs) external nonReentrant refunded {
+    function requestFounderRemoval(FounderRemoval calldata r, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         _useNonce(MsgKind.FounderRemoval, r.nonce);
         if (!isFounder[r.founder]) revert NotFounder(r.founder);
@@ -674,7 +687,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     function cancelFounderRemoval(FounderRemovalCancel calldata c, bytes[] calldata sigs)
         external
         nonReentrant
-        refunded
+        refunded(0)
     {
         _applyPending();
         _useNonce(MsgKind.FounderRemovalCancel, c.nonce);
@@ -722,7 +735,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     ///         [now, now + MAX_PAUSE_DEADLINE] (L6); one pause per relayer per episode; PAUSE_COOLDOWN since the
     ///         relayer's last pause and no unfounded-pause ban (H2, C1). "Signer" and "relayer" here are the signer's
     ///         node wallet (`nodeWalletOf`), not its key, so a key rotation does not reset any of these limits.
-    function pause(Pause calldata p, bytes calldata sig) external nonReentrant refunded {
+    function pause(Pause calldata p, bytes calldata sig) external nonReentrant refunded(0) {
         _applyPending();
         if (p.deadline < block.timestamp || p.deadline > block.timestamp + MAX_PAUSE_DEADLINE) revert PauseDeadline();
         address signer = _recoverSigner(VaultHashes.hash(p), sig);
@@ -731,7 +744,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice `unpauseThreshold()` signatures clear both levels. `unfounded` bans every pausing node wallet of the
     ///         episode from pausing for UNFOUNDED_PAUSE_BAN (H2, D9).
-    function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant refunded {
+    function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         if (!_ps.paused) revert NotPaused();
         _useNonce(MsgKind.Unpause, u.nonce);
@@ -759,7 +772,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     /// @notice `threshold()` signatures (Decision 18, D20). Decreases apply at once, increases after CHANGE_DELAY;
     ///         at most x2 the currently applied value. A new call clears both pending values. Lowering below
     ///         `userUsdc` only blocks deposits.
-    function setCap(Cap calldata c, bytes[] calldata sigs) external nonReentrant refunded {
+    function setCap(Cap calldata c, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         _useNonce(MsgKind.Cap, c.nonce);
         _verifySigs(VaultHashes.hash(c), sigs, threshold());
@@ -802,7 +815,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice Normal mode: a majority of the founders in the set, at once. Fallback mode (fewer than 2 founders
     ///         for WHITELIST_FALLBACK_AFTER): more than half of all signers, effective after CHANGE_DELAY.
-    function setWhitelist(Whitelist calldata w, bytes[] calldata sigs) external nonReentrant refunded {
+    function setWhitelist(Whitelist calldata w, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         _useNonce(MsgKind.Whitelist, w.nonce);
         uint256 len = w.whitelist.length;
@@ -847,15 +860,17 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     // ------------------------------------------------------------ gas pool
 
     /// @dev Refunds an eligible submitter at the end of the call (spec 6.3 gas pool, D13, F6). Inside `nonReentrant`.
-    modifier refunded() {
+    ///      `payments`: 0 for a signed update; 1 for a claim, a withdrawal, whose refund GasPoolLib limits further.
+    modifier refunded(uint256 payments) {
         uint256 g0 = gasleft();
         _;
-        _refund(g0);
+        _refund(g0, payments);
     }
 
-    /// @dev Gas measured here, before the refund; the rest in GasPoolLib.refund.
-    function _refund(uint256 g0) internal {
-        GasPoolLib.refund(_gas, g0 - gasleft() + 21_000 + 16 * msg.data.length);
+    /// @dev Gas measured here, before the refund; the rest in GasPoolLib.refund. A queue walk calls this itself,
+    ///      with the entries it paid, and not at all when it paid none.
+    function _refund(uint256 g0, uint256 payments) internal {
+        GasPoolLib.refund(_gas, g0 - gasleft() + 21_000 + 16 * msg.data.length, payments);
     }
 
     function gasPool() external view returns (uint256) {
@@ -906,7 +921,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @notice `threshold()` signatures, applied at once, within the hard caps (D13).
-    function setGasParams(GasParams calldata g, bytes[] calldata sigs) external nonReentrant refunded {
+    function setGasParams(GasParams calldata g, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         _useNonce(MsgKind.GasParams, g.nonce);
         _verifySigs(VaultHashes.hash(g), sigs, threshold());
@@ -917,7 +932,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice The spec's `block` (spec 6.3, 8.10): `threshold()` signatures set `withdrawOnly` forever and record
     ///         `blockedDepositId = nextDepositId`. Claims, pause, unpause and cap changes keep working.
-    function permanentBlock(Block calldata b, bytes[] calldata sigs) external nonReentrant refunded {
+    function permanentBlock(Block calldata b, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         if (withdrawOnly) revert AlreadyBlocked();
         _useNonce(MsgKind.Block, b.nonce);
@@ -930,7 +945,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice `threshold()` signatures, only while `withdrawOnly`; `target` a contract other than the vault;
     ///         effective after CHANGE_DELAY. A later call replaces the target with a new delay.
-    function setMigration(Migration calldata m, bytes[] calldata sigs) external nonReentrant refunded {
+    function setMigration(Migration calldata m, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         if (!withdrawOnly) revert NotWithdrawOnly();
         _useNonce(MsgKind.Migration, m.nonce);
@@ -944,7 +959,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @notice `threshold()` signatures after the two-thirds vote on Credits, applied at once (D22).
-    function setMinDeposit(MinDeposit calldata m, bytes[] calldata sigs) external nonReentrant refunded {
+    function setMinDeposit(MinDeposit calldata m, bytes[] calldata sigs) external nonReentrant refunded(0) {
         _applyPending();
         _useNonce(MsgKind.MinDeposit, m.nonce);
         if (m.amount < MIN_DEPOSIT_FLOOR || m.amount > MIN_DEPOSIT_CEIL) revert BadAmount();

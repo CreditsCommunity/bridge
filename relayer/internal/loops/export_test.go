@@ -2,9 +2,13 @@ package loops
 
 import (
 	"context"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 )
+
+// SetClaimBudget shortens ClaimPayStep's waiting for peers, so that a test with slow peers is short.
+func (e *Env) SetClaimBudget(d time.Duration) { e.claimBudget = d }
 
 // SetFoldBuckets sets the bucket roots of one of Custody's folds, so that a test does not need 262,144 records.
 func (e *Env) SetFoldBuckets(n uint64) { e.foldBuckets = n }

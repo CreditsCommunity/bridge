@@ -28,7 +28,10 @@ func (f inFlight) DeliverCs(_ context.Context, wallet [32]byte) error {
 	return nil
 }
 
-type bookEntry struct{ NotBeforeMs int64 }
+type bookEntry struct {
+	NotBeforeMs int64
+	Refusals    int
+}
 
 func (x *xcluster) book(t *testing.T, i int) (b struct{ Depositors, Swept map[string]bookEntry }) {
 	t.Helper()

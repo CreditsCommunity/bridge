@@ -153,7 +153,7 @@ func (e *Env) claimPay(ctx context.Context, run *claimPayRun, ids []uint64) erro
 		}
 		return nil
 	}
-	peers, cancel := context.WithTimeout(ctx, claimsBudget)
+	peers, cancel := context.WithTimeout(ctx, e.claimPayBudget())
 	defer cancel()
 	// those on their way first: a mined one makes room
 	onTheWay := 0
@@ -178,6 +178,8 @@ func (e *Env) claimPay(ctx context.Context, run *claimPayRun, ids []uint64) erro
 	}
 	return errors.Join(errs...)
 }
+
+func (e *Env) claimPayBudget() time.Duration { return cmp.Or(e.claimBudget, claimsBudget) }
 
 func sortedClaimPays(m map[uint64]*claimPayEntry) []uint64 {
 	out := make([]uint64, 0, len(m))

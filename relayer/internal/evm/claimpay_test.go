@@ -18,8 +18,13 @@ var claimPayment = signed("claim", eip712.Claim{WithdrawalID: 7, To: common.Addr
 
 func (e pendingEnv) payClaim(t *testing.T) *types.Transaction {
 	t.Helper()
+	return e.payClaimOf(t, claimPayment)
+}
+
+func (e pendingEnv) payClaimOf(t *testing.T, u SignedUpdate) *types.Transaction {
+	t.Helper()
 	before := len(e.a.sent)
-	hash, err := e.s.(ClaimPayer).SubmitClaimPayment(ctx, claimPayment)
+	hash, err := e.s.(ClaimPayer).SubmitClaimPayment(ctx, u)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,4 +96,45 @@ func TestClaimPaymentHasGasForTheQueue(t *testing.T) {
 	if tx := f.payClaim(t); tx.Gas() != plain.Gas()+claimQueueGas {
 		t.Fatal(tx.Gas(), plain.Gas())
 	}
+}
+
+// Another relayer's claim left ours pending at a low price: its nonce is nobody's, and the next claim takes it.
+func TestAStuckClaimPaymentGivesItsNonceToTheNext(t *testing.T) {
+	other := signed("claim", eip712.Claim{WithdrawalID: 8, To: common.Address{19: 8}, Amount: big.NewInt(1_000_000)},
+		signerKeys(2))
+	for name, next := range map[string]func(e pendingEnv) *types.Transaction{
+		"a claim": func(e pendingEnv) *types.Transaction { return e.payClaimOf(t, other) },
+		"a queue payment": func(e pendingEnv) *types.Transaction {
+			return e.payQueue(t)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newPendingEnv(t)
+			newTxPool(e.a, e.b)
+			e.price(gwei(36))
+			stuck := e.payClaim(t)
+			e.inFlight(1)
+			e.price(gwei(240))
+			*e.now = e.now.Add(replaceAfter)
+			raised(t, stuck, next(e))
+		})
+	}
+}
+
+// One sent after the stuck one, before that one was old enough, moves down to its nonce when it is sent again.
+func TestAClaimBehindAStuckOneTakesItsNonce(t *testing.T) {
+	other := signed("claim", eip712.Claim{WithdrawalID: 8, To: common.Address{19: 8}, Amount: big.NewInt(1_000_000)},
+		signerKeys(2))
+	e := newPendingEnv(t)
+	newTxPool(e.a, e.b)
+	e.price(gwei(36))
+	stuck := e.payClaim(t)
+	e.inFlight(1)
+	e.price(gwei(240))
+	if behind := e.payClaimOf(t, other); behind.Nonce() != stuck.Nonce()+1 {
+		t.Fatal(behind.Nonce())
+	}
+	e.inFlight(2)
+	*e.now = e.now.Add(replaceAfter)
+	raised(t, stuck, e.payClaimOf(t, other))
 }

@@ -541,6 +541,7 @@ export function outcomeText({ status, hash, id }) {
 // --- the page
 
 const NETWORKS = { 137: 'Polygon PoS', 80002: 'Polygon Amoy (test network)' };
+const EXPLORERS = { 137: 'https://polygonscan.com', 80002: 'https://amoy.polygonscan.com' };
 
 /** What the person checks in the review, as [name, line, ...]. */
 export function reviewRows(review) {
@@ -587,7 +588,15 @@ function boot() {
   } catch (err) {
     return say(err.message, true);
   }
-  rows($('about'), [['Network', `${NETWORKS[config.chainId] ?? 'chain'} (chain id ${config.chainId})`]]);
+  // the vault's contract, for whoever wants to look at it; a private network has no explorer
+  const explorer = EXPLORERS[config.chainId];
+  const contract = el(explorer ? 'a' : 'span', config.vault);
+  if (explorer) {
+    Object.assign(contract, { href: `${explorer}/address/${config.vault}`, target: '_blank', rel: 'noopener noreferrer' });
+  }
+  rows($('about'), [['Network', `${NETWORKS[config.chainId] ?? 'chain'} (chain id ${config.chainId})`],
+    ['Vault contract', '']]);
+  $('about').lastElementChild.append(contract);
   if (!window.ethereum) {
     return say('No wallet found. Open this page in a browser with a Polygon wallet, or in your wallet’s browser.', true);
   }

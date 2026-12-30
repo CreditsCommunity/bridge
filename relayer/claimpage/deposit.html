@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'sha256-T9SQC5vg2OztL3LqsvWEDIwXhoARY1CxOidUIGybT/g='; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'sha256-aPj4Ty/ErxZ2C9CDldj55OrqeCEYTcsMWNE1tH8v7UE='; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- The configuration of this page, set by whoever serves it: the Polygon chain id (137 main network, 80002 Amoy),
@@ -27,7 +27,6 @@ dd { margin: 0; overflow-wrap: anywhere; }
 #status, #sent { overflow-wrap: anywhere; }
 #sent { font-weight: 600; }
 .error { font-weight: 600; color: light-dark(#a30000, #ff8a80); }
-.note { border: 1px solid; border-radius: .4rem; padding: 0 .9rem; margin-top: 2rem; overflow-wrap: anywhere; }
 [hidden] { display: none; }
 </style>
 </head>
@@ -74,17 +73,6 @@ most typing errors, not all.</p>
 <p><label><input id="mine" type="checkbox">This is my address on Credits</label></p>
 <button id="send" type="button" disabled>Deposit</button>
 </section>
-
-<aside class="note">
-<h2>Beware of look-alike tokens</h2>
-<p>The bridge takes native USDC on Polygon. It has no token on BNB Smart Chain (BSC). These BSC tokens use the name
-Credits or CS and are <strong>not</strong> part of the bridge:</p>
-<ul>
-<li><code>0xA0275960a6F107A97397D8aDdDa16c779bA491fE</code> (“Credits” / CS: one owner wallet can mint, blacklist and stop it)</li>
-<li><code>0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276</code> (another token named CS, with a fee on transfers)</li>
-</ul>
-<p>Nobody needs your recovery phrase or private key to make a deposit.</p>
-</aside>
 </main>
 <script src="vendor/ethers-6.13.4.umd.min.js"></script>
 <script type="module" src="deposit.js"></script>

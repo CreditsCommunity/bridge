@@ -83,13 +83,13 @@ func TestClaimPageQueueOnAnvil(t *testing.T) {
 	if a.balanceOf(user[1]) != 1_500*usdcUnit || a.balanceOf(user[2]) != 0 || a.balanceOf(user[3]) != 0 {
 		t.Fatal("the claims were not paid and queued as expected")
 	}
-	if q, raw := page(1, "look"); q.Found || !q.Complete || !strings.Contains(q.Text, "claimed and paid") {
+	if q, raw := page(1, "look"); q.Found || !q.Complete || !strings.Contains(q.Text, "has been paid") {
 		t.Fatalf("the claim paid at once: %s", raw)
 	}
 	if _, raw := page(2, "index", second.TxHash.Hex()); !strings.Contains(raw, `"index":"0"`) {
 		t.Fatalf("the index of the claim's transaction: %s", raw)
 	}
-	if q := look(2, "limit", "0"); q.Amount != fmt.Sprint(1_000*usdcUnit) || !strings.Contains(q.Text, "daily limit") {
+	if q := look(2, "limit", "0"); q.Amount != fmt.Sprint(1_000*usdcUnit) || !strings.Contains(q.Text, "limit for the last 24 hours") {
 		t.Fatalf("%+v", q)
 	}
 	look(3, "limit", "1") // 100 would fit, but the older 1,000 keeps its room

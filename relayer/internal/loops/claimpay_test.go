@@ -166,6 +166,9 @@ func TestClaimPayNothingWithoutTheThreshold(t *testing.T) {
 	id := c.withdrawal(t, 200*usd, evmUser, 1)
 	c.runFor(t, 3*time.Minute, 5*time.Second)
 	c.pays(t, 0)
+	if sims := c.W.ClaimSims(); len(sims) != 0 {
+		t.Fatalf("simulated below the threshold: %+v", sims)
+	}
 	c.signBy(t, 2)
 	c.runFor(t, 3*time.Minute, 5*time.Second)
 	c.paid(t, id)
@@ -415,7 +418,12 @@ func TestClaimPayEightOnTheWayAtOnce(t *testing.T) {
 	a := c.Envs[0]
 	real, sent := a.L.Submitter, 0
 	a.L.Submitter = stubPayer{real, &sent, nil}
-	c.runFor(t, 110*time.Second, 5*time.Second, a)
+	// nothing can be sent for 100 s, in which every turn comes: then far more than 8 are ready at once
+	c.pol(poor)
+	c.step(t, a)
+	c.jump(t, 100*time.Second)
+	c.pol(rich)
+	c.step(t, a)
 	if sent != 8 {
 		t.Fatalf("%d claims on the way, want 8", sent)
 	}

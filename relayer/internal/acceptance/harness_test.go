@@ -87,11 +87,16 @@ type options struct {
 	noPrime bool
 	// runSpares: the identities in no set run a relayer too (they apply to be members later).
 	runSpares bool
+	// claimPayments leaves claim_payments on, as in production: the relayers claim each withdrawal for its user. The
+	// scenarios of the spec claim by hand, with the signers and at the time they say.
+	claimPayments bool
 }
 
 type cluster struct {
 	wire    func(*node, *relayer.Deps)
 	noPrime bool
+	// claimPayments: as options'.
+	claimPayments bool
 	// founders is how many of the identities the configuration names as founders.
 	founders      int
 	t             *testing.T
@@ -123,7 +128,7 @@ func newCluster(t *testing.T, o options) *cluster {
 		o.Relayers = 7
 	}
 	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, genesisByHand: o.genesisByHand, founders: o.Relayers,
-		wire: o.wire, noPrime: o.noPrime}
+		wire: o.wire, noPrime: o.noPrime, claimPayments: o.claimPayments}
 	n := o.Relayers
 	if o.runSpares {
 		n += o.Spares
@@ -141,8 +146,8 @@ func newCluster(t *testing.T, o options) *cluster {
 	return c
 }
 
-// config is the configuration of production: the defaults of config.Load (max_in_flight and the turns included),
-// with the addresses of the world and the public URL of x.
+// config is the configuration of production: the defaults of config.Load (max_in_flight and the turns included,
+// claim_payments only where the scenario asks for it), with the addresses of the world and the public URL of x.
 func (x *node) config() config.Config {
 	t, w := x.c.t, x.c.W
 	t.Helper()
@@ -158,6 +163,7 @@ func (x *node) config() config.Config {
 		Rewards: key(cert.TargetRewards), Gov: key(cert.TargetGov)}
 	c.Polygon.ChainID, c.Polygon.Vault = w.ChainID(), w.VaultAddress().Hex()
 	c.Polygon.VaultDeployBlock = deployBlock
+	c.Polygon.ClaimPayments = x.c.claimPayments
 	c.Publish.Dir, c.Publish.PublicURL = filepath.Join(x.dir, "pub"), url(x.i)
 	keys := filepath.Join(x.dir, "keys")
 	must(t, os.MkdirAll(keys, 0o700))

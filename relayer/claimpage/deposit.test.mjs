@@ -85,6 +85,8 @@ test('anything wrong in the configuration closes the page', () => {
   for (const [k, v] of bad) {
     assert.throws(() => configOf({ ...meta, [k]: v }), /not configured/, `${k}=${v}`);
   }
+  // eleven entries of ten different keys
+  assert.throws(() => configOf({ ...meta, 'bridge-contracts': [...TEN, TEN[1]].join(' ') }), /not configured/);
   // ten good keys without the Registry among them
   const others = Array.from({ length: 10 }, () => b58(newKey()));
   assert.throws(() => configOf({ ...meta, 'bridge-contracts': others.join(' ') }), /not configured/);
@@ -457,6 +459,13 @@ test('a change between review and send is refused', async () => {
     await assert.rejects(send(w, review), error);
     assert.equal(w.sent.length, 0, String(error));
   }
+});
+
+test('on another network nothing is read as if it were the vault', async () => {
+  const w = world({ allowance: AMOUNT });
+  const review = await load(w);
+  Object.assign(w, { chain: 1n, paused: true, balance: 0n });
+  await assert.rejects(send(w, review), /Wrong network/);
 });
 
 test('a review voided by the page sends nothing', async () => {
@@ -833,6 +842,20 @@ test('any change of a field, the account or the chain voids the review', async (
     await p.ids.send.listeners.click();
     assert.equal(p.w.sent.length, 0);
   }
+});
+
+test('a second Review while a deposit is being sent does not stop it', async () => {
+  const p = await boot();
+  await p.review();
+  p.tick();
+  let again;
+  p.w.onReceipt = () => {
+    again ??= p.ids.form.listeners.submit({ preventDefault() {} });
+  };
+  await p.ids.send.listeners.click();
+  await again;
+  assert.equal(p.w.sent.length, 2);
+  assert.match(p.ids.sent.textContent, /Deposit 41/);
 });
 
 test('a late answer of an older review is dropped', async () => {

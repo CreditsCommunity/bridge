@@ -239,13 +239,13 @@ function cents(value) {
   return c === 0n && value > 0n ? 'less than 0.01' : `about ${units(c, 2)}`;
 }
 
-/** What a deposit of amount costs and gives, in a few words, as [name, value]; pol is the vault's fee once it is read. */
+/** What a deposit of amount gives and costs, as [name, line, ...]; pol is the vault's fee once it is read. */
 export function quoteRows(amount, pol = null) {
   const e = estimate(amount);
   return [
-    ['You receive', `${cents(e.csusdc)} csUSDC`],
-    ['And, for fees on Credits', `CS worth ${cents(e.conversion)} csUSDC`],
-    ['Fees', `${cents(e.bridge + e.swap)} USDC, ${pol === null ? `up to ${units(MAX_GAS_FEE, 18)}` : units(pol, 18)} POL `
+    ['You receive on Credits', `${cents(e.csusdc)} csUSDC`, `+ CS worth ${cents(e.conversion)} USDC`,
+      `= ${cents(e.csusdc + e.conversion)} USDC in all`],
+    ['It costs you', `${cents(e.bridge + e.swap)} USDC, ${pol === null ? `up to ${units(MAX_GAS_FEE, 18)}` : units(pol, 18)} POL `
       + 'and the Polygon gas'],
   ];
 }
@@ -542,7 +542,7 @@ export function outcomeText({ status, hash, id }) {
 
 const NETWORKS = { 137: 'Polygon PoS', 80002: 'Polygon Amoy (test network)' };
 
-/** What the person checks in the review, as [name, value]. */
+/** What the person checks in the review, as [name, line, ...]. */
 export function reviewRows(review) {
   return [
     ['You deposit', `${usd(review.amount)} USDC`],
@@ -577,7 +577,8 @@ function boot() {
     e.textContent = text;
     return e;
   };
-  const rows = (list, pairs) => list.replaceChildren(...pairs.flatMap(([k, v]) => [el('dt', k), el('dd', v)]));
+  const rows = (list, pairs) => list.replaceChildren(
+    ...pairs.flatMap(([k, ...lines]) => [el('dt', k), ...lines.map((line) => el('dd', line))]));
 
   if (window.top !== window.self) return say('This page must not be shown inside another page.', true);
   let config;

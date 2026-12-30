@@ -14,6 +14,7 @@ const MAX_GAS_FEE = 10n ** 17n; // GasPoolLib.MAX_GAS_FEE, 0.1 POL
 const MIN_SIGNERS = 3; // UsdcVault.MIN_SIGNERS_FOR_DEPOSIT
 const RECEIPT_TRIES = 90;
 const RECEIPT_WAIT_MS = 2000;
+const ALLOWANCE_READS = 5; // after the approval's receipt: an RPC node may still answer from the block before
 
 // The standard fees of MintParams (members can vote them, and the page cannot read Credits): millionths.
 const PPM = 1_000_000n;
@@ -389,7 +390,8 @@ async function ask({ config, request, review }, tx, state, what, none) {
     + 'Look at your wallet’s activity before you try again.');
   let hash;
   try {
-    hash = await request({ method: 'eth_sendTransaction', params: [sized] });
+    const chainId = '0x' + config.chainId.toString(16); // a wallet on another chain must not send it
+    hash = await request({ method: 'eth_sendTransaction', params: [{ ...sized, chainId }] });
   } catch (err) {
     if (rejected(err)) throw new Error(`You rejected it in your wallet: ${none}`);
     if (/insufficient funds/i.test(err?.message ?? '')) throw new Error(`Not enough POL for the gas: ${none}`);
@@ -455,6 +457,10 @@ export async function sendDeposit({ config, review, request, onStep = () => {}, 
       throw new Error(`The approval failed on chain (transaction ${hash}): nothing was deposited.`);
     }
     state = await reread();
+    for (let reads = 1; state.allowance < amount && reads < ALLOWANCE_READS; reads++) {
+      await new Promise((done) => setTimeout(done, waitMs));
+      state = await reread();
+    }
     if (state.allowance < amount) throw new Error(shortApproval);
   }
   onStep({ step: total, total, what: 'deposit' });
@@ -542,6 +548,15 @@ function boot() {
   let review = null;
   let sending = false;
   let turn = 0; // a late answer of an older review is dropped
+  let account = null; // the one the last review was asked for
+  let connecting = false; // eth_requestAccounts is out: which account it will give is not known yet
+  let announced = null; // the accounts the wallet named meanwhile
+  let sentHash = null; // the deposit's, of the send under way
+  // while a send is under way nothing of it can be edited: a request in the wallet still pays what was reviewed
+  const lock = (on) => {
+    for (const id of ['amount', 'address', 'price']) $(id).disabled = on;
+    $('review').disabled = on;
+  };
   const reset = () => {
     turn++;
     if (review) review.voided = true; // a send under way asks the wallet for nothing more
@@ -565,7 +580,11 @@ function boot() {
   };
   const changed = (what) => {
     reset();
-    if (sending) return; // what the send says is more to the point
+    if (sending) {
+      // once the deposit has its hash nothing is open in the wallet, and the line with the hash stands
+      if (!sentHash) say(`${what} A request may still be open in your wallet: reject it there.`, true);
+      return;
+    }
     say(`${what} Review the deposit again.`);
     network();
   };
@@ -590,8 +609,18 @@ function boot() {
       parseCreditsAddress(address, config);
       const maxCsPrice = parsePrice($('price').value);
       say('Reading the vault and your account…');
-      const [from] = await request({ method: 'eth_requestAccounts' });
+      announced = null;
+      connecting = true;
+      let from;
+      try {
+        [from] = await request({ method: 'eth_requestAccounts' });
+      } finally {
+        connecting = false;
+      }
       if (!from) throw new Error('The wallet gave no account.');
+      if (mine !== turn) return;
+      account = from;
+      if (announced && !same(announced[0], from)) return changed('The account changed.');
       const got = await loadDeposit({ config, request, from, amount, address, maxCsPrice });
       if (mine !== turn) return;
       review = got;
@@ -618,13 +647,13 @@ function boot() {
     if (!ready()) return;
     const current = review;
     sending = true;
+    sentHash = null;
     $('send').disabled = true;
-    $('review').disabled = true;
+    lock(true);
     $('sent').textContent = '';
-    let hashOfDeposit = null;
     const over = () => {
       sending = false;
-      $('review').disabled = false;
+      lock(false);
       reset();
     };
     const onStep = ({ step, total, what, hash }) => {
@@ -632,7 +661,7 @@ function boot() {
       if (!hash) return say(`${where} Check the transaction in your wallet.`);
       say(`${where} Sent, waiting for it to be confirmed…`);
       if (what === 'deposit') {
-        hashOfDeposit = hash;
+        sentHash = hash;
         // kept apart from the status: no later change takes it away
         $('sent').textContent = `Deposit sent: do not send it again. Transaction ${hash}.`;
       }
@@ -644,13 +673,17 @@ function boot() {
       say('');
     } catch (err) {
       over();
-      if (hashOfDeposit === null) failed(err);
+      if (sentHash === null) failed(err);
       else say(''); // the line with the hash says what is known
     }
   });
 
   window.ethereum.on?.('chainChanged', () => changed('The network changed.'));
-  window.ethereum.on?.('accountsChanged', () => changed('The account changed.'));
+  // wallets also announce the account already in use, and the one just being connected: only another one is a change
+  window.ethereum.on?.('accountsChanged', (accounts) => {
+    if (connecting) announced = accounts;
+    else if (!account || !accounts?.[0] || !same(accounts[0], account)) changed('The account changed.');
+  });
 
   $('review').disabled = false;
   network();

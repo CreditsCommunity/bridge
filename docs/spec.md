@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
+Status: draft, revision 9.34 (2026-12-30, relayer only: bought CS go straight to the wallet, §7.6); revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
 state of its contract is the same, §7.10); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
 defaults are 1 donor and a largest share of 100 %, D18); revision 9.31 (2026-12-28, relayer only: no depositor is turned away from the delivery queue, §7.6); revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
 time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
@@ -76,6 +76,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.34 | 2026-12-30 | Relayer only (§7.6); decided by the owner, 2026-12-30: CS arrive in the wallet directly. A depositor's claim is delivered whatever CS its wallet holds (before, one with 0.1 CS or more was left to call `claimCs`). Every other claim of 0.1 CS or more is delivered once it is 1 minute untouched, not after 30 days; a claim below 0.1 CS still waits 30 days, or goes earlier from 128 claims up as before. A refused claim goes after those never tried also below 128 claims. The relayers pay about 0.02 CS for each of these deliveries. No contract change; `claimCs` stays. |
 | 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth served by a confirmed answer is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
@@ -683,8 +684,8 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    that names ids of the refused range and its 7 days have passed, the shortfall only alarms and honest relayers may
    approve the unpause, for at most 6 hours, once per refused range, and only while the gap does not grow. Without such a
    decision the refused range is sent again once a day, in case the bug was repaired.
-29. **Undeliverable claims** (N8, P4, R4). Relayers call `deliverCs` for **every** claim untouched for 30 days,
-   up to 16 per cycle, oldest first ([§7.6](#76-state-digests)); a claim is **untouched** while nothing was
+29. **Undeliverable claims** (N8, P4, R4). Relayers call `deliverCs` for **every** claim untouched for 30 days
+   (from 0.1 CS up after 1 minute, revision 9.34), up to 16 per cycle, oldest first ([§7.6](#76-state-digests)); a claim is **untouched** while nothing was
    credited to it and no delivery succeeded since its last change. `deliverCs` succeeds for any wallet key, so a
    claim still untouched at 180 days (1,024 claims at 16 per hourly cycle take under 3 days, so the margin over
    the 30-day duty is wide even when cycles slow down) is one whose deliveries fail: its wallet is a contract (a conversion to a contract `creditsTo`, an owner
@@ -2151,9 +2152,10 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
   a replay waits and the hour has no snapshot.
 - CS leave through `deliverCs(wallet)` and `claimCs()` as revision 8 §5.6, always to the claim's own wallet,
   with the built full-claim-table rules, plus (N8, P4, R4): a claim is **untouched** while nothing was credited to
-  it and no delivery succeeded since its last change; relayers deliver **every** claim untouched for 30 days, up
-  to 16 per cycle, oldest first, and from 128 claims up younger ones too, until the table is below 128
-  (revision 9.21, thresholds of 9.27, [§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
+  it and no delivery succeeded since its last change; relayers deliver **every** claim of 0.1 CS or more
+  untouched for 1 minute and every smaller one untouched for 30 days (revision 9.34), up to 16 per cycle, oldest first,
+  and from 128 claims up younger ones below 0.1 CS too, until the table is below 128 (revision 9.21, thresholds of 9.27,
+  [§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
   **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room for a new one; **Exchange's CS dust joins the next
   epoch's reward pot** at each roll (I4 holds throughout: dust and pots are CS liabilities of Exchange); (Task 8b: at most 1,024 claims; a claim of at least 0.001 CS is never
   dropped or displaced; the smallest claim below 0.001 CS may go to the dust to make room; else `limit`
@@ -3013,8 +3015,8 @@ first), so a restart never repeats an action with different data.
    within 10 minutes (participation). A mint of data other than the finalized deposit is reported too, while the watchdog fails
    as well: a relayer that had not signed the id signs its own data then, for the report alone and unpublished, since the id is
    minted and the signature can mint nothing (revision 9.12). After the order, certify the conversion credit to Exchange.
-6. After the conversion, call `deliverCs(to)` on Exchange for the depositor if it has claimable CS and less
-   than 0.1 CS of its own, with `max_fee` ≥ 0.03 CS.
+6. After the conversion, call `deliverCs(to)` on Exchange for the depositor if it has claimable CS, whatever CS its
+   wallet holds (revision 9.34), with `max_fee` ≥ 0.03 CS.
 7. Advance the cursor once the id is minted in Mint; the order has its own cursor.
 
 ### 7.4 Withdrawal loop
@@ -3240,27 +3242,28 @@ its snapshot has); then the vault values at the finalized block with the greates
 `acc` is its 256-bit value, big-endian. It publishes the clear values, plus the POL balance of its Polygon wallet and of its
 submitter account (D13). Tally counts the digests ([§5.9.2](#592-tally)).
 
-In the same loop each relayer calls `deliverCs` on Exchange for **every** claim untouched for 30 days, up to 16
-per cycle, oldest first (P4, R4). **Early delivery** (revision 9.21): a buy or a conversion opens a claim only while the
-table holds fewer than 768, so from 128 claims up relayers also deliver claims younger than 30 days, oldest first and
-within the same 16, until the table is below 128 again (revision 9.27; 512 before). A claim credited or partly delivered less than 10 minutes ago is
-left to its owner, who may be collecting it, except from 256 claims up. A depositor's claim goes first, by its own turn.
-The queue of these depositors has no limit of its own (revision 9.31): it holds at most the 1,024 wallets with a claim
-and the depositors of the 256 credits of Exchange's window, and drops one only when its claim is gone or it has at
-least 0.1 CS of its own, the highest fee a wallet signs for `claimCs` (less would let anybody stop a delivery by
-sending dust).
+In the same loop each relayer calls `deliverCs` on Exchange, up to 16 per cycle, oldest first, so that CS reach the
+wallet they are for without a `claimCs` of its owner (revision 9.34; P4, R4). A **depositor's** claim goes first, by its
+own turn, as soon as the conversion credit is applied, whatever CS the wallet holds. **Every other** claim of at least
+0.1 CS (bought CS, cancelled asks, rewards) is due once nothing was credited to it or delivered from it for 1 minute, so
+that the credits of one batch give one delivery and a wallet that collects by itself is not raced; a claim below 0.1 CS
+is due after 30 days, one below 0.001 CS never. **Room in the table** (revision 9.21): a buy or a conversion opens a
+claim only while the table holds fewer than 768, so from 128 claims up relayers also deliver claims below 0.1 CS
+younger than 30 days, oldest first and within the same 16, until the table is below 128 again (revision 9.27; 512
+before). One of these credited or partly delivered less than 10 minutes ago is left alone, except from 256 claims up.
+The queue of depositors has no limit of its own (revision 9.31): it holds at most the 1,024 wallets with a claim and the
+depositors of the 256 credits of Exchange's window, and drops one only when its claim is gone.
 The turns are those of `deliverCs` (§7.10), by the wallet and the time the claim is untouched since, and the claim is
 read again before it is sent. That read does not show a call that is not sealed yet, so of the claims whose turn has
 come a relayer sends the longest due first, and not the oldest (revision 9.29; a depositor's claims likewise): its own
 before those it covers for another, which a relayer that is down or behind leaves to it. A step is cut after 20 s
 (revision 9.29): a relayer first sends for the depositors whose turn has come, reading and sending one after the other,
-then gives a turn to those that have none (their credits read by `getCertsDone`; whether the depositor has CS of its
-own is read when its turn comes), then sweeps. Each part takes on no claim after its share of the time (the sends 10 s
-while other work waits, the looks 12 s, the sweep 15 s), and always takes on its first. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day) and, while the
-table holds 128 or more, goes after those never tried, so that claims nobody can deliver hold nobody's place. Each
-delivery costs the relayer that sends it about 0.02 CS: with the thresholds of revision 9.27 the relayers pay it for
-every buyer's claim above 127 that its owner has not collected, more of them than before. The two thresholds leave a
-table at rest below 128 room for a wave of 600 new claims below 768.
+then gives a turn to those that have none (their credits read by `getCertsDone`), then sweeps. Each part takes on no
+claim after its share of the time (the sends 10 s while other work waits, the looks 12 s, or 2 s after the sends if those ran over, the sweep 15 s), and always
+takes on its first. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day) and goes after those never
+tried, so that claims nobody can deliver hold nobody's place. Each delivery costs the relayer that sends it about
+0.02 CS, and nobody refunds it: the relayers pay it for every claim of 0.1 CS or more that its owner has not collected
+within the minute. The two thresholds leave a table at rest below 128 room for a wave of 600 new claims below 768.
 
 In the same loop each relayer submits every signed vault update that has reached its signatures and is not
 applied yet, after a random delay of 0–120 s; the gas pool refunds the first submitter (D13). It also
@@ -3763,7 +3766,8 @@ operator console, and re-send the certificates a target is missing. No order of 
 - Ask: Carol sends 10,000 CS to Exchange with user data `ask|0.01` → ask id.
 - Buy: Alice calls `toExchange(101, 0)` on Token; once the credit is relayed, Exchange takes Carol's ask:
   100 csUSDC as a debit to Carol, 0.1 swap fee as a debit to the fund, the unspent rest as a debit to Alice;
-  10,000 CS to Alice's claim in Exchange; she calls `claimCs()` there.
+  10,000 CS to Alice's claim in Exchange; a relayer delivers them a minute later (`deliverCs`), or she calls
+  `claimCs()` there herself.
 - Without bids in this revision (Q1), a CS holder who wants csUSDC places an ask and waits for a buyer, the
   conversions or the buyback.
 
@@ -4012,7 +4016,7 @@ false alarm never locks users out.
 | Peers' HTTPS endpoints unreachable | Signatures posted on chain with Registry's `post` |
 | A majority certifies a `Burn` that differs from Token's request | Watchdog pause (I1, I3); an invented withdrawal, or one user's withdrawal destroyed, reimbursable from the reserve by its Token request ([§3.3](#33-what-is-not-protected) item 18) |
 | 512 burns, credits or debits in a minute (C1, N2) | Accepted; older records leave the source and stay in the relayers' archives and the call history, certified after a replay; nothing is lost and nobody is refused |
-| Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim untouched for 30 days, and from 128 claims up younger ones, so buys and conversions keep finding room below 768 (up to 16 per cycle and relayer; claims that arrive faster than they go wait); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
+| Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim of 0.1 CS or more untouched for 1 minute and every smaller one untouched for 30 days, and from 128 claims up younger small ones, so buys and conversions keep finding room below 768 (up to 16 per cycle and relayer; claims that arrive faster than they go wait); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
 | A bug leaves a shortfall (N3, P3) | The debit range is refused and the channel stops; Token paused by the watchdog; the channel resumes when the bug is repaired or after a `voidShortfall` decision (at least 21 days; Token must be unpaused for it to apply, item 28), once the bug and the owed amounts are published |
 | A stranger links a first-wave Bonds and relays `FalseClaim`s or a `SignerSet` adding honest node wallets (review C-1) | Refused or without effect: every bond but the bonds of the keys that signed the stranger's genesis is inert until its owner locks it, a founder that its set 0 names included (review N-1); owners withdraw; Bonds is redeployed |
 | `block` reaches Token before Mint with mint orders pending (review C-2) | Each order is credited in full to its `to` when it reaches Token |
@@ -4243,7 +4247,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | only after a bug: the debit range is refused and counted, the channel stops until `EXCHANGE` covers it or `voidShortfall` (two thirds, 7 days; ≤ 64 debit ids) voids the named debits (C1, N3, P3; revision 9.6) | code | — |
-| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first, and from 128 claims up younger ones (not within 10 minutes of their last change below 256) until the table is below 128 (revisions 9.21 and 9.27), at about 0.02 CS a claim to the sending relayer; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
+| Claims (Exchange) | relayers deliver a depositor's claim at once, every other claim of 0.1 CS or more untouched for 1 minute and every smaller one (from 0.001 CS) untouched for 30 days, up to 16 per cycle, oldest first, and from 128 claims up younger small ones (not within 10 minutes of their last change below 256) until the table is below 128 (revisions 9.21, 9.27 and 9.34), at about 0.02 CS a claim to the sending relayer; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
 | Channel checksums | one counter and order-independent accumulator per channel end; alarm when the accumulators differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate in a contract; a failure of the watchdog only for a record applied and never issued on `mintOrders`, `credits`, `payouts` ([§7.11](#711-channel-checksums)) | code / relayer software | — |
 | `slashUnbound` grace | 7 days after Bonds applied the set (N5) | code | — |
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |
@@ -5046,7 +5050,7 @@ must lie between 0.019 and 0.024.
 | 3 | R1 and R2 read deposit 0 in a finalized block and sign `Mint`. R3 is offline. Two signatures = `T`: R1 submits `mint` to Mint, which records mint order 0; 10 blocks later R1 and R2 sign the `MintOrder` and R2 relays it to Token | — | 100 minted: 0.502 fee (bridge fee 0.5 and the conversion's swap fee) → fund; 1.988 → `EXCHANGE` (conversion credit); 97.51 → Alice | — |
 | 3a | R2 relays the conversion credit; Exchange buys from Bob's ask at 0.020; the debits are relayed back to Token | — | `EXCHANGE` → Bob ≈ 1.988 | escrow → Alice (claimable in Exchange): ≈ 99.40 |
 | 4 | R3 comes back and sends its signature to Mint with `reportMintSigs`: it counts for participation, nothing else happens | — | — | — |
-| 5 | Alice calls `claimCs()` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.40 |
+| 5 | A relayer calls `deliverCs(Alice)` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.40 |
 | 6 | Carol deposits 500 USDC (id 1) with the 0.1 POL gas fee; R2 and R3 sign, the mint and the conversion are relayed | Carol → vault: 500; Carol → gas pool: 0.1 POL | 500 minted: 2.5 → fund, ≈ 9.94 → Bob, ≈ 0.01 → fund, 487.55 → Carol | escrow → Carol: ≈ 497.00 |
 | 7 | Carol calls `toExchange(200.20, 0.020)` on Token; the credit is relayed; Exchange takes 10,000 CS of Bob's ask; the debits are relayed | — | Carol → `EXCHANGE`: 200.20; then → Bob: 200; → fund: 0.20 | escrow → Carol (claimable): 10,000 |
 | 8 | Bob calls `burnForEvm(200, 0xBob)` on Token: burn request id 0; R1 relays it to Custody as withdrawal record 0 | — | 1.00 → fund; 199.00 burned | — |

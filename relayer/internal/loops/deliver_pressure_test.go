@@ -1,7 +1,7 @@
 package loops_test
 
 // Room in Exchange's claims table (spec 7.6): a new claim of a buy or a conversion is taken only below 768, so from
-// 128 claims up the relayers deliver claims younger than 30 days too.
+// 128 claims up the relayers deliver claims below 0.1 CS younger than 30 days too.
 
 import (
 	"encoding/json"
@@ -27,13 +27,13 @@ func (x *pressure) nextCredit() uint64 {
 	return x.credit - 1
 }
 
-// fill gives n wallets, from first, a claim by buying from one ask, gap apart.
+// fill gives n wallets, from first, a claim of 0.05 CS by buying from one ask, gap apart.
 func (x *pressure) fill(t *testing.T, first, n int, gap time.Duration) (ws [][32]byte) {
 	t.Helper()
 	x.sell(t, wallet(30000+first), units.CS(n+1)*20*cs, 100_000)
 	for i := range n {
 		w := wallet(first + i)
-		x.relayCredit(t, x.nextCredit(), 0, w, usd, 0)
+		x.relayCredit(t, x.nextCredit(), 1, w, smallClaim, 0)
 		ws = append(ws, w)
 		x.W.Advance(gap)
 	}

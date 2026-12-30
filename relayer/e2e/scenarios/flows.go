@@ -20,14 +20,14 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
-// userPath is the smoke's genesis, ctl, deposit and withdrawal, then the user's buy and claim.
+// userPath is the smoke's genesis, ctl, deposit and withdrawal, then the user's buy.
 func userPath(e *harness.Env, names ...string) (out []Scenario) {
 	list := smoke(e)
 	for _, name := range names {
 		out = append(out, list[slices.IndexFunc(list, func(s Scenario) bool { return s.Name == name })])
 	}
-	return append(out, Scenario{"exchange-buy-and-claim",
-		func(ctx context.Context) (string, error) { return buyAndClaim(ctx, e) }})
+	return append(out, Scenario{"exchange-buy-delivered",
+		func(ctx context.Context) (string, error) { return buyDelivered(ctx, e) }})
 }
 
 // flows is what a user does, and the rotation of a relayer's key.
@@ -177,8 +177,9 @@ func sentBy(ctx context.Context, e *harness.Env, within time.Duration, what, con
 	return err
 }
 
-// buyAndClaim has the user of the smoke buy CS with csUSDC, and claim it: it holds CS, so nobody delivers it.
-func buyAndClaim(ctx context.Context, e *harness.Env) (string, error) {
+// buyDelivered has the user of the smoke buy CS with csUSDC: it holds CS already, and the relayers deliver what it
+// bought all the same, so it has nothing to collect.
+func buyDelivered(ctx context.Context, e *harness.Env) (string, error) {
 	user := harness.TestWallet("user")
 	before, err := e.Credits.Node.Balance(ctx, user.Public())
 	if err != nil {
@@ -188,22 +189,15 @@ func buyAndClaim(ctx context.Context, e *harness.Env) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var claim units.CS
-	err = e.Wait(ctx, 8*time.Minute, "the CS bought to be claimable", func() (bool, error) {
-		claim, err = e.Ten.Exchange.CsClaimable(ctx, user.Public())
-		return claim > 0, err
+	var bought units.CS
+	err = e.Wait(ctx, 8*time.Minute, "the CS bought to reach the user", func() (bool, error) {
+		bought, err = delivered(ctx, e, user.Public(), before)
+		return bought > 0, err
 	})
 	if err != nil {
 		return "", err
 	}
-	if err := e.Call(ctx, user, e.Contracts.Exchange, "claimCs"); err != nil {
-		return "", err
-	}
-	after, err := e.Credits.Node.Balance(ctx, user.Public())
-	if err != nil || after <= before {
-		return "", fmt.Errorf("claimCs moved the balance from %s to %s: %v", before, after, err)
-	}
-	return fmt.Sprintf("credit %d: %s CS bought with 5 csUSDC and claimed", id, claim), nil
+	return fmt.Sprintf("credit %d: 5 csUSDC bought CS, delivered: %s CS more in the wallet", id, bought), nil
 }
 
 // governance is what votes opened and the rest of the suite sees through.

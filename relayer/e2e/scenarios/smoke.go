@@ -76,13 +76,7 @@ func smoke(e *harness.Env) []Scenario {
 			if err := e.WaitRecorded(ctx, id); err != nil {
 				return "", err
 			}
-			outcome, err := e.ClaimViaPage(ctx, 0, id, polygon)
-			if err != nil {
-				return "", err
-			}
-			if outcome != "paid" {
-				return "", fmt.Errorf("the claim of withdrawal %d was %q, not paid", id, outcome)
-			}
+			// nobody claims: the relayers do
 			if err := e.WaitPaid(ctx, id); err != nil {
 				return "", err
 			}
@@ -90,7 +84,7 @@ func smoke(e *harness.Env) []Scenario {
 			if err != nil || got != burnPaid {
 				return "", fmt.Errorf("the recipient holds %d units of USDC, want %d: %v", got, burnPaid, err)
 			}
-			return fmt.Sprintf("withdrawal %d recorded in Custody, claimed with the page and paid: %d units", id, got), nil
+			return fmt.Sprintf("withdrawal %d recorded in Custody, claimed by the relayers and paid: %d units", id, got), nil
 		}},
 		{"history", func(ctx context.Context) (string, error) { return history(ctx, e) }},
 		{"relayers", func(ctx context.Context) (string, error) { return relayersWell(ctx, e) }},

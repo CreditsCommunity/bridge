@@ -1,6 +1,7 @@
 // The claim page's own code (claim.js with the vendored ethers) against the test chain, for Env.ClaimViaPage:
 //   node claimpage.mjs <claimpage dir> <rpc> <chain id> <vault> <registry> <withdrawal id> <root url> <from>
-// The "wallet" is Anvil, which signs for the funded account <from>. Prints {"outcome": ...} once the claim is sent.
+// The "wallet" is Anvil, which signs for the funded account <from>. Prints {"outcome": ...} once the claim is sent, or
+// {"outcome": "claimed"} when the vault has it claimed already: the relayers claim for the users.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -27,25 +28,37 @@ const config = page.readConfig((name) => ({
   'bridge-chain-id': chainId, 'bridge-vault': vault, 'bridge-registry': registry,
 })[name]);
 
+const load = () => page.loadClaim({ config, id: BigInt(id), request, root });
+const claimed = () => {
+  console.log(JSON.stringify({ outcome: 'claimed', signatures: 0, need: 0, answered: 0 }));
+  process.exit(0);
+};
+
 const until = Date.now() + 6 * 60_000;
 let got;
 for (;;) {
-  got = await page.loadClaim({ config, id: BigInt(id), request, root });
+  got = await load();
+  if (got.status === 'claimed') claimed();
   if (got.status === 'ready' && !got.refused) break;
-  if (got.status === 'claimed' || Date.now() > until) {
+  if (Date.now() > until) {
     throw new Error(`withdrawal ${id} is ${got.status}, ${got.have} of ${got.need} signatures, `
       + `${got.answered} of ${got.total} relayers answered ${got.refused ?? ''}`);
   }
   await new Promise((done) => setTimeout(done, 2000));
 }
-const hash = await page.sendClaim({ config, loaded: got, request });
+// a relayer's claim may be mined between the look and the send: then the send, or the transaction, fails
+const orClaimed = async (error) => {
+  if ((await load()).status === 'claimed') claimed();
+  throw error;
+};
+const hash = await page.sendClaim({ config, loaded: got, request }).catch(orClaimed);
 for (;;) {
   const receipt = await request({ method: 'eth_getTransactionReceipt', params: [hash] });
   if (receipt) {
     if (receipt.status !== '0x1') {
       const tx = await request({ method: 'eth_getTransactionByHash', params: [hash] });
-      throw new Error(`the claim ${hash} failed: block ${Number(receipt.blockNumber)}, used ${Number(receipt.gasUsed)} `
-        + `of ${Number(tx.gas)} gas`);
+      await orClaimed(new Error(`the claim ${hash} failed: block ${Number(receipt.blockNumber)}, `
+        + `used ${Number(receipt.gasUsed)} of ${Number(tx.gas)} gas`));
     }
     break;
   }

@@ -210,7 +210,8 @@ func liveCommand(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if claim.Outcome != "paid" {
+		// a relayer may have claimed it first: then the page sent nothing
+		if claim.Outcome != "paid" && claim.Outcome != "already-paid" {
 			// a large one, or one above the day's limit: the relayers pay the vault's queue when it can be paid
 			err = e.Wait(ctx, 8*time.Minute, "the queued claim to be paid (a delayed one takes 24 hours)", func() (bool, error) {
 				_, _, queued, err := e.QueuedInVault(ctx, id)
@@ -224,7 +225,8 @@ func liveCommand(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if got <= before {
+		// nobody has the key of the test's address: what it holds, claims paid it
+		if got == 0 || claim.Outcome == "paid" && got <= before {
 			return fmt.Errorf("the claim of withdrawal %d paid %s nothing", id, w.To)
 		}
 		return say(map[string]string{"withdrawal": rest[0], "receiver": w.To.Hex(), "usdc": units.CsUSDC(got).String()})

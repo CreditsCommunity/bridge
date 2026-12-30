@@ -419,7 +419,11 @@ func (s *submitter) estimate(ctx context.Context, msg ethereum.CallMsg, kind str
 	}
 	switch {
 	case gas > 0:
-		return min(gas+gas/5+gasHeadroom, maxGasLimit), nil
+		var extra uint64
+		if kind == claimPayKind {
+			extra = claimQueueGas
+		}
+		return min(gas+gas/5+gasHeadroom+extra, maxGasLimit), nil
 	case over > 0:
 		return 0, fmt.Errorf("%w: %s needs %d gas, at most %d", ErrTooExpensive, kind, over, maxGasLimit)
 	}
@@ -711,10 +715,10 @@ func (s *submitter) submitOther(ctx context.Context, q request, pauses uint64) (
 			break
 		}
 	}
-	// a queue payment that is not mined gives its nonce to an update: nobody waits behind it
-	if !own && q.kind != queueKind {
+	// a queue or claim payment that is not mined gives its nonce to an update: nobody waits behind it
+	if !own && !yields(q.kind) {
 		for _, t := range sent {
-			if t.Kind == queueKind && t.Nonce >= latest && t.Nonce < pending {
+			if yields(t.Kind) && t.Nonce >= latest && t.Nonce < pending {
 				nonce = t.Nonce
 				break
 			}
@@ -790,8 +794,8 @@ func (s *submitter) prepare(q request, nonce uint64, prior, old *SentTx, priceEr
 	if price.Cmp(minGasPrice) < 0 {
 		price.Set(minGasPrice)
 	}
-	// over a queue payment the price is raised, as a pool asks of a replacement
-	if prior == nil && old != nil && old.Kind == queueKind && q.kind != queueKind {
+	// over a queue or claim payment the price is raised, as a pool asks of a replacement
+	if prior == nil && old != nil && yields(old.Kind) && !yields(q.kind) {
 		if least := atMost(raisedPrice(old.Tx.GasPrice()), maxGasPrice); price.Cmp(least) < 0 {
 			price = new(big.Int).Set(least)
 		}

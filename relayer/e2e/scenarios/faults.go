@@ -374,7 +374,8 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 		}
 	}
 	outcome, err := f.e.ClaimViaPage(ctx, 0, burned, harness.TestUser("depositor"))
-	if err != nil || outcome != "paid" {
+	// the relayers, back, may have claimed it before the page does
+	if err != nil || outcome != "paid" && outcome != "already-paid" {
 		return "", fmt.Errorf("the claim of withdrawal %d was %q: %v", burned, outcome, err)
 	}
 	if err := f.e.WaitPaid(ctx, burned); err != nil {

@@ -704,7 +704,7 @@ harness node and the vault on Anvil. Everything is local, with fixed test keys:
 Use the community executor, started in its module form (executor-community-4 and later). The setup is an operator's:
 wave 1, three founders that fund, delegate, bond and apply with the relayer's commands, the first-wave relayers that
 activate the bootstrap, wave 2, the vault, `genesis-sign`, the submitters. The smoke then has one deposit minted with
-its conversion and one withdrawal recorded and claimed with the claim page's code. `WORK_DIR/e2e.json` says
+its conversion and one withdrawal recorded and claimed by the relayers, with nobody claiming. `WORK_DIR/e2e.json` says
 `"passed": true` and the exit code is 0 only when every scenario passed; `WORK_DIR/logs` holds what each process
 printed. `E2E_USERS=a,b,c` runs each relayer as its own OS user through `sudo -n` (CI does), so that the key isolation
 check is the real one; without it the relayers run with `insecure_same_user`. The relayers serve their files over
@@ -829,6 +829,9 @@ relayer's only surface on the network.
 signer set or unpause that has had its signatures for more than an hour and was not submitted, and a pause
 published at least 5 minutes ago whose deadline is at least 2 minutes away (one signature of a current signer,
 while the vault is not paused).
+
+It is the fallback for a withdrawal: the relayers claim it for the user by themselves ("Claiming withdrawals for the
+users" below), and a user who finds it claimed has nothing to do.
 
 **Queued claims.** The vault queues a claim that is large without a whitelist majority among its signatures (24
 hours), or that does not fit the rolling daily limit, and pays it only when somebody calls `executeQueued` or
@@ -1085,7 +1088,7 @@ that is not mined.
 **What it costs you.** The vault does **not** refund this gas. One payment of one claim is about 180,000 gas: about
 0.005 POL at 30 gwei, 0.1 POL at the highest price the relayer pays for it (500 gwei); a call that pays several claims
 costs more, about in proportion. With N relayers taking turns each pays about 1/N of the claims. A withdrawal that is
-paid at once, the ordinary case, costs you nothing.
+paid at once, the ordinary case, needs no queue payment, only its claim ([below](#claiming-withdrawals-for-the-users)).
 
 **Settings** (`[polygon]`): `queue_payments = true`; `false` switches the payments off. `queue_min_usdc = "0.1"`: a
 smaller claim is left to the claim page's button. The default is about the gas of one payment at the highest price
@@ -1094,6 +1097,45 @@ smaller claim is left to the claim page's button. The default is about the gas o
 **Seeing it.** `ctl status` and the console show the number of claims waiting and their sum, `status.json` has them as
 `queueWaiting` and `queueUsdc`. The alarm `queue-waiting` says that a claim that could be paid has waited more than an
 hour.
+
+### Claiming withdrawals for the users
+
+The step `ClaimPay` (`loops.ClaimPayStep`, every 5 s) sends from the submitter account the vault's `claim` of each
+withdrawal (kind 0) this relayer signed: the call is open to anyone and pays only the address the user named, so the
+USDC arrives by itself. It collects the members' signatures from their claim files and sends once they reach the
+vault's threshold. A claim the vault would queue for want of a whitelist majority waits up to 2 minutes for more
+signatures, then goes anyway, and the step `QueuePay` pays it later. The relayers take turns (the vault's signers, in
+an order the withdrawal's id moves, 30 s apart, from the fifth 2 s), and each simulates right before it sends: in the
+ordinary case one relayer advances the gas, once. A user who claims by hand first costs nobody anything.
+
+Nothing is sent under the conditions of the queue's payments: the vault paused, the watchdog not passed, a signed
+update waiting, the submitter below `min_submitter_pol`, a gas price above the relayer's highest (500 gwei), or a
+claim the vault would revert (USDC refusing the transfer among the reasons; a claim that would only be queued transfers
+nothing and is sent). A claim the vault refuses is tried after a minute, then at twice the interval, at most once an
+hour, and holds up no other. A pause or an update takes the nonce of a claim payment that is not mined, which is then
+sent again.
+
+**Many at once.** A run reads 16 signed withdrawals from its place in the list, which is kept in the store, and has at
+most 8 claims sent and not yet seen on the vault. A relayer so sends about 8 each time the vault shows the last ones
+(some seconds): 100 withdrawals asked at once are about 1 minute with 3 relayers and less with more, if no send
+fails. Where a relayer is that far behind, the next one in turn may send the same claim: one of the two transactions
+reverts and costs about 50,000 gas.
+
+**What a relayer advances.** A claim is about 250,000 gas with 3 members and 285,000 with 7 (the signatures of the
+threshold, 2 and 4; measured with the test's USDC, Polygon's USDC costs somewhat more):
+
+| Gas price | 3 members | 7 members |
+| --- | --- | --- |
+| 30 gwei | 0.0074 POL | 0.0086 POL |
+| 280 gwei | 0.069 POL | 0.080 POL |
+| 500 gwei (the highest paid) | 0.12 POL | 0.14 POL |
+
+This is what you advance from the submitter; the vault does not refund it. With N relayers taking turns each advances
+about 1/N of the claims.
+
+**Settings** (`[polygon]`): `claim_payments = true`; `false` leaves the users to the claim page. `status.json` and
+`ctl status` give the withdrawals signed and not claimed (`claimsWaiting`), and the alarm `claim-waiting` says that one
+that could be claimed has waited more than an hour.
 
 ### Pause interface (for the watchdog)
 
@@ -1429,6 +1471,8 @@ the executable it runs.
 | --- | --- | --- |
 | Node wallet (CS) | relays, posts and deliveries (`deliverCs`, for every deposit and every claim of 0.1 CS or more, shared among the relayers by turns); each costs about 0.02 CS and is not refunded; paid reads | above `credits.min_balance_cs` (alarm `cs-low`) |
 | Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool; payments of the vault's queue, not refunded | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`) |
+| Node wallet (CS) | relays and posts; each costs about 0.02 CS and is not refunded; paid reads | above `credits.min_balance_cs` (alarm `cs-low`) |
+| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool; payments of the vault's queue and the users' claims, advanced and not refunded | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`), and above it what the claims take: 0.009 to 0.14 POL each ([Claiming withdrawals](#claiming-withdrawals-for-the-users)). For 100 withdrawals, 1 POL at 30 gwei and 14 POL at 500, shared among the relayers |
 | Polygon wallet (POL) | the one `setSubmitter` call | a few cents |
 
 A pause takes about 400,000 gas, and up to 4,000,000 when it applies a pending whitelist: from about 0.01 POL at 30
@@ -1501,6 +1545,7 @@ An error longer than 4 KB is cut in the log, with the number of errors left out.
 | `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
 | `incident-accepted` | You accepted a finding (`relayer ctl incidents`): it stands until `accept-incident <check> <id> --undo`. |
 | `pause-polygon-missing` | Critical: a pause is wanted and no finalized Polygon block is read, so the vault cannot be paused from here. Fix the Polygon RPC that does not answer; meanwhile ask another relayer to check the vault is paused (`relayer ctl status`). |
+| `claim-waiting` | A withdrawal you signed could be claimed for its user and has waited more than an hour. Check the submitter's POL (`pol-low`) and the log of the step `ClaimPay`; the user can claim it with the claim page. |
 | `queue-waiting` | A queued claim of the vault could be paid and has waited more than an hour. Check the submitter's POL (`pol-low`) and the log of the step `QueuePay`; anyone can pay it from the claim page. |
 | `vault-update-stale` | An approved vault action, or a signed update, has waited more than an hour. `relayer ctl pending` shows it: check the members that have not signed, the submitter's POL (`pol-low`) and `vault-action-held` / `vault-action-unusable`. |
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |

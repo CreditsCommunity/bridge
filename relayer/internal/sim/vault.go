@@ -382,6 +382,10 @@ func (w *World) claim(c eip712.Claim, sigs [][65]byte) error {
 		if amount > s.userUsdc {
 			vthrow("InsufficientUserFunds")
 		}
+		// the token refuses the transfer of a direct claim: the whole call reverts
+		if s.usdcRefuses || s.blacklisted[to] {
+			vthrow("TransferFailed")
+		}
 		w.pay(s, event, to, now, amount)
 	})
 }

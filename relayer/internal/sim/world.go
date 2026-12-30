@@ -119,6 +119,7 @@ type World struct {
 	pol    map[common.Address]*big.Int
 	// queue payments the relayers sent and simulated (queue.go)
 	queuePays, queueSims []QueueUse
+	claimPays, claimSims []ClaimUse
 	noCode               map[common.Address]bool // Polygon accounts without a contract (SetCode)
 	vault                vaultModel
 	submits              int

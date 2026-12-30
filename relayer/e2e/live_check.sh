@@ -99,13 +99,12 @@ expect "$dir/deposit.json" 'got["conversion_spent_csusdc"] == "0.000000" and got
 expect "$dir/deposit.json" 'got["csusdc"] == "19.899000" and got["conversion_returned_csusdc"] == "0.999000"'
 
 withdrawal=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["test_withdrawal"]["id"])' "$dir/live.json")
-"$live" claim "$withdrawal" | tee "$dir/claim.json"
+# The relayers may have claimed it already; a claim after it must find it paid once.
 # 40 csUSDC burned, less the bridge's 0.5 %, to an address nobody has the key of
-expect "$dir/claim.json" 'float(got["usdc"]) == 39.8 and got["receiver"] == "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"'
-if "$live" claim "$withdrawal"; then
-  echo "live_check.sh: a withdrawal was claimed twice" >&2
-  exit 1
-fi
+for _ in 1 2; do
+  "$live" claim "$withdrawal" | tee "$dir/claim.json"
+  expect "$dir/claim.json" 'float(got["usdc"]) == 39.8 and got["receiver"] == "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"'
+done
 
 "$live" orders
 "$live" status | tee "$dir/status.json"

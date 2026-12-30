@@ -254,6 +254,35 @@ func (e *Env) UseSignerKey(i int, path string) error {
 	return e.StartRelayer(i, "", "")
 }
 
+// ClaimPayments sets claim_payments of every relayer and restarts those that run. Off, a withdrawal is claimed only
+// by who sends the claim itself, as the claim page does.
+func (e *Env) ClaimPayments(on bool) error {
+	const off = "claim_payments = false\n"
+	for i := range e.Relayers {
+		f := e.founders[i]
+		raw, err := os.ReadFile(f.conf)
+		if err != nil {
+			return err
+		}
+		text := strings.ReplaceAll(string(raw), off, "")
+		if !on {
+			text = strings.Replace(text, "[polygon]\n", "[polygon]\n"+off, 1)
+		}
+		if err := os.WriteFile(f.conf, []byte(text), 0o644); err != nil {
+			return err
+		}
+		if p := e.Relayers[i]; p != nil && p.Running() {
+			if err := e.StopRelayer(i); err != nil {
+				return err
+			}
+			if err := e.StartRelayer(i, "", ""); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // VaultNonce is the vault's signer set nonce.
 func (e *Env) VaultNonce(ctx context.Context) (uint64, error) {
 	var n uint64

@@ -38,6 +38,10 @@ func rotation(ctx context.Context, e *harness.Env) (string, error) {
 		return "", err
 	}
 
+	// the claim here is the page's own, with the signature of the rotated key: no relayer claims for the user
+	if err := e.ClaimPayments(false); err != nil {
+		return "", err
+	}
 	// recorded and signed, not claimed
 	id, err := e.BurnForEvm(ctx, user, burnAmount, recipient.Address)
 	if err != nil {
@@ -181,6 +185,9 @@ func rotation(ctx context.Context, e *harness.Env) (string, error) {
 	}
 	if err := waitRestarted(ctx, e, i, e.Now().UnixMilli(), first); err != nil {
 		return "", fmt.Errorf("after the claim: %w", err)
+	}
+	if err := e.ClaimPayments(true); err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("relayer %d signs with its new key; the nine copies and the vault hold the set; ctl status "+
 		"said to restart once they did (%d looks before it did not); the submitter was refunded; withdrawal %d, signed "+

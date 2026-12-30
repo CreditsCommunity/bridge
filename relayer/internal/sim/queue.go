@@ -56,7 +56,13 @@ func (w *World) queueWorld(fn func(s *vaultState)) {
 }
 
 // simulateQueued runs the call on the head state and undoes it.
-func (w *World) simulateQueued(call evm.QueueCall) (uint64, error) {
+func (w *World) simulateQueued(call evm.QueueCall) (paid uint64, err error) {
+	w.dryRun(func() { paid, err = w.executeQueued(call) })
+	return paid, err
+}
+
+// dryRun runs a vault call on the head state and undoes it, as an eth_call. The caller holds mu.
+func (w *World) dryRun(call func()) {
 	v := &w.vault
 	saved, history, refusal := clone(&v.state), slices.Clone(v.history), w.lastRefusal
 	logs, events := len(w.logs), len(v.events)
@@ -64,10 +70,9 @@ func (w *World) simulateQueued(call evm.QueueCall) (uint64, error) {
 	for k := range v.paid {
 		paidBefore[k] = true
 	}
-	paid, err := w.executeQueued(call)
+	call()
 	v.state, v.paid, v.history, w.lastRefusal = *saved, paidBefore, history, refusal
 	w.logs, v.events = w.logs[:logs], v.events[:events]
-	return paid, err
 }
 
 func (r vaultReader) QueueState(_ context.Context, block uint64) (q evm.QueueState, err error) {

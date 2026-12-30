@@ -598,6 +598,9 @@ func (r *ctlRun) status() (int, error) {
 	if x := s.Queue; x != nil {
 		p.line("vault queue: %d claims waiting, %s USDC", x.Waiting, x.USDC)
 	}
+	if n := s.ClaimsWaiting; n > 0 {
+		p.line("withdrawals signed and not claimed: %d", n)
+	}
 	if m := s.Mint; m != nil && m.Mismatch {
 		p.line("Mint is in mismatch: %s", m.Duty)
 	}

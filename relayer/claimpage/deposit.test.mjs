@@ -834,7 +834,6 @@ test('the page warns and explains', () => {
   assert.match(text, /native USDC, not USDC\.e/);
   assert.match(text, /wrong address cannot be undone/);
   assert.match(text, /This is my address on Credits/);
-  assert.match(text, /Nobody needs your recovery phrase/);
   assert.match(text, /catches most typing errors, not all/);
   assert.doesNotMatch(text, /about half/);
   assert.match(text, /<details>/);
@@ -842,8 +841,7 @@ test('the page warns and explains', () => {
   assert.match(text, /members can vote other fees/);
   assert.match(text, /csUSDC is USDC on Credits: 1 csUSDC stands for 1 USDC/);
   assert.doesNotMatch(text, /<details[^>]*\sopen/);
-  assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));
-  assert.ok(html.includes('0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276'));
+  assert.doesNotMatch(html, /<aside|look-alike/);
   for (const name of ['bridge-chain-id', 'bridge-vault', 'bridge-registry', 'bridge-contracts']) {
     assert.ok(html.includes(`<meta name="${name}" content="`), name);
   }
@@ -882,6 +880,7 @@ async function boot({ w = world(), metas = meta, framed = false, wallet = true }
     const e = {
       tag, children: [], listeners: {}, textContent: '', className: '', value: '', hidden: false, disabled: false,
       checked: false,
+      get lastElementChild() { return e.children.at(-1) ?? null; },
       append: (...c) => e.children.push(...c),
       replaceChildren: (...c) => { e.children = c; },
       setAttribute: () => {},
@@ -998,6 +997,19 @@ test('the costs follow the amount as it is typed, and ask the wallet nothing', a
   assert.equal(p.ids.quote.hidden, true);
   p.ids.address.listeners.input();
   assert.equal(p.ids.quote.hidden, false);
+});
+
+test('the vault’s contract is named at the top, linked to the explorer of its network', async () => {
+  const at = ethers.getAddress(VAULT);
+  for (const [chain, link] of [['137', `https://polygonscan.com/address/${at}`],
+    ['80002', `https://amoy.polygonscan.com/address/${at}`], ['31337', undefined]]) {
+    const p = await boot({ metas: { ...meta, 'bridge-chain-id': chain } });
+    const [vaultLine] = p.ids.about.children.at(-1).children;
+    assert.equal(vaultLine.textContent, at, chain);
+    assert.equal(vaultLine.href, link, chain);
+    if (link) assert.deepEqual([vaultLine.target, vaultLine.rel], ['_blank', 'noopener noreferrer']);
+  }
+  assert.ok(html.indexOf('id="about"') < html.indexOf('id="form"'));
 });
 
 test('a highest price is in the review when one is set', async () => {

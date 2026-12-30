@@ -37,7 +37,7 @@ import {RevertingSubmitter} from "../mocks/RevertingSubmitter.sol";
 contract VaultHandler is VaultTestBase {
     uint256 internal constant NR = 10; // relayer pool R1..R10, each with two keys (pkOf, altPkOf)
     uint256 internal constant T0 = 1_000 hours;
-    uint256 internal constant POOL0 = 25.3 ether; // just above half the target, the reserve of I20
+    uint256 internal constant POOL0 = 10.3 ether; // just above half the target, the reserve of I20
 
     struct W {
         uint256 amount;
@@ -118,7 +118,7 @@ contract VaultHandler is VaultTestBase {
     bool internal _ctxWithdrawal; // the refunded call is a claim or a queue walk, not a signed update
     uint256 internal _ctxPayments; // 1 for a claim; for a walk, the queued entries it paid
     bool internal _ctxClaim;
-    uint256 internal _gTarget = 50 ether;
+    uint256 internal _gTarget = 20 ether;
 
     // ------------------------------------------------------------- stats
     mapping(bytes32 => uint256) public calls;

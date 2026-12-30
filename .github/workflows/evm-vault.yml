@@ -35,7 +35,8 @@ jobs:
         run: forge fmt --check
       - name: Build and size gate
         run: |
-          forge build --sizes
+          # the deployable contracts only: the test harness, a vault with setters added, is above the limit
+          forge build src --sizes
           for c in UsdcVault VaultSigLib GasPoolLib PauseLib MigrationLib; do
             size=$(( ($(forge inspect "$c" deployedBytecode | wc -c) - 3) / 2 ))
             echo "$c runtime size: $size bytes"

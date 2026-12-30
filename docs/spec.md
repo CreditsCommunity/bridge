@@ -77,7 +77,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.36 | 2026-12-30 | Decided by the owner, 2026-12-30: the fee paid at the entry pays the exit too. **Vault** (§6.3): after a successful `claim` (paid or queued), and after an `executeQueued` or `executeQueuedFrom` that paid at least one entry, an eligible sender is refunded from the gas pool, at most 0.1 POL (`MAX_GAS_FEE`) a claim or paid entry, never taking the pool below half of `gasPoolTarget` and never past half of `maxRefundPerHour`; signed updates keep their rule. No new storage, parameter or ABI change; the pool is not yet built, so no migration. The vault's code is 24,459 bytes (24,314 before). I20 extended. The relayers' texts follow when they send these calls |
+| 9.36 | 2026-12-30 | Decided by the owner, 2026-12-30: the fee paid at the entry pays the exit too. **Vault** (§6.3): after a successful `claim` (paid or queued), and after an `executeQueued` or `executeQueuedFrom` that paid at least one entry, an eligible sender is refunded from the gas pool, at most 0.1 POL (`MAX_GAS_FEE`) a claim or paid entry, never taking the pool below half of `gasPoolTarget` and never past half of `maxRefundPerHour`; signed updates keep their rule. No new storage, parameter or ABI change; the pool is not yet built, so no migration. A withdrawal is credited the calldata of its canonical encoding at most. The check of a claim's shape moved unchanged to `VaultSigLib`; the vault's code is 24,512 bytes (24,314 before). I20 extended. The relayers' texts follow when they send these calls |
 | 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth served by a confirmed answer is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
@@ -2945,7 +2945,7 @@ gas is measured before the transfer, `gasPool` and `refundedWindow` are updated 
 that reverts pays nothing and a replayed nonce reverts); the refund is sent under the reentrancy guard and, if that transfer fails, is credited back to
 the pool without reverting the update. Nothing is refunded when the pool is empty: the update still applies. The calldata term counts
 every byte of `msg.data` at 16 gas, and the 21,000 base is counted for every refunded call, so a
-submitter can pad the calldata (or batch calls) to be refunded somewhat more than it paid. This
+submitter of a signed update can pad the calldata (or batch calls) to be refunded somewhat more than it paid. This
 is accepted: only an eligible relayer's submitter is refunded, and the excess is bounded by
 `maxRefundPerTx` per call and `maxRefundPerHour` per clock hour (`refundedWindow` is one fixed
 hourly bucket, [§6.1](#61-state)). Measured on Polygon Amoy on 2026-12-09 at 60 gwei: a `pause` was
@@ -2953,7 +2953,11 @@ refunded 0.014736 POL (245,600 gas) and an `unpause` 0.0092412 POL (154,020 gas)
 **Withdrawals** (revision 9.36, owner 2026-12-30: the fee paid at the entry pays the exit too). A `claim` that
 succeeds (paid or queued) and an `executeQueued` or `executeQueuedFrom` that paid at least one entry are refunded to
 the same eligible senders; anyone else sends them as before, unrefunded. `payments` is 1 for a claim and the number
-of entries the walk paid. Refund = `min(gas as above × min(tx.gasprice, maxRefundGasPrice), payments × MAX_GAS_FEE
+of entries the walk paid. The calldata term is `16 × min(calldata bytes, canonical size)`, the canonical size being that
+of the ABI encoding of the arguments: 36 bytes for `executeQueued`, 68 for `executeQueuedFrom`, `260 + 160 ×
+sigs.length` for `claim` (every signature is 65 bytes, of a distinct current signer, or the claim reverts, so there are
+at most as many as signers). Junk after or between the arguments is so not paid for: a contract submitter would add it
+to an internal call at almost no cost. Refund = `min(gas as above × min(tx.gasprice, maxRefundGasPrice), payments × MAX_GAS_FEE
 (0.1 POL, what a deposit pays at most), maxRefundPerTx, max(gasPool − gasPoolTarget / 2, 0),
 max(maxRefundPerHour / 2 − refundedWindow, 0))`. Half of the target and half of the hourly limit are so left to the
 signed updates, a pause among them, which keep the rule above and may use all of both; `refundedWindow` counts both
@@ -2961,10 +2965,13 @@ kinds. A withdrawal never depends on its refund: with the pool at the reserve th
 receiver that refuses the POL or burns the stipend changes nothing. A call that fails, or a walk that pays nothing
 (a locked entry, one set aside and refused again), is not refunded. At the launch values the reserve is 25 POL, so
 withdrawals are refunded only once the pool holds more (from the 251st deposit at the full fee, less what updates
-took). A claim refunded by the submitter measured 308,517 gas at N = 3 and 333,327 at N = 7 (252,905 and 277,715
+took). A claim refunded by the submitter measured 309,899 gas at N = 3 and 334,709 at N = 7 (252,905 and 277,715
 before, execution only, cold storage); the refund counts the gas up to the transfer, so it falls short of the
-transaction's cost by the refund's own. A claim anyone else sends costs about 10,000 gas more than before (263,141
-and 287,951: the check of who sent it).
+transaction's cost by the refund's own. **Accepted**: a contract (or delegated account) submitter that sends several
+withdrawals in one transaction is credited 21,000 gas for each while it paid them once, 21,000 gas for each after the
+first (0.00084 POL at 40 gwei, 0.0105 POL at 500 gwei), and the calldata of its internal calls, which it did not pay
+(16 gas a canonical byte: 14,400 gas for a claim with 4 signatures); both within the limits above. A claim anyone else sends costs about 11,600 gas more than before (264,523
+and 289,333: the check of who sent it).
 `deposit` and `setSubmitter` are not refunded, also when a relayer's submitter makes them. The vault rejects plain POL transfers (`receive` reverts). `gasPool` is an internal counter:
 refunds are paid from it only, and `address(this).balance ≥ gasPool` (POL forced in by
 `selfdestruct` stays unreachable, harmlessly; F14).

@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IUsdcVault} from "../interfaces/IUsdcVault.sol";
-import {SignerSet} from "./VaultTypes.sol";
+import {Claim, SignerSet} from "./VaultTypes.sol";
 
 /// @notice Signature checks, signer-set validation and application of `UsdcVault`, kept out of the vault to stay under the EIP-170
 ///         size limit. External functions, linked at deploy and reached by DELEGATECALL from the vault only: the
@@ -34,6 +34,19 @@ library VaultSigLib {
             if (isWhitelisted[signer]) whitelisted++;
             if (isFounder[signer]) founderSigs++;
         }
+    }
+
+    /// @dev Kind 0: no `creditsTo` and no fallback. Kind 1 (migration): both set, the fallback neither the vault nor
+    ///      the token. Other kinds are refused. Here `address(this)` is the vault (DELEGATECALL).
+    function validateClaim(Claim calldata c, address token) external view {
+        if (c.amount == 0 || c.to == address(0) || c.to == address(this) || c.to == token) {
+            revert IUsdcVault.BadClaim();
+        }
+        address fb = c.fallbackTo;
+        bool bad = c.kind == 0
+            ? c.creditsTo != bytes32(0) || fb != address(0)
+            : c.kind != 1 || c.creditsTo == bytes32(0) || fb == address(0) || fb == address(this) || fb == token;
+        if (bad) revert IUsdcVault.BadClaim();
     }
 
     /// @dev Signer of one 65-byte low-s signature over `digest`, or address(0) when it is malformed or invalid.

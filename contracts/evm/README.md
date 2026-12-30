@@ -10,7 +10,7 @@ Then `forge build` and `forge test`.
 
 The pool refunds a relayer's Polygon wallet or registered submitter for signed updates and for withdrawals
 (`claim`; `executeQueued` / `executeQueuedFrom` that paid at least one entry). A withdrawal's refund is at most 0.1 POL
-a payment, never takes the pool below half of `gasPoolTarget`, and never goes past half of `maxRefundPerHour` (spec 6.3).
+a payment, never takes the pool below half of `gasPoolTarget`, and never goes past half of `maxRefundPerHour` (spec 6.3); its calldata is credited up to the canonical encoding only.
 Tests: `test/GasPool.t.sol`, `test/WithdrawalRefund.t.sol`.
 
-The vault is close to the EIP-170 limit (24,576 bytes; 24,459 now): check `forge build --sizes` after any change.
+The vault is close to the EIP-170 limit (24,576 bytes; 24,512 now): check `forge build src --sizes` after any change.

@@ -375,7 +375,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             if (block.timestamp < _ps.fullPauseUntil) revert FullyPaused();
             if (c.kind != 0 || c.amount >= DELAY_THRESHOLD) revert PausedClaimRefused();
         }
-        _validateClaim(c);
+        VaultSigLib.validateClaim(c, address(usdc));
         if (claimed[c.withdrawalId]) revert AlreadyClaimed();
         (uint256 wl,) = _verifySigs(VaultHashes.hash(c), sigs, threshold());
         uint256 w = _whitelistedSigners();
@@ -482,17 +482,6 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             while (h < end && (_queue[h].paid || _queue[h].unlockTime == SET_ASIDE)) h++;
             if (h != head) queueHead = h;
         }
-    }
-
-    /// @dev Kind 0: no `creditsTo` and no fallback. Kind 1 (migration): both set, the fallback neither the vault nor
-    ///      the token. Other kinds are refused.
-    function _validateClaim(Claim calldata c) internal view {
-        if (c.amount == 0 || c.to == address(0) || c.to == address(this) || c.to == address(usdc)) revert BadClaim();
-        address fb = c.fallbackTo;
-        bool bad = c.kind == 0
-            ? c.creditsTo != bytes32(0) || fb != address(0)
-            : c.kind != 1 || c.creditsTo == bytes32(0) || fb == address(0) || fb == address(this) || fb == address(usdc);
-        if (bad) revert BadClaim();
     }
 
     /// @dev W of spec 6.3: whitelisted keys that are in the current signer set.
@@ -868,9 +857,22 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @dev Gas measured here, before the refund; the rest in GasPoolLib.refund. A queue walk calls this itself,
-    ///      with the entries it paid, and not at all when it paid none.
+    ///      with the entries it paid, and not at all when it paid none. A withdrawal is credited the calldata of its
+    ///      canonical encoding at most: a contract submitter adds bytes to an internal call at almost no cost.
+    ///      Canonical: executeQueued 36, executeQueuedFrom 68, claim 260 + 160 x sigs.length, the length read where
+    ///      the decoder read it (the offset word after the six of `Claim`); every one of them was verified.
     function _refund(uint256 g0, uint256 payments) internal {
-        GasPoolLib.refund(_gas, g0 - gasleft() + 21_000 + 16 * msg.data.length, payments);
+        uint256 size = msg.data.length;
+        if (payments != 0) {
+            uint256 canonical = msg.sig == this.executeQueued.selector ? 36 : 68;
+            if (msg.sig == this.claim.selector) {
+                assembly ("memory-safe") {
+                    canonical := add(260, mul(160, calldataload(add(4, calldataload(196)))))
+                }
+            }
+            if (size > canonical) size = canonical;
+        }
+        GasPoolLib.refund(_gas, g0 - gasleft() + 21_000 + 16 * size, payments);
     }
 
     function gasPool() external view returns (uint256) {

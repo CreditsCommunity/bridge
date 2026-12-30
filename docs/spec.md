@@ -3297,7 +3297,7 @@ before those it covers for another, which a relayer that is down or behind leave
 (revision 9.29): a relayer first sends for the depositors whose turn has come, reading and sending one after the other,
 then gives a turn to those that have none (their credits read by `getCertsDone`), then sweeps. Each part takes on no
 claim after its share of the time (the sends 10 s while other work waits, the looks 12 s, or 2 s after the sends if those ran over, the sweep 15 s), and always
-takes on its first. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day) and goes after those never
+takes on its first. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day; the wait is of that claim: one that has changed since does not keep it) and goes after those never
 tried, so that claims nobody can deliver hold nobody's place. Each delivery costs the relayer that sends it about
 0.02 CS, and nobody refunds it: the relayers pay it for every claim of 0.1 CS or more that its owner has not collected
 within the minute. The two thresholds leave a table at rest below 128 room for a wave of 600 new claims below 768.
@@ -3636,8 +3636,14 @@ withdrawal reaches the address by itself. No contract changes. `kind 1` claims s
 - **Bounded.** A run reads 16 signed withdrawals from its place in the list and keeps the place in the store; at most 8
   claims are on their way at once; at most 1,024 withdrawals with enough signatures are kept between runs. Withdrawals
   signed before the upgrade are in the list.
-- **Cost.** About 250,000 gas for a claim with 3 members and 285,000 with 7, which the relayer advances (relayer
-  README, "Claiming withdrawals for the users").
+- **A payment left unmined.** A claim or queue payment also takes, at a raised price, the lowest nonce of one that has
+  stayed unmined for 3 minutes: another relayer may have paid what it carried, and all sent after it would wait behind
+  it. Pauses and updates keep their precedence.
+- **Cost.** About 260,000 gas for a claim with 3 members and 300,000 with 7 that the submitter pays itself; a refunded one
+  about 290,000 and 330,000, of which about 237,000 and 278,000 gas come back (at most 0.1 POL), so that 0.0016 POL at
+  30 gwei, 0.015 at 280 and 0.045 to 0.065 at 500 stay with the relayer. The relayer advances it all; at
+  `maxRefundPerHour` 2.5 POL the withdrawals share 1.25 POL of refunds an hour (relayer README, "Claiming withdrawals
+  for the users").
 - **Alarm** `claim-waiting`: a claim that could be sent has waited more than an hour. `status.json` and `ctl status` give
   the number of withdrawals signed and not claimed. `claim_payments = false` switches it off; the claim page is the
   fallback and stays.

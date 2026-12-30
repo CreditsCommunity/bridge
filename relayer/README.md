@@ -1114,7 +1114,8 @@ update waiting, the submitter below `min_submitter_pol`, a gas price above the r
 claim the vault would revert (USDC refusing the transfer among the reasons; a claim that would only be queued transfers
 nothing and is sent). A claim the vault refuses is tried after a minute, then at twice the interval, at most once an
 hour, and holds up no other. A pause or an update takes the nonce of a claim payment that is not mined, which is then
-sent again.
+sent again. So does the next claim or queue payment, at a raised price, with one that has stayed unmined for 3 minutes:
+another relayer may have paid what it carried, and nothing else would price it again.
 
 **Many at once.** A run reads 16 signed withdrawals from its place in the list, which is kept in the store, and has at
 most 8 claims sent and not yet seen on the vault. A relayer so sends about 8 each time the vault shows the last ones
@@ -1122,24 +1123,31 @@ most 8 claims sent and not yet seen on the vault. A relayer so sends about 8 eac
 fails. Where a relayer is that far behind, the next one in turn may send the same claim: one of the two transactions
 reverts and costs about 50,000 gas.
 
-**What a relayer advances.** A claim is about 250,000 gas with 3 members and 285,000 with 7 (the signatures of the
-threshold, 2 and 4; measured with the test's USDC, Polygon's USDC costs somewhat more):
+**What a relayer advances.** A claim the submitter pays itself is about 260,000 gas with 3 members and 300,000 with 7
+(the signatures of the threshold, 2 and 4; a claim that is queued about 12,000 more; measured on the vault with the
+test's USDC, Polygon's USDC costs somewhat more):
 
-| Gas price | 3 members | 7 members |
-| --- | --- | --- |
-| 30 gwei | 0.0074 POL | 0.0086 POL |
-| 280 gwei | 0.069 POL | 0.080 POL |
-| 500 gwei (the highest paid) | 0.12 POL | 0.14 POL |
+| Gas price | 3 members, nothing back | 7 members, nothing back | 3 members, refunded | 7 members, refunded |
+| --- | --- | --- | --- | --- |
+| 30 gwei | 0.0077 POL | 0.0089 POL | 0.0016 POL | 0.0015 POL |
+| 280 gwei | 0.072 POL | 0.083 POL | 0.015 POL | 0.014 POL |
+| 500 gwei (the highest paid) | 0.13 POL | 0.15 POL | 0.045 POL | 0.065 POL |
+
+The figures are of the first claim of the vault's daily window; the next ones are about 34,000 gas less. "Refunded" is
+what stays with you when the refund below comes: a refunded claim is itself about 33,000 gas more (about 290,000 and
+330,000), of which about 237,000 and 278,000 gas come back, at most 0.1 POL.
 
 With N relayers taking turns each advances about 1/N of the claims.
 
 #### What comes back
 
 The vault's gas pool, filled by the POL fee of the deposits, refunds the gas of a claim, and of a queue payment that paid,
-to a member's Polygon wallet or registered submitter (`setSubmitter`): at most 0.1 POL a claim or paid entry, at most half
-of `maxRefundPerHour`, and only from what the pool holds above **half of `gasPoolTarget`** (25 POL at launch). The rest
-is kept for pauses and signer updates. So at first, until about 250 deposits have paid the fee, **nothing comes back** for
-withdrawals and you carry their gas; so do keep POL for it. The withdrawal is paid to the user in any case.
+to a member's Polygon wallet or registered submitter (`setSubmitter`): at most 0.1 POL a claim or paid entry, and only
+from what the pool holds above **half of `gasPoolTarget`** (25 POL at launch). The rest is kept for pauses and signer
+updates. So at first, until about 250 deposits have paid the fee, **nothing comes back** for withdrawals and you carry
+their gas; so do keep POL for it. Refunds are also limited by the hour: at `maxRefundPerHour` 2.5 POL all the
+withdrawals, of every sender, share **1.25 POL an hour** (about 19 claims at 280 gwei), and those above it are not
+refunded. The withdrawal is paid to the user in any case.
 
 **Settings** (`[polygon]`): `claim_payments = true`; `false` leaves the users to the claim page. `status.json` and
 `ctl status` give the withdrawals signed and not claimed (`claimsWaiting`), and the alarm `claim-waiting` says that one
@@ -1478,7 +1486,7 @@ the executable it runs.
 | Where | What for | How much |
 | --- | --- | --- |
 | Node wallet (CS) | relays, posts and deliveries (`deliverCs`, for every deposit and every claim of 0.1 CS or more, shared among the relayers by turns); each costs about 0.02 CS and is not refunded; paid reads | above `credits.min_balance_cs` (alarm `cs-low`) |
-| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool; payments of the vault's queue and the users' claims, advanced and refunded within limits ([What comes back](#what-comes-back)) | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`), and above it what the claims take: 0.009 to 0.14 POL each ([Claiming withdrawals](#claiming-withdrawals-for-the-users)). For 100 withdrawals, 1 POL at 30 gwei and 14 POL at 500, shared among the relayers |
+| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool; payments of the vault's queue and the users' claims, advanced and refunded within limits ([What comes back](#what-comes-back)) | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`), and above it what the claims take: 0.009 to 0.15 POL each ([Claiming withdrawals](#claiming-withdrawals-for-the-users)). For 100 withdrawals, 1 POL at 30 gwei and 15 POL at 500, shared among the relayers |
 | Polygon wallet (POL) | the one `setSubmitter` call | a few cents |
 
 A pause takes about 400,000 gas, and up to 4,000,000 when it applies a pending whitelist: from about 0.01 POL at 30

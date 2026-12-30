@@ -51,9 +51,15 @@ func TestCsBoughtAfterADeliveryGoWithoutTheBackOff(t *testing.T) {
 			t.Fatal("refusals kept after a success", d.Refusals)
 		}
 	}
-	x.relayCredit(t, 5, 0, ws[0], usd, 0)
+	x.W.Advance(5 * time.Second)
+	x.relayCredit(t, 1, 0, ws[0], usd, 0)
+	if x.claimed(t, ws) == 0 {
+		t.Fatal("nothing bought", x.W.LastRefusal())
+	}
 	x.minutes(t, 3)
 	if n := x.delivered(t)[ws[0]]; n != 2 {
+		raw, _, _ := x.Envs[0].Store.Report("deliveries")
+		t.Log(string(raw), x.claimed(t, ws), x.W.LastRefusal())
 		t.Fatal("sent", n)
 	}
 }

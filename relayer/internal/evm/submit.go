@@ -724,6 +724,21 @@ func (s *submitter) submitOther(ctx context.Context, q request, pauses uint64) (
 			}
 		}
 	}
+	// A queue or claim payment that stayed unmined for long is taken over by the next one, at a raised price: the one
+	// it carried may have been paid by another relayer, and then nobody would price it again, with all that was sent
+	// after it waiting behind. If it is still wanted it is sent again, at a nonce of its own.
+	if yields(q.kind) {
+		var stale *SentTx
+		for i, t := range sent {
+			if yields(t.Kind) && t.Nonce >= latest && t.Nonce < pending && s.now().Sub(t.At) >= replaceAfter &&
+				(stale == nil || t.Nonce < stale.Nonce) {
+				stale = &sent[i]
+			}
+		}
+		if stale != nil && (!own || stale.Nonce < nonce) {
+			nonce, own = stale.Nonce, stale.ID == q.id
+		}
+	}
 	var held []*types.Transaction
 	for t := sent.at(nonce); !own && t != nil && t.Kind == "pause"; t = sent.at(nonce) {
 		held = append(held, t.Tx)
@@ -795,7 +810,7 @@ func (s *submitter) prepare(q request, nonce uint64, prior, old *SentTx, priceEr
 		price.Set(minGasPrice)
 	}
 	// over a queue or claim payment the price is raised, as a pool asks of a replacement
-	if prior == nil && old != nil && yields(old.Kind) && !yields(q.kind) {
+	if prior == nil && old != nil && yields(old.Kind) {
 		if least := atMost(raisedPrice(old.Tx.GasPrice()), maxGasPrice); price.Cmp(least) < 0 {
 			price = new(big.Int).Set(least)
 		}

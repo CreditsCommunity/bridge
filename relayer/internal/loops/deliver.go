@@ -57,7 +57,8 @@ const (
 type Delivery struct {
 	// Credit is the conversion credit a depositor waits for.
 	Credit uint64 `json:",omitempty"`
-	// UntouchedMs is the claim's own time, of the sweep: a change makes it another claim.
+	// UntouchedMs is the claim's own time: a change makes it another claim. Of a depositor it is that of the claim last
+	// sent, and the wait after that send ends with the change.
 	UntouchedMs int64 `json:",omitempty"`
 	NotBeforeMs int64
 	Refusals    int `json:",omitempty"`
@@ -255,6 +256,9 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 			fresh = append(fresh, k)
 		case !ok || c.CS < minDelivery:
 			gone = append(gone, k)
+		case d.UntouchedMs != 0 && d.UntouchedMs != c.UntouchedSinceMs:
+			// another claim than the one sent or refused: it does not wait for that one, and draws a turn
+			run.set(false, k, Delivery{Credit: d.Credit, NotBeforeMs: e.turnAt(k, uint64(c.UntouchedSinceMs))})
 		case e.View.NowMs >= d.NotBeforeMs:
 			due = append(due, k)
 		}
@@ -361,7 +365,9 @@ func (e *Env) sweepDue(run *deliverRun, claims map[string]contracts.Claim) []str
 			continue
 		}
 		// a queued depositor's claim goes by its own turn
-		_, queued := run.book.Depositors[k]
+		// one whose credit is not applied yet does not keep out what is worth a delivery by itself
+		d, queued := run.book.Depositors[k]
+		queued = queued && (d.NotBeforeMs != 0 || !e.ownDue(c))
 		old := c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs
 		if old || !queued && (e.ownDue(c) ||
 			pressed && (minAge == 0 || c.UntouchedSinceMs <= e.View.NowMs-minAge)) {
@@ -472,6 +478,7 @@ func (e *Env) send(ctx context.Context, run *deliverRun, swept bool, k string, d
 	// stored before the call with the wait of one more refusal, so that neither a crash nor a state that is a block
 	// late pays twice
 	before := d
+	d.UntouchedMs = c.UntouchedSinceMs
 	d.NotBeforeMs = e.View.NowMs + deliverBackOff(d.Refusals+1).Milliseconds()
 	run.set(swept, k, d)
 	run.sent[k] = true
@@ -493,6 +500,9 @@ func (e *Env) send(ctx context.Context, run *deliverRun, swept bool, k string, d
 	case err != nil:
 		return fmt.Errorf("loops: deliverCs to %s: %w", k, err)
 	}
+	// taken: the wait stays while the claim is seen unchanged, and the refusals before it are forgotten
+	d.Refusals = 0
+	run.set(swept, k, d)
 	if err := e.Store.SetIntentState(intent, store.IntentDone); err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}

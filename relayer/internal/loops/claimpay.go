@@ -57,6 +57,14 @@ func (x *claimPayEntry) refused(ms int64) {
 	x.Since, x.Again = 0, ms+x.Wait
 }
 
+// unready ends the wait of one that could be sent, unless the time to ask the members has run out: then nothing was
+// learnt, and the wait the alarm counts goes on.
+func (x *claimPayEntry) unready(peers context.Context) {
+	if peers.Err() == nil {
+		x.Since = 0
+	}
+}
+
 type claimPayBook struct {
 	// Next is the id the reading of the signed withdrawals goes on from.
 	Next uint64
@@ -86,6 +94,13 @@ type claimPayRun struct {
 	claims *claimRun
 	// claimed is what this run has read of the vault.
 	claimed map[uint64]bool
+	// found are the signatures the reading found, which the sending takes: it asks no member a second time.
+	found map[uint64]claimPaySigs
+}
+
+type claimPaySigs struct {
+	sigs     [][65]byte
+	complete bool
 }
 
 // ClaimPayStep reads a part of the withdrawals this relayer has signed and, in its turn, sends from the submitter the
@@ -102,7 +117,7 @@ func ClaimPayStep(ctx context.Context, e *Env) error {
 		return nil
 	}
 	run := &claimPayRun{payer: payer, block: e.Finalized.Number.Uint64(), ms: e.Clock.Now().UnixMilli(),
-		claimed: map[uint64]bool{}}
+		claimed: map[uint64]bool{}, found: map[uint64]claimPaySigs{}}
 	if err := e.loadReport(claimPayReport, &run.book); err != nil {
 		return err
 	}
@@ -172,6 +187,12 @@ func (e *Env) claimPay(ctx context.Context, run *claimPayRun, ids []uint64) erro
 	var errs []error
 	if err := e.claimPayRead(ctx, peers, run, ids); err != nil {
 		errs = append(errs, err)
+	}
+	// the sending has its own time to ask the members: the reading may have used all of its own
+	peers, cancelSend := context.WithTimeout(ctx, e.claimPayBudget())
+	defer cancelSend()
+	if run.claims != nil {
+		run.claims.peers = peers
 	}
 	if err := e.claimPaySend(ctx, peers, run, claimPayFlight-onTheWay); err != nil {
 		errs = append(errs, err)
@@ -285,6 +306,7 @@ func (e *Env) claimPayLookAt(ctx, peers context.Context, run *claimPayRun, id ui
 		}
 	}
 	x.Since = run.ms
+	run.found[id] = claimPaySigs{sigs, complete}
 	return nil
 }
 
@@ -346,12 +368,14 @@ func (e *Env) claimPaySend(ctx, peers context.Context, run *claimPayRun, room in
 		} else if done {
 			continue
 		}
-		sigs, complete, err := e.claimPaySigs(ctx, peers, run, claim)
-		if err != nil {
-			return err
+		sigs, complete := run.found[id].sigs, run.found[id].complete
+		if sigs == nil {
+			if sigs, complete, err = e.claimPaySigs(ctx, peers, run, claim); err != nil {
+				return err
+			}
 		}
 		if sigs == nil {
-			x.Since = 0
+			x.unready(peers)
 			continue
 		}
 		// looked at again right before it is sent, on the latest state
@@ -364,7 +388,7 @@ func (e *Env) claimPaySend(ctx, peers context.Context, run *claimPayRun, room in
 		case err != nil:
 			return e.evmError(err)
 		case queued && !complete && run.ms-x.Seen < claimPayWait.Milliseconds():
-			x.Since = 0
+			x.unready(peers)
 			continue
 		}
 		// the watchdog runs beside this step

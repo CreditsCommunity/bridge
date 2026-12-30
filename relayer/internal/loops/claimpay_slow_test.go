@@ -5,6 +5,7 @@ package loops_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,4 +71,52 @@ func TestClaimPayAlarmsWhenClaimsStayBehindSlowPeers(t *testing.T) {
 	if c.alarmed == 0 {
 		t.Fatal("no claim-waiting")
 	}
+}
+
+// countedClaims counts the requests for claim files.
+type countedClaims struct {
+	publish.PeerFetcher
+	n *atomic.Int64
+}
+
+func (p countedClaims) Claim(ctx context.Context, base string, n uint64) (publish.ClaimFile, error) {
+	p.n.Add(1)
+	return p.PeerFetcher.Claim(ctx, base, n)
+}
+
+// What the reading found serves the sending of the same run: each of the two other members is asked once.
+func TestClaimPayAsksOncePerWithdrawalAndRun(t *testing.T) {
+	t.Parallel()
+	c := newClaimCluster(t)
+	for range 8 {
+		c.withdrawal(t, 20*usd, evmUser)
+	}
+	a := c.Envs[0]
+	var asked atomic.Int64
+	a.L.Peers = countedClaims{a.L.Peers, &asked}
+	c.step(t, a)
+	if len(c.W.ClaimPays()) == 0 || asked.Load() > 16 {
+		t.Fatalf("%d claims sent, %d requests for 8 withdrawals", len(c.W.ClaimPays()), asked.Load())
+	}
+}
+
+// The sending has its own time to ask: a claim found earlier goes when its turn has come, however long the reading of
+// the others takes.
+func TestClaimPaySendsWhileTheReadingSpendsItsTime(t *testing.T) {
+	t.Parallel()
+	c := newClaimCluster(t)
+	old := []uint64{c.withdrawal(t, 20*usd, evmUser), c.withdrawal(t, 20*usd, evmUser)}
+	a := c.Envs[0]
+	c.pol(poor)
+	c.step(t, a)
+	for range 8 {
+		c.withdrawal(t, 20*usd, evmUser)
+	}
+	c.jump(t, 100*time.Second)
+	c.pol(rich)
+	a.L.Peers = slowClaims{a.L.Peers, 300 * time.Millisecond}
+	a.L.SetClaimBudget(1500 * time.Millisecond)
+	c.step(t, a)
+	c.finalize()
+	c.paid(t, old...)
 }

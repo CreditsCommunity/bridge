@@ -121,6 +121,17 @@ func TestAStuckClaimPaymentGivesItsNonceToTheNext(t *testing.T) {
 	}
 }
 
+// The price of the chain has not moved: the nonce is still taken with a tenth more, as a pool asks.
+func TestATakenOverNonceIsPaidMore(t *testing.T) {
+	e := newPendingEnv(t)
+	newTxPool(e.a, e.b)
+	e.price(gwei(36))
+	stuck := e.payClaim(t)
+	e.inFlight(1)
+	*e.now = e.now.Add(replaceAfter)
+	raised(t, stuck, e.payQueue(t))
+}
+
 // One sent after the stuck one, before that one was old enough, moves down to its nonce when it is sent again.
 func TestAClaimBehindAStuckOneTakesItsNonce(t *testing.T) {
 	other := signed("claim", eip712.Claim{WithdrawalID: 8, To: common.Address{19: 8}, Amount: big.NewInt(1_000_000)},

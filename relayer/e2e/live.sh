@@ -3,7 +3,7 @@
 # "Polygon", on loopback only, for people and for the wallet's tests. Test networks only: its keys are public.
 #
 #   live.sh start                      builds, starts and returns once the network can trade (some 20 minutes)
-#   live.sh status                     exit 0 only while it can trade
+#   live.sh status                     exit 0 only while it can trade; prints the deposit page's address
 #   live.sh fund PUBLIC_KEY [CS]       test CS to a wallet
 #   live.sh deposit PUBLIC_KEY AMOUNT  mints test USDC and deposits it; AMOUNT is before the bridge's fee
 #   live.sh claim WITHDRAWAL_ID        collects a withdrawal on Anvil
@@ -130,6 +130,8 @@ PY
       cat "$dir/live.json"
       live status
       echo "live.sh: ready; $dir/live.json and $dir/wallet-testnet.json"
+      python3 -I -c 'import json, sys; print("live.sh: deposit page", json.load(open(sys.argv[1]))["depositPage"])' \
+        "$dir/live.json"
       return
     fi
     kill -0 "$pid" 2>/dev/null || break

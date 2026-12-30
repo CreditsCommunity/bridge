@@ -4562,8 +4562,8 @@ hand-built transactions. To be designed after the spec is approved:
   MetaMask).
 - **Swap and bridge page** for users: deposit and withdrawal with the claim of the signatures,
   the order book (asks and bids), placing and cancelling orders, the CS to claim.
-- Both pages and the wallet warn about look-alike tokens on BSC, which are not part of the
-  bridge: the "Credits"/`CS` token announced in March 2024 (`0xA0275960a6F107A97397D8aDdDa16c779bA491fE`,
+- The guides and the wallet warn about look-alike tokens on BSC, which are not part of the
+  bridge (not the claim and deposit pages, which stay short: owner, 2026-12-30): the "Credits"/`CS` token announced in March 2024 (`0xA0275960a6F107A97397D8aDdDa16c779bA491fE`,
   whole supply held by one owner wallet with mint, blacklist and stop powers, no PancakeSwap
   pair), and an unrelated fee-on-transfer token named `CS` (`0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276`,
   210 billion supply, PancakeSwap USDT/CS pair `0xc22b9a849066f6ed5818c354fd2897bea4bb961e`).

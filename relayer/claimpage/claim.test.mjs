@@ -14,7 +14,7 @@ const page = await import('data:text/javascript;base64,' + Buffer.from(read('./c
 const {
   claimTypedData, collectSignatures, agreeingRecords, encodeClaimCall, claimableNow, urgentUpdates,
   collectUpdate, encodeUpdateCall, readConfig, fetchJson, loadClaim, sendClaim, loadUpdates, sendUpdate,
-  PAUSE_WARNING, VAULT_ABI, loadQueued, sendQueued, queuedText, payable, readyText, queuedIndexOf,
+  PAUSE_WARNING, VAULT_ABI, loadQueued, sendQueued, queuedText, payable, readyText, queuedRows, claimRows, claimDetails, waitingText, queuedIndexOf,
   QUEUE_SCAN,
 } = page;
 
@@ -573,11 +573,11 @@ const queuedOf = (wallet, more = {}) => loadQueued({ config, id: 7n, request: wa
 test('a queued claim is found with its index, state and unlock time', async () => {
   const SET_ASIDE = (1n << 64n) - 1n;
   for (const [entry, over, state, text] of [
-    [{ unlockTime: NOW + 3600n, delayed: true }, {}, 'waiting', /can be paid from .*GMT/],
-    [{}, {}, 'payable', /can be paid now/],
-    [{}, { pays: 0n }, 'limit', /daily limit holds it back/],
-    [{ unlockTime: SET_ASIDE }, { pays: 0n }, 'aside', /set it aside.*fail again/],
-    [{ unlockTime: SET_ASIDE }, {}, 'aside', /set it aside.*would be paid now/],
+    [{ unlockTime: NOW + 3600n, delayed: true }, {}, 'waiting', /has to wait until .*GMT/],
+    [{}, {}, 'payable', /The wait is over: press “Collect my USDC”/],
+    [{}, { pays: 0n }, 'limit', /limit for the last 24 hours/],
+    [{ unlockTime: SET_ASIDE }, { pays: 0n }, 'aside', /failed and would fail again now/],
+    [{ unlockTime: SET_ASIDE }, {}, 'aside', /failed, but it would work now/],
     [{ paid: true }, {}, 'paid', /has been paid/],
     [{}, { revert: 'VaultPaused' }, 'refused', /vault is paused/],
   ]) {
@@ -589,7 +589,10 @@ test('a queued claim is found with its index, state and unlock time', async () =
     assert.equal(q.amount, 1_500_000_000n);
     assert.equal(q.unlockTime, entry.unlockTime ?? NOW - 10n);
     assert.match(queuedText(q), text);
-    assert.match(queuedText(q), /entry 3 of the vault’s queue/);
+    assert.doesNotMatch(queuedText(q), /entry|index/, 'the place in the queue is a technical detail');
+    const rows = Object.fromEntries(queuedRows(q).map(([name, ...lines]) => [name, lines]));
+    assert.deepEqual(rows['You receive on Polygon'], ['1500 USDC']);
+    assert.deepEqual(rows['At this address'], [q.to]);
     assert.equal(payable(q), state === 'payable' || (state === 'aside' && over.pays !== 0n));
     assert.equal(wallet.sent.length, 0);
   }
@@ -602,7 +605,7 @@ test('the search of the queue is bounded, newest first, and an index given finds
   assert.deepEqual([missed.found, missed.complete, missed.scanned], [false, false, QUEUE_SCAN]);
   assert.equal(wallet.queueReads.length, QUEUE_SCAN);
   assert.equal(Math.min(...wallet.queueReads), long.length - QUEUE_SCAN);
-  assert.match(queuedText(missed), /enter its queue index/);
+  assert.match(queuedText(missed), /enter its place in the queue/);
   // the index typed, or kept from the claim: one read
   const hinted = fakeWallet({ queue: long });
   const q = await queuedOf(hinted, { hint: 0n });
@@ -613,7 +616,7 @@ test('the search of the queue is bounded, newest first, and an index given finds
   // a short queue read whole without it: the claim was paid at once
   const paid = await queuedOf(fakeWallet({ queue: others(5) }));
   assert.deepEqual([paid.found, paid.complete], [false, true]);
-  assert.match(queuedText(paid), /claimed and paid/);
+  assert.match(queuedText(paid), /has been paid/);
   // found near the tail: the search stops there
   const near = fakeWallet({ queue: [...others(100), entryOf(), ...others(3)] });
   assert.equal((await queuedOf(near)).index, 100n);
@@ -669,10 +672,11 @@ test('a vault whose token refuses every transfer: nothing is lost, try later', a
 
 test('no text promises a payment that nobody makes', () => {
   const got = { answered: 3, total: 5, have: 2, outcome: 'queued' };
-  assert.match(readyText(got, 3), /not paid by itself/);
-  assert.match(readyText(got, 3), /2 of 3 relayers have signed: with more signatures the vault may pay at once/);
+  // the relayers pay the queue (README, "Paying the vault's queue"), all but the smallest claims: "usually"
+  assert.match(readyText(got, 3), /has to wait.*relayers usually pay it.*you can also collect it here/);
+  assert.match(readyText(got, 3), /2 of 3 relayers have signed: in a few minutes, with more signatures, it may be paid at once/);
   assert.doesNotMatch(readyText({ ...got, have: 3 }, 3), /more signatures/);
-  assert.match(readyText({ ...got, outcome: 'paid' }, 3), /pay this claim at once/);
+  assert.match(readyText({ ...got, outcome: 'paid' }, 3), /Press “Claim” and you are paid at once/);
   assert.doesNotMatch(js, /pay it later|it is paid, or it waits/);
   assert.match(html, /id="pay"/);
 });
@@ -699,9 +703,32 @@ test('strict content security policy, nothing inline, nothing from a third party
   assert.doesNotMatch(html + js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|localStorage/);
 });
 
-test('the look-alike tokens of spec 14.1 are warned about', () => {
-  assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));
-  assert.ok(html.includes('0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276'));
+test('the page says what a person gets, first, and the technical details apart', () => {
+  const claim = { kind: 0, amount: 5_950_000n, to: '0x' + 'a1'.repeat(20) };
+  const got = { claim, id: 7n, token: '0x' + 'c0'.repeat(20), have: 2, need: 2 };
+  assert.deepEqual(claimRows(got), [['You receive on Polygon', '5.95 USDC'], ['At this address', claim.to],
+    ['It costs you', 'the Polygon gas']]);
+  const details = claimDetails(got).flat().join(' ');
+  for (const fact of ['7', got.token, '2 of the 2 needed']) assert.ok(details.includes(fact), fact);
+  // a migration names where the money goes and what happens if the new vault does not take it
+  const moved = claimRows({ ...got, claim: { ...claim, kind: 1, creditsTo: '0x' + '05'.repeat(32),
+    fallbackTo: '0x' + 'b2'.repeat(20) } }).flat().join(' ');
+  for (const fact of [claim.to, '0x' + '05'.repeat(32), '0x' + 'b2'.repeat(20), 'new vault']) {
+    assert.ok(moved.includes(fact), fact);
+  }
+});
+
+test('a withdrawal that is not ready says what to do', () => {
+  assert.match(waitingText({ have: 0, need: 2, answered: 0 }), /No relayer has this withdrawal yet: check the number/);
+  assert.match(waitingText({ have: 1, need: 2, answered: 2 }), /1 of 2 signatures.*few minutes/);
+});
+
+test('the page is short, and links the vault’s contract', () => {
+  const text = html.replace(/\s+/g, ' ');
+  assert.doesNotMatch(html, /<aside|look-alike/);
+  assert.doesNotMatch(text.split('<h1>')[1].split('<form')[0], /signatures|queued|second transaction/);
+  assert.match(text, /<details id="urgent" [^>]*hidden/);
+  assert.match(js, /https:\/\/polygonscan\.com/);
 });
 
 test('the vendored ethers is the file of SHA256SUMS', () => {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -77,6 +78,43 @@ func (e *Env) DepositUSDC(ctx context.Context, user PolygonUser, amount uint64, 
 		return 0, err
 	}
 	return id, send(e.Vault, fee, "vault", "deposit", n, creditsTo, maxCsPrice)
+}
+
+// DepositViaPage is DepositUSDC made with the deposit page's own code (claimpage/deposit.js, run by node), with the
+// amount and the price as a person types them: the approval of the amount, then the deposit, from the account user.
+func (e *Env) DepositViaPage(ctx context.Context, user PolygonUser, amount uint64, creditsTo [32]byte,
+	maxCsPrice uint64) (uint64, error) {
+	if err := e.Anvil.fund(ctx, user.Address); err != nil {
+		return 0, err
+	}
+	data, err := e.usdcABI.Pack("mint", user.Address, new(big.Int).SetUint64(amount))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := e.Anvil.send(ctx, user.Address, &e.USDC, data, nil); err != nil {
+		return 0, fmt.Errorf("mint: %w", err)
+	}
+	decimal := func(v uint64) string { return fmt.Sprintf("%d.%06d", v/1_000_000, v%1_000_000) }
+	price := ""
+	if maxCsPrice != 0 {
+		price = decimal(maxCsPrice)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+	out, err := run(ctx, "", nil, nil, "node", filepath.Join(e.opts.repo, "relayer", "e2e", "harness", "depositpage.mjs"),
+		filepath.Join(e.opts.repo, "relayer", "claimpage"), e.Anvil.URL, strconv.Itoa(chainID), e.Vault.Hex(),
+		e.Contracts.Registry, strings.Join(e.Contracts10(), " "), user.Address.Hex(), decimal(amount),
+		base58.Encode(creditsTo[:]), price)
+	if err != nil {
+		return 0, err
+	}
+	var got struct {
+		ID uint64 `json:"id,string"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		return 0, fmt.Errorf("depositpage.mjs printed %q: %w", out, err)
+	}
+	return got.ID, nil
 }
 
 // Ask offers cs CS for sale in Exchange at price (csUSDC per CS, decimal).

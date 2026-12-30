@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'sha256-aPj4Ty/ErxZ2C9CDldj55OrqeCEYTcsMWNE1tH8v7UE='; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The configuration of this page, set by whoever serves it: the Polygon chain id (137 main network, 80002 Amoy),
+     the address of the bridge vault, the base58 key of the Registry contract and the base58 keys of the ten Credits
+     contracts of the bridge, the Registry among them, separated by spaces. -->
+<meta name="bridge-chain-id" content="137">
+<meta name="bridge-vault" content="">
+<meta name="bridge-registry" content="">
+<meta name="bridge-contracts" content="">
+<title>Deposit USDC</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+input, button { font: inherit; padding: .6rem .9rem; min-height: 2.75rem; box-sizing: border-box; }
+input { width: 100%; margin-bottom: .5rem; }
+input[type="checkbox"] { width: auto; min-height: 0; margin-right: .5rem; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+summary { cursor: pointer; margin-bottom: .5rem; }
+dt { font-weight: 600; margin-top: .5rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+#status, #sent { overflow-wrap: anywhere; }
+#sent { font-weight: 600; }
+.error { font-weight: 600; color: light-dark(#a30000, #ff8a80); }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Deposit USDC</h1>
+<p>Send USDC from Polygon and receive csUSDC on Credits, usually within a few minutes.
+Use <strong>native USDC, not USDC.e</strong>.</p>
+<p><a href="index.html">Claim USDC after a withdrawal</a></p>
+<noscript><p class="error">This page needs JavaScript.</p></noscript>
+<dl id="about"></dl>
+
+<form id="form">
+<label for="amount">Amount in USDC</label>
+<input id="amount" name="amount" inputmode="decimal" autocomplete="off" required>
+<div id="quote" hidden>
+<dl id="costs"></dl>
+<p>csUSDC is USDC on Credits: 1 csUSDC stands for 1 USDC. CS is the coin of Credits: you need a little of it to pay
+fees there. If none is for sale, that part comes as csUSDC too.</p>
+<p>An estimate: the bridge’s members can vote other fees.</p>
+</div>
+<label for="address">Your Credits address</label>
+<input id="address" name="address" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+<p>Copy it from your Credits wallet and check it: a <strong>wrong address cannot be undone</strong>. This page catches
+most typing errors, not all.</p>
+<details>
+<summary>Highest price per CS (optional)</summary>
+<label for="price">Highest price per CS, in csUSDC (empty: no limit)</label>
+<input id="price" name="price" inputmode="decimal" autocomplete="off">
+</details>
+<button id="review" type="submit" disabled>Review</button>
+</form>
+
+<p id="status" role="status" aria-live="polite"></p>
+<button id="switch" type="button" hidden>Switch my wallet’s network</button>
+<p id="sent" role="status" aria-live="polite"></p>
+
+<section id="result" hidden aria-label="Review of the deposit">
+<dl id="details"></dl>
+<details>
+<summary>Technical details</summary>
+<dl id="more"></dl>
+</details>
+<p><label><input id="mine" type="checkbox">This is my address on Credits</label></p>
+<button id="send" type="button" disabled>Deposit</button>
+</section>
+</main>
+<script src="vendor/ethers-6.13.4.umd.min.js"></script>
+<script type="module" src="deposit.js"></script>
+</body>
+</html>

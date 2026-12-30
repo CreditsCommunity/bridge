@@ -787,7 +787,8 @@ forward node 1, its diagnostic API, Anvil and the claim page, on the same port n
 ssh -N -L 9090:127.0.0.1:9090 -L 9401:127.0.0.1:9401 -L 8545:127.0.0.1:8545 -L 8640:127.0.0.1:8640 user@server
 ```
 
-The claim page is then `http://127.0.0.1:8640/claim/`; the same port serves the relayers' files. In the browser's
+The claim page is then `http://127.0.0.1:8640/claim/`; the same port serves the relayers' files. The deposit page is
+`http://127.0.0.1:8640/claim/deposit.html` (`depositPage` of `live.json` and of `live.sh status`). In the browser's
 Polygon wallet add a network with RPC `http://127.0.0.1:8545` and chain id 31337. The other four nodes are on
 9102-9105, with diagnostic APIs on 9402-9405.
 
@@ -831,9 +832,9 @@ hours), or that does not fit the rolling daily limit, and pays it only when some
 `executeQueuedFrom`. The relayers do so by themselves ("Paying the vault's queue" below), and the page keeps its
 button for who does not want to wait and for what they leave. So the page says before the claim that it will be queued (and, when not all
 relayers have signed yet, that more signatures may avoid it), reads the queue index from the claim's transaction,
-and for a claimed withdrawal shows its entry: index, amount, recipient and state (payable from a time, payable now,
-held back by the daily limit, set aside after a failed payout, paid). When the vault would pay it, the button "Pay
-my queued claim" sends `executeQueuedFrom(index, 1)` from the user's wallet (about 180,000 gas, not refunded),
+and for a claimed withdrawal shows its entry: amount, recipient, state and, under "Technical details", index (payable from a time, payable now,
+held back by the daily limit, set aside after a failed payout, paid). When the vault would pay it, the button "Collect
+my USDC" sends `executeQueuedFrom(index, 1)` from the user's wallet (about 180,000 gas, not refunded),
 after a simulation from that account that pays exactly this entry. To find the entry the page reads at most the
 newest 256 entries of the queue; for an older one it asks for the index, which the `ClaimQueued` event of the claim
 transaction shows. It keeps nothing in the browser.
@@ -849,6 +850,27 @@ path is that of the list at that moment: another take-back from the same bucket 
 computes it again. One wallet's index part is read up to 4 MiB, and 64 of a wallet's entries are looked at. Set in
 the copy's `parked.html` the meta tags `bridge-chain-id` and `bridge-registry`, and, so that the page names the
 contract to call, `bridge-token` (Token's base58 key).
+
+**Deposit page.** `deposit.html` (linked from the claim page, and back) is where a person deposits native USDC from
+Polygon into the vault for csUSDC on Credits. Set in the copy's `deposit.html` the meta tags `bridge-chain-id`,
+`bridge-vault`, `bridge-registry` and `bridge-contracts`: the base58 keys of the ten Credits contracts, the Registry
+among them, separated by spaces. Without ten different keys the page offers nothing.
+
+- **What it trusts:** that configuration, and what the vault and its `usdc()` answer through the user's wallet. It asks
+  no server (`connect-src 'none'`).
+- **The Credits address** must be canonical base58 of 32 bytes, not zero, none of the ten contracts, and an ed25519
+  public key (a point of the prime-order subgroup); the function that sends checks it again. A Credits address has no
+  checksum: the page catches most typing errors, not all, and a wrong address cannot be undone. No field has a length
+  limit that would cut a pasted text.
+- **Before a wallet request:** the network and the vault's domain separator, that deposits are open, the minimum, the
+  room under the cap, the account's USDC and POL. The person reviews these and ticks that the address is theirs; a
+  change of a field, the account or the chain voids the review.
+- **Sending:** an approval of exactly the amount if the allowance is short, then `deposit`, each simulated first. The
+  POL sent is `gasFee()`, or 0 while the pool holds at least 1.5 times its target; if it changed since the review,
+  nothing is sent. One review sends one deposit: with no receipt in time the page says not to send again.
+- **Costs:** beside the amount, as it is typed: the csUSDC and the CS to receive and the fees. They are estimates at the
+  standard fees: the page cannot read Credits. Network, vault, USDC contract and balances are under the review's
+  "Technical details".
 
 **Signing page.** `sign.html` is where a relayer operator signs with the Polygon wallet what `relayer setup`,
 `bind-typed-data` or `ctl leave | set-return | rotate-signer` print: a `Bind` or a `Leave`, and nothing else (the

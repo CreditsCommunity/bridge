@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'sha256-T9SQC5vg2OztL3LqsvWEDIwXhoARY1CxOidUIGybT/g='; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The configuration of this page, set by whoever serves it: the Polygon chain id (137 main network, 80002 Amoy),
+     the address of the bridge vault, the base58 key of the Registry contract and the base58 keys of the ten Credits
+     contracts of the bridge, the Registry among them, separated by spaces. -->
+<meta name="bridge-chain-id" content="137">
+<meta name="bridge-vault" content="">
+<meta name="bridge-registry" content="">
+<meta name="bridge-contracts" content="">
+<title>Deposit USDC</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+input, button { font: inherit; padding: .6rem .9rem; min-height: 2.75rem; box-sizing: border-box; }
+input { width: 100%; margin-bottom: .5rem; }
+input[type="checkbox"] { width: auto; min-height: 0; margin-right: .5rem; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+summary { cursor: pointer; margin-bottom: .5rem; }
+dt { font-weight: 600; margin-top: .5rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+#status, #sent { overflow-wrap: anywhere; }
+#sent { font-weight: 600; }
+.error { font-weight: 600; color: light-dark(#a30000, #ff8a80); }
+.note { border: 1px solid; border-radius: .4rem; padding: 0 .9rem; margin-top: 2rem; overflow-wrap: anywhere; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Deposit USDC</h1>
+<p>Send native USDC on Polygon from your own wallet into the bridge vault and receive csUSDC on Credits. You pay the
+Polygon gas and the vault’s fee (both in POL).</p>
+<p>Use <strong>native USDC, not USDC.e</strong>. Credits takes a bridge fee of the larger of 0.05 csUSDC and 0.5 %.
+Of the rest, 2 % (at least 1 csUSDC from 10 csUSDC on, at most 20 csUSDC) buys CS for your address, to pay fees on
+Credits, with a swap fee of 0.1 %; what finds no CS for sale comes back as csUSDC. These are the standard fees: the
+members of the bridge can vote others, and this page cannot read them.</p>
+<p><a href="index.html">Claim USDC after a withdrawal</a></p>
+<noscript><p class="error">This page needs JavaScript.</p></noscript>
+<dl id="about"></dl>
+
+<form id="form">
+<label for="amount">Amount in USDC</label>
+<input id="amount" name="amount" inputmode="decimal" autocomplete="off" maxlength="32" required>
+<label for="address">Your Credits address</label>
+<input id="address" name="address" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="44" required>
+<p>Copy the address from your Credits wallet. A <strong>wrong address cannot be undone</strong>: the csUSDC would be
+lost. A Credits address has no checksum, so this page catches only about half of the typing errors.</p>
+<details>
+<summary>Highest price per CS (optional)</summary>
+<label for="price">Highest price per CS, in csUSDC (empty: no limit)</label>
+<input id="price" name="price" inputmode="decimal" autocomplete="off" maxlength="32">
+</details>
+<button id="review" type="submit" disabled>Review</button>
+</form>
+
+<p id="status" role="status" aria-live="polite"></p>
+<button id="switch" type="button" hidden>Switch my wallet’s network</button>
+<p id="sent" role="status" aria-live="polite"></p>
+
+<section id="result" hidden aria-label="Review of the deposit">
+<dl id="details"></dl>
+<p><label><input id="mine" type="checkbox">This is my address on Credits</label></p>
+<button id="send" type="button" disabled>Deposit</button>
+</section>
+
+<aside class="note">
+<h2>Beware of look-alike tokens</h2>
+<p>The bridge takes native USDC on Polygon. It has no token on BNB Smart Chain (BSC). These BSC tokens use the name
+Credits or CS and are <strong>not</strong> part of the bridge:</p>
+<ul>
+<li><code>0xA0275960a6F107A97397D8aDdDa16c779bA491fE</code> (“Credits” / CS: one owner wallet can mint, blacklist and stop it)</li>
+<li><code>0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276</code> (another token named CS, with a fee on transfers)</li>
+</ul>
+<p>Nobody needs your recovery phrase or private key to make a deposit.</p>
+</aside>
+</main>
+<script src="vendor/ethers-6.13.4.umd.min.js"></script>
+<script type="module" src="deposit.js"></script>
+</body>
+</html>

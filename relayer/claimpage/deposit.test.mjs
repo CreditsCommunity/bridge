@@ -168,7 +168,7 @@ test('a point off the curve is refused; half of the random strings are', () => {
   let off = 0;
   for (let i = 0; i < 400; i++) {
     const bytes = ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes('point ' + i)));
-    const y = BigInt(hexOf([...bytes].reverse())) & ((1n << 255n) - 1n);
+    const y = BigInt(hexOf(Uint8Array.from(bytes).reverse())) & ((1n << 255n) - 1n);
     let got = true;
     try {
       parseCreditsAddress(b58(bytes), config);
@@ -541,6 +541,18 @@ test('no receipt in time: sent, not confirmed, and never a second send', async (
   assert.equal(w.sent.length, 1);
 });
 
+test('a receipt without a status says nothing: not confirmed, never "failed"', async () => {
+  const w = world({ allowance: AMOUNT });
+  const review = await load(w);
+  const request = async (args) => (args.method === 'eth_getTransactionReceipt' ? { logs: [] } : w.request(args));
+  assert.deepEqual(await send(w, review, { request }), { status: 'unconfirmed', hash: HASH(1) });
+  const two = world();
+  const short = await load(two);
+  const none = async (args) => (args.method === 'eth_getTransactionReceipt' ? { logs: [] } : two.request(args));
+  await assert.rejects(send(two, short, { request: none }), /not confirmed yet/);
+  assert.equal(two.sent.length, 1);
+});
+
 test('a receipt the wallet cannot give for a while is asked again', async () => {
   const w = world({ allowance: AMOUNT });
   const review = await load(w);
@@ -638,8 +650,9 @@ test('an error the wallet raises on sending, with the vault’s data, is said as
 
 test('every ABI fragment of the page is the vault’s', () => {
   const full = new ethers.Interface(JSON.parse(read('../internal/evm/vaultabi/vault.json')));
-  const sig = (i) => i.fragments.map((f) => `${f.type} ${f.format('sighash')}` + (f.outputs ? '>' + f.outputs.map((o) =>
-    o.format('sighash')).join() : ''));
+  const sig = (i) => i.fragments.filter((f) => f.type !== 'constructor' && f.type !== 'fallback' && f.type !== 'receive')
+    .map((f) => `${f.type} ${f.format('sighash')}` + (f.outputs ? '>' + f.outputs.map((o) => o.format('sighash')).join()
+      : ''));
   const have = new Set(sig(full));
   for (const s of sig(vault)) assert.ok(have.has(s), s);
 });
@@ -687,6 +700,11 @@ test('the two pages link to each other', () => {
 
 // --- the page in a small document: what the handlers do
 
+test.after(() => {
+  delete globalThis.window;
+  delete globalThis.document;
+});
+
 async function boot({ w = world(), metas = meta, framed = false, wallet = true } = {}) {
   const node = (tag) => {
     const e = {
@@ -724,13 +742,9 @@ async function boot({ w = world(), metas = meta, framed = false, wallet = true }
     createElement: node,
     querySelector: (q) => ({ content: metas[q.match(/name="([^"]+)"/)[1]] ?? '' }),
   };
-  try {
-    await import(url(js + `\n// boot ${Math.random()}`));
-    await new Promise((done) => setTimeout(done, 5));
-  } finally {
-    delete globalThis.window;
-    delete globalThis.document;
-  }
+  // the handlers read these globals when they run: they stay until the next page or the end of the tests
+  await import(url(js + `\n// boot ${Math.random()}`));
+  await new Promise((done) => setTimeout(done, 5));
   const review = (amount = '100', address = USER, price = '') => {
     Object.assign(ids.amount, { value: amount });
     Object.assign(ids.address, { value: address });
@@ -762,7 +776,7 @@ test('the review shows the facts; the button waits for the checkbox; one press s
   await p.review('100', ` ${USER} `);
   assert.equal(p.ids.result.hidden, false);
   for (const fact of [USER, ethers.getAddress(VAULT), ethers.getAddress(TOKEN), '100 USDC', '0.1 POL', '1000 USDC',
-    '10.0 POL', '80002', 'about 0.5 csUSDC', 'about 97.51 csUSDC', 'no limit']) {
+    '10 POL', '80002', 'about 0.5 csUSDC', 'about 97.51 csUSDC', 'no limit']) {
     assert.ok(p.shown().includes(fact), `${fact} in ${p.shown()}`);
   }
   assert.equal(p.ids.send.disabled, true);
@@ -823,17 +837,22 @@ test('an account change during the approval stops the deposit; one after the has
   await during.ids.send.listeners.click();
   assert.equal(during.w.sent.length, 1);
   assert.match(during.ids.status.textContent, /changed after the review/);
-  const after = await boot({ w: world({ allowance: AMOUNT, noReceipt: true }) });
+  const after = await boot({ w: world({ allowance: AMOUNT }) });
   await after.review();
   after.tick();
   after.w.onSend = () => {
     after.on.accountsChanged([OTHER]);
     after.on.chainChanged('0x1');
   };
-  after.w.onReceipt = () => {};
+  let waiting;
+  after.w.onReceipt = () => {
+    after.ids.amount.listeners.input();
+    waiting = after.ids.sent.textContent;
+  };
   await after.ids.send.listeners.click();
-  assert.match(after.ids.sent.textContent, /do not send again/);
-  assert.ok(after.ids.sent.textContent.includes(HASH(1)));
+  assert.match(waiting, /do not send it again/);
+  assert.ok(waiting.includes(HASH(1)));
+  assert.match(after.ids.sent.textContent, /Deposit 41/);
   after.ids.amount.listeners.input();
   assert.ok(after.ids.sent.textContent.includes(HASH(1)), 'the hash stays when a field changes');
 });
@@ -849,6 +868,21 @@ test('an error is shown, and a bad field asks the wallet nothing', async () => {
     assert.equal(p.ids.result.hidden, true);
   }
   assert.equal(p.w.calls.length, before);
+});
+
+test('a network switched under a send: the send says so and the page is ready for a new review', async () => {
+  const p = await boot();
+  await p.review();
+  p.tick();
+  p.w.onReceipt = () => {
+    p.w.chain = 1n;
+    p.on.chainChanged('0x1');
+  };
+  await p.ids.send.listeners.click();
+  assert.equal(p.w.sent.length, 1);
+  assert.equal(p.ids.status.className, 'error');
+  assert.equal(p.ids.review.disabled, false);
+  assert.equal(p.ids.result.hidden, true);
 });
 
 test('the wrong network is named and switching offered, no network added', async () => {

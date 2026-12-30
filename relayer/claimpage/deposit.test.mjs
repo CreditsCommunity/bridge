@@ -49,6 +49,42 @@ const onCurve = (y) => {
   return x2 === 0n || pow(x2, (P - 1n) / 2n) === 1n;
 };
 
+// the curve in affine coordinates, written apart from the page's: a point is [x, y], the identity [0, 1]
+const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+const D = (P - 121665n) * pow(121666n, P - 2n) % P;
+const inv = (a) => pow(a, P - 2n);
+const add = ([a, b], [c, e]) => {
+  const t = D * a % P * c % P * b % P * e % P;
+  return [(a * e + c * b) % P * inv((1n + t) % P) % P, (b * e + a * c) % P * inv((1n + P - t) % P) % P];
+};
+const times = (n, q) => {
+  let out = [0n, 1n];
+  for (; n > 0n; n >>= 1n, q = add(q, q)) if (n & 1n) out = add(out, q);
+  return out;
+};
+const isIdentity = ([x, y]) => x === 0n && y === 1n;
+// a point with this y, or null
+const pointAt = (y) => {
+  const x2 = (y * y - 1n + P) % P * inv((D * y % P * y + 1n) % P) % P;
+  let x = pow(x2, (P + 3n) / 8n);
+  if (x * x % P !== x2) x = x * pow(2n, (P - 1n) / 4n) % P;
+  return x * x % P === x2 ? [x, y] : null;
+};
+const encode = ([x, y]) => le(y | ((x & 1n) << 255n));
+const decode = (bytes) => {
+  const n = BigInt(ethers.hexlify(Uint8Array.from(bytes).reverse()));
+  const [x, y] = pointAt(n & ((1n << 255n) - 1n));
+  return [(x & 1n) === n >> 255n ? x : (P - x) % P, y];
+};
+// the eight points whose order divides 8: the multiples of one of order 8
+const TORSION = (() => {
+  for (let y = 2n; ; y++) {
+    const q = pointAt(y);
+    const t = q && times(L, q);
+    if (t && !isIdentity(times(4n, t))) return Array.from({ length: 8 }, (_, k) => times(BigInt(k), t));
+  }
+})();
+
 const VAULT = '0x000000000000000000000000000000000005a017';
 const TOKEN = '0x000000000000000000000000000000000005dc00';
 const meta = {
@@ -164,30 +200,92 @@ test('y of p or more is refused, also where y mod p is a point', () => {
   }
 });
 
-test('a point off the curve is refused; half of the random strings are', () => {
+test('a point off the curve is refused, and most random strings are', () => {
   assert.throws(() => parseCreditsAddress(b58(le(2n)), config), /not a valid key/);
   assert.equal(onCurve(2n), false);
-  let off = 0;
+  let accepted = 0;
   for (let i = 0; i < 400; i++) {
     const bytes = ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes('point ' + i)));
     const y = BigInt(hexOf(Uint8Array.from(bytes).reverse())) & ((1n << 255n) - 1n);
-    let got = true;
     try {
       parseCreditsAddress(b58(bytes), config);
     } catch {
-      got = false;
+      continue;
     }
-    assert.equal(got, y < P && onCurve(y), `point ${i}`);
-    off += got ? 0 : 1;
+    assert.ok(y < P && onCurve(y), `point ${i}`);
+    accepted++;
   }
-  assert.ok(off > 120 && off < 280);
+  assert.ok(accepted > 5 && accepted < 60, `${accepted} of 400, about one in 16 expected`);
 });
 
-test('x = 0 with the sign bit set encodes no point', () => {
-  assert.equal(parseCreditsAddress(b58(le(1n)), config), hexOf(le(1n)));
-  for (const y of [1n, P - 1n]) {
-    assert.throws(() => parseCreditsAddress(b58(le(y | (1n << 255n))), config), /not a valid key/);
+test('the points of low order are refused, the identity among them', () => {
+  assert.equal(new Set(TORSION.map((q) => hexOf(encode(q)))).size, 8);
+  assert.ok(isIdentity(TORSION[0]));
+  for (const q of TORSION) {
+    assert.ok(isIdentity(times(8n, q)));
+    assert.throws(() => parseCreditsAddress(b58(encode(q)), config), /not a valid key|zeros/);
   }
+  // the identity and its twin with the sign bit
+  for (const y of [1n, 1n | (1n << 255n), (P - 1n) | (1n << 255n)]) {
+    assert.throws(() => parseCreditsAddress(b58(le(y)), config), /not a valid key/);
+  }
+});
+
+test('a key with a low-order point added is a point of the curve and is refused', () => {
+  const key = decode(USER_KEY);
+  assert.equal(hexOf(encode(key)), hexOf(USER_KEY));
+  assert.ok(isIdentity(times(L, key)));
+  for (const q of TORSION.slice(1)) {
+    const mixed = add(key, q);
+    assert.ok(onCurve(mixed[1]));
+    assert.throws(() => parseCreditsAddress(b58(encode(mixed)), config), /not a valid key/);
+  }
+});
+
+// a key made the ed25519 way from a fixed seed
+const seededKey = (name) => rawPublic(createPublicKey(createPrivateKey({ format: 'der', type: 'pkcs8',
+  key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'),
+    createHash('sha256').update(name).digest()]) })));
+
+test('of 1,000 single-character typos of valid addresses under 10 % pass', () => {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  let passed = 0;
+  for (let k = 0; k < 20; k++) {
+    const address = b58(seededKey('typo key ' + k));
+    parseCreditsAddress(address, config);
+    for (let i = 0; i < 50; i++) {
+      const h = createHash('sha256').update(`typo ${k} ${i}`).digest();
+      const at = h.readUInt32BE(0) % address.length;
+      const others = alphabet.replace(address[at], '');
+      const typo = address.slice(0, at) + others[h.readUInt32BE(4) % others.length] + address.slice(at + 1);
+      try {
+        parseCreditsAddress(typo, config);
+        passed++;
+      } catch {
+        // refused
+      }
+    }
+  }
+  assert.ok(passed < 100, `${passed} of 1000 typos pass`);
+});
+
+test('the check of an address takes under 100 ms', () => {
+  const start = performance.now();
+  for (let i = 0; i < 20; i++) parseCreditsAddress(USER, config);
+  const each = (performance.now() - start) / 20;
+  assert.ok(each < 100, `${each} ms`);
+});
+
+test('y of p or more is refused where y mod p is a key of the subgroup', () => {
+  let found = 0;
+  for (let y = 2n; y < 19n; y++) {
+    const q = pointAt(y);
+    if (!q || !isIdentity(times(L, q))) continue;
+    parseCreditsAddress(b58(le(y)), config);
+    assert.throws(() => parseCreditsAddress(b58(le(P + y)), config), /not a valid key/);
+    found++;
+  }
+  assert.ok(found > 0);
 });
 
 // --- the estimate
@@ -439,7 +537,9 @@ test('each of the ten contracts is refused in the function that sends', async ()
 test('the function that sends checks the address, amount and price again itself', async () => {
   const w = world({ allowance: AMOUNT });
   const review = await load(w);
+  const mixed = b58(encode(add(decode(USER_KEY), TORSION[1])));
   for (const [over, error] of [[{ address: '1'.repeat(32) }, /zeros/], [{ address: b58(le(2n)) }, /valid key/],
+    [{ address: mixed }, /valid key/], [{ address: b58(encode(TORSION[0])) }, /valid key/],
     [{ amount: 0n }, /amount/i], [{ amount: 100 }, /amount/i], [{ maxCsPrice: 10n ** 12n + 1n }, /price/i]]) {
     await assert.rejects(send(w, { ...review, ...over }), error);
   }
@@ -732,7 +832,8 @@ test('the page warns and explains', () => {
   assert.match(text, /wrong address cannot be undone/);
   assert.match(text, /This is my address on Credits/);
   assert.match(text, /Nobody needs your recovery phrase/);
-  assert.match(text, /about half/);
+  assert.match(text, /catches most typing errors, not all/);
+  assert.doesNotMatch(text, /about half/);
   assert.match(text, /<details>/);
   assert.doesNotMatch(text, /<details[^>]*\sopen/);
   assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));

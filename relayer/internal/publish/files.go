@@ -174,6 +174,8 @@ type Status struct {
 	// QueueWaiting is the queued claims of the vault that are not paid, and QueueUSDC their sum.
 	QueueWaiting int    `json:"queueWaiting,omitempty"`
 	QueueUSDC    string `json:"queueUsdc,omitempty"`
+	// ClaimsWaiting is the withdrawals this relayer has signed and not seen claimed.
+	ClaimsWaiting int `json:"claimsWaiting,omitempty"`
 	// Replays are the replays running.
 	Replays []StatusReplay `json:"replays,omitempty"`
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 // The relayer runs the queue's step, and status.json says how many claims wait and their sum.
@@ -33,5 +34,22 @@ func TestStatusFileCountsTheVaultQueue(t *testing.T) {
 	must(t, err)
 	if st.QueueWaiting != 1 || st.QueueUSDC != "600" {
 		t.Fatalf("%d waiting, %q USDC", st.QueueWaiting, st.QueueUSDC)
+	}
+}
+
+// status.json says how many withdrawals this relayer has signed and not seen claimed.
+func TestStatusFileCountsTheWithdrawalsNotClaimed(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Relayers: 3, Founders: 3}, 3)
+	x := g.Nodes[0]
+	must(t, x.st.RecordWithdrawal(store.Signed{ID: 7, ClaimHash: [32]byte{1}}))
+	g.run(t, 3)
+	if !slices.Contains(x.steps(), "ClaimPay") {
+		t.Fatal("the step does not run", x.steps())
+	}
+	st, _, err := x.pub.GetStatus()
+	must(t, err)
+	if st.ClaimsWaiting != 1 {
+		t.Fatalf("%d waiting", st.ClaimsWaiting)
 	}
 }

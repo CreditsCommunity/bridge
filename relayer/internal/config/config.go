@@ -134,6 +134,9 @@ type PolygonCfg struct {
 	QueuePayments bool `toml:"queue_payments"`
 	// QueueMinUSDC is the smallest queued claim it pays; a smaller one is left to the claim page's button.
 	QueueMinUSDC string `toml:"queue_min_usdc"`
+	// ClaimPayments has the submitter send the claims of the withdrawals this relayer signed, for their users (spec
+	// 7.10); the vault does not refund their gas.
+	ClaimPayments bool `toml:"claim_payments"`
 }
 
 // KeysCfg describes key isolation.

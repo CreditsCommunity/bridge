@@ -116,6 +116,8 @@ type Status struct {
 	Vault           *VaultStatus
 	// Queue is nil while nothing waits.
 	Queue *QueueStatus
+	// ClaimsWaiting is the withdrawals this relayer has signed and not seen claimed.
+	ClaimsWaiting int
 	Mint  *MintStatus
 	// Parked is Token's parked balances, nil while they are not read.
 	Parked *ParkedStatus

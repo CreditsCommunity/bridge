@@ -865,6 +865,13 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 44. **Batches help large groups less** (revision 9.19). A call reads at most 64 signatures. `Burn` and `ExchangeCredit`
    need a majority, so a call takes 16 of them with 7 relayers, 7 with 16, 3 with 33 and one with 64: at 64 relayers
    withdrawals again go one a transaction. `T` never exceeds 7, so a call always takes at least 9 mints or mint orders.
+45. **A withdrawal's refund can exceed what its sender paid** (revision 9.36, owner 2026-12-30). A contract (or
+    delegated account) submitter of a relayer that sends several withdrawals in one transaction is credited 21,000 gas
+    for each while it paid them once (0.00084 POL at 40 gwei and 0.0105 POL at 500 gwei for each after the first), and
+    the canonical calldata of its internal calls, which it did not pay (16 gas a byte: 14,400 gas for a claim with 4
+    signatures). Accepted: only an eligible submitter is refunded, at most 0.1 POL a payment and within the limits of
+    [§6.3](#63-methods); bytes beyond the canonical encoding are not credited. A `tx.origin` rule would not stop a
+    delegated account, and a cap at the votable `gasFee` would leave relayers uncovered after a low vote.
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18

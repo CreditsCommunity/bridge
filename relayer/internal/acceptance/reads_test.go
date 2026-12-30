@@ -169,7 +169,7 @@ func (y *tally) cycles(c *cluster, what string, n int) (most int) {
 			guard := y.took[0]["Refresh"] + y.took[0]["Watchdog"]
 			var lane time.Duration
 			for _, name := range []string{"Deposit", "MintOrder", "ReportMint", "Burns", "Debits", "Credits",
-				"Withdrawal", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Deliver", "QueuePay"} {
+				"Withdrawal", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Deliver", "QueuePay", "ClaimPay"} {
 				lane += y.took[0][name]
 				if d := y.took[0][name]; d > 500*time.Millisecond {
 					fmt.Fprintf(&b, "  TIME relayer 0: %s %.1f s\n", name, d.Seconds())

@@ -109,24 +109,12 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 			}
 		} else {
 			if run.signers == nil {
-				if _, run.signers, err = e.Vault.Signers(ctx, fin); err != nil {
-					return e.evmError(err)
-				}
-				if run.need, _, err = e.Vault.Thresholds(ctx, fin); err != nil {
-					return e.evmError(err)
-				}
-				list, err := e.Vault.Whitelist(ctx, fin)
+				read, err := e.claimRunAt(ctx, fin)
 				if err != nil {
-					return e.evmError(err)
+					return err
 				}
-				for _, a := range list {
-					if slices.Contains(run.signers, a) {
-						run.whitelist = append(run.whitelist, a)
-					}
-				}
-				if n := len(run.whitelist); n > 0 {
-					run.majority = n/2 + 1
-				}
+				read.peers, read.down = run.peers, run.down
+				run = read
 			}
 			if err := e.submitClaim(ctx, run, claim); err != nil {
 				errs = append(errs, fmt.Errorf("loops: claim %d: %w", id, err))
@@ -141,6 +129,31 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// claimRunAt is what collecting signatures takes of the vault at block; its peers context is for the caller to set.
+func (e *Env) claimRunAt(ctx context.Context, block uint64) (*claimRun, error) {
+	run := &claimRun{down: map[string]bool{}}
+	var err error
+	if _, run.signers, err = e.Vault.Signers(ctx, block); err != nil {
+		return nil, e.evmError(err)
+	}
+	if run.need, _, err = e.Vault.Thresholds(ctx, block); err != nil {
+		return nil, e.evmError(err)
+	}
+	list, err := e.Vault.Whitelist(ctx, block)
+	if err != nil {
+		return nil, e.evmError(err)
+	}
+	for _, a := range list {
+		if slices.Contains(run.signers, a) {
+			run.whitelist = append(run.whitelist, a)
+		}
+	}
+	if n := len(run.whitelist); n > 0 {
+		run.majority = n/2 + 1
+	}
+	return run, nil
 }
 
 // forgetPaid asks the vault about a few unpaid claims, in turn: a user claims a kind 0 withdrawal and nothing

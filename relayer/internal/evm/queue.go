@@ -34,7 +34,7 @@ type QueuePayer interface {
 	SubmitQueued(ctx context.Context, call QueueCall) (common.Hash, error)
 }
 
-// queueKind is the kind of a queue payment in the sent log: what an update takes the nonce of.
+// queueKind is the kind of a queue payment in the sent log: what an update takes the nonce of (yields).
 const queueKind = "queue"
 
 func (r *vaultReader) QueueState(ctx context.Context, block uint64) (QueueState, error) {

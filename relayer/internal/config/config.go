@@ -135,7 +135,7 @@ type PolygonCfg struct {
 	// QueueMinUSDC is the smallest queued claim it pays; a smaller one is left to the claim page's button.
 	QueueMinUSDC string `toml:"queue_min_usdc"`
 	// ClaimPayments has the submitter send the claims of the withdrawals this relayer signed, for their users (spec
-	// 7.10); the vault does not refund their gas.
+	// 7.10), advancing their gas.
 	ClaimPayments bool `toml:"claim_payments"`
 }
 
@@ -198,7 +198,7 @@ func defaults() Config {
 		Credits: CreditsCfg{MaxFeeCS: "0.1", Confirmations: minConfirmations, MinBalanceCS: "20", MaxInFlight: 8,
 			SubmitTurn: d(15 * time.Second), ReadCache: true},
 		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "2", QueuePayments: true,
-			QueueMinUSDC: "0.1"},
+			QueueMinUSDC: "0.1", ClaimPayments: true},
 		Relayer: RelayerCfg{
 			CycleInterval:    d(2 * time.Second),
 			FullNodeMinAge:   1000000,

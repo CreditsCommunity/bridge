@@ -852,6 +852,8 @@ func (s *stress) claim(ctx context.Context, leaving []*customer, fact map[string
 			if err != nil {
 				return fmt.Errorf("claim of withdrawal %d: %w", c.burn, err)
 			}
+			// a relayer may have claimed it first: what the vault did is what counts
+			got = strings.TrimPrefix(got, "already-")
 			mu.Lock()
 			defer mu.Unlock()
 			outcomes[got]++

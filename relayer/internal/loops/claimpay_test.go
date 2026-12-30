@@ -298,6 +298,7 @@ func TestClaimPayNothingUnderTheConditions(t *testing.T) {
 			c := newClaimCluster(t)
 			id := c.withdrawal(t, 200*usd, evmUser)
 			cond.on(t, c)
+			c.finalize()
 			c.runFor(t, 3*time.Minute, 10*time.Second)
 			c.pays(t, 0)
 			cond.off(t, c)
@@ -409,9 +410,8 @@ func TestClaimPayEightOnTheWayAtOnce(t *testing.T) {
 	c := newClaimCluster(t)
 	var ids []uint64
 	for range 20 {
-		ids = append(ids, c.withdrawal(t, 20*usd, evmUser, 1, 2))
+		ids = append(ids, c.withdrawal(t, 20*usd, evmUser))
 	}
-	c.signBy(t, 0)
 	a := c.Envs[0]
 	real, sent := a.L.Submitter, 0
 	a.L.Submitter = stubPayer{real, &sent, nil}

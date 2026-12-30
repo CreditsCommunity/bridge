@@ -118,7 +118,7 @@ type Status struct {
 	Queue *QueueStatus
 	// ClaimsWaiting is the withdrawals this relayer has signed and not seen claimed.
 	ClaimsWaiting int
-	Mint  *MintStatus
+	Mint          *MintStatus
 	// Parked is Token's parked balances, nil while they are not read.
 	Parked *ParkedStatus
 	// OpenMints are the deposits Mint holds other data of, that no decision has closed.

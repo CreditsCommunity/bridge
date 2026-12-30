@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
+Status: draft, revision 9.35 (2026-12-30, relayer only: a relayer sends the claim of each withdrawal for its user, §7.10); revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
 state of its contract is the same, §7.10); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
 defaults are 1 donor and a largest share of 100 %, D18); revision 9.31 (2026-12-28, relayer only: no depositor is turned away from the delivery queue, §7.6); revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
 time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
@@ -76,6 +76,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.35 | 2026-12-30 | Relayer only. A withdrawal reaches the user's Polygon address by itself (owner, 2026-12-30): a relayer sends the vault's `claim`, which is open to anyone and pays only `to`, from its submitter account, once the signatures reach the threshold, in turn, so that one relayer advances the gas once (§4, §7.4, §7.10, §9). The claim page stays as the fallback. New setting `claim_payments` (on), alarm `claim-waiting`. No contract or certificate changes |
 | 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth served by a confirmed answer is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
@@ -299,8 +300,10 @@ values of [§11](#11-parameters).
   the deposit and orders it, and Token, the csUSDC ledger, credits the same amount of csUSDC to the user,
   minus a fixed fee, and converts a small part into CS from the sell offers, so the user can pay Credits
   transaction fees.
-- A user burns csUSDC on Credits. The relayers sign the withdrawal for Polygon. The user collects the
-  signatures on a static claim page and claims the USDC from `UsdcVault`, paying the Polygon gas.
+- A user burns csUSDC on Credits, naming a Polygon address. The relayers sign the withdrawal for Polygon and one of
+  them sends the claim to `UsdcVault`, so the USDC reaches that address with nothing more to do; the relayer advances
+  the Polygon gas ([§7.10](#710-certificates-and-relays), the users' claims; revision 9.35). If none does, the user
+  collects the signatures on a static claim page and claims the USDC, paying the Polygon gas.
 - On Credits, holders of CS and csUSDC trade through an order book in the Exchange contract: atomic, no
   arbiter, no capital from the team.
 
@@ -2971,8 +2974,9 @@ deposits.
 - Signer: holds the node wallet key (the node's own) and the Polygon signing key it generated; never the
   Polygon wallet ([§7.8](#78-keys)). The signing key signs vault messages and Credits certificates.
 - Submitter: sends pending signed updates to the vault from a hot Polygon account that the Polygon wallet
-  registered with `setSubmitter`; the gas pool refunds it (D13, F6). It also pays the vault's queued claims,
-  without a refund ([§7.10](#710-certificates-and-relays)). The only POL on the server is in this account.
+  registered with `setSubmitter`; the gas pool refunds it (D13, F6). It also sends the claims of the withdrawals for
+  their users and pays the vault's queued claims, advancing their gas, which is not refunded
+  ([§7.10](#710-certificates-and-relays)). The only POL on the server is in this account.
 - **Certificate pipeline** ([§7.10](#710-certificates-and-relays)): watches the source records of every
   certificate type, signs the facts it can confirm, publishes its signatures, collects the others', submits
   complete certificates and checks that they were applied.
@@ -3038,6 +3042,8 @@ first), so a restart never repeats an action with different data.
    claim signed with the former key and not yet paid is signed again with the present one and published in its place.
    It is the **stored** claim, never another: with a file, or a Custody record, of another hash nothing is signed and
    the relayer alarms. Steps 3 and 4 hold for it as for a first signature.
+6. **The claim is sent for the user** (revision 9.35): from the submitter, once the signatures reach the vault's
+   threshold ([§7.10](#710-certificates-and-relays), the users' claims).
 
 ### 7.5 Watchdog, every cycle
 
@@ -3573,6 +3579,33 @@ submitter accounts, beside the button of the claim page. The gas is the relayer'
   give the number of entries not paid and their sum. `queue_payments = false` switches the payments off; the count and
   the alarm stay.
 
+**The users' claims** (revision 9.35). `claim` is open to anyone and pays only the claim's `to`
+([§6.3](#63-methods)), so a relayer sends it for the user, from its registered submitter account: the USDC of a `kind 0`
+withdrawal reaches the address by itself. No contract changes. `kind 1` claims stay as in
+[§8.10](#810-migration).
+
+- **What is sent.** For each `kind 0` withdrawal this relayer signed and the vault has not claimed: the claim it signed,
+  with the signatures over exactly it of current vault signers, read from their claim files, once they are at least
+  `threshold()`. `claimed(id)` is read again and the call is simulated on the latest state right before it is sent, so
+  an id has one outcome, and a user who claimed by hand costs nobody anything.
+- **The whitelist majority.** A claim the vault would queue for want of it waits at most 2 minutes for more signatures,
+  then is sent anyway; the queue's payments pay it later.
+- **Turns.** As for the queue, with the order moved by the withdrawal's id and counted from the time the claim could be
+  sent: in the ordinary case one relayer advances the gas, once.
+- **Nothing is sent** under the conditions of the queue's payments: the vault paused, the watchdog not passed (§7.5), a
+  signed update waiting, the submitter below `min_submitter_pol`, a gas price above the relayer's highest, or a call the
+  vault would revert (USDC refusing the transfer among them; a claim that would only be queued transfers nothing and is
+  sent). A pause or an update takes the nonce of a claim payment that is not mined. A refused claim is tried after a
+  minute, then at twice the interval, at most once an hour, and holds up no other.
+- **Bounded.** A run reads 16 signed withdrawals from its place in the list and keeps the place in the store; at most 8
+  claims are on their way at once; at most 1,024 withdrawals with enough signatures are kept between runs. Withdrawals
+  signed before the upgrade are in the list.
+- **Cost.** About 250,000 gas for a claim with 3 members and 285,000 with 7, which the relayer advances (relayer
+  README, "Claiming withdrawals for the users").
+- **Alarm** `claim-waiting`: a claim that could be sent has waited more than an hour. `status.json` and `ctl status` give
+  the number of withdrawals signed and not claimed. `claim_payments = false` switches it off; the claim page is the
+  fallback and stays.
+
 ### 7.11 Channel checksums
 
 (Owner decision 2026-12-11; order-independent form, controller ruling of the same day.) Every channel that
@@ -3753,8 +3786,9 @@ operator console, and re-send the certificates a target is missing. No order of 
 1. User calls `burnForEvm(100, 0xBob)` on Token: 0.5 to the fund, 99.5 burnt, burn request `id`.
 2. Relayers certify the request to Custody (`Burn`): record `id`.
 3. Relayers sign `Claim(id, 0, 0xBob, 99500000, 0, 0)` once the record is deep enough, and publish.
-4. The claim page fetches `T` signatures and Bob sends `claim`. Without a whitelist majority among the
-   signatures and above the rolling 1,000 USDC, it is queued for 24 hours, then `executeQueued`. If the
+4. A relayer collects `T` signatures and sends `claim` ([§7.10](#710-certificates-and-relays), the users' claims);
+   Bob does nothing. If no relayer does, the claim page fetches the signatures and Bob sends `claim`. Without a
+   whitelist majority among the signatures and above the rolling 1,000 USDC, it is queued for 24 hours, then `executeQueued`. If the
    rolling daily cap is full it waits in the queue. A single withdrawal never exceeds the daily cap: larger
    amounts are split into several burns.
 
@@ -3966,6 +4000,7 @@ false alarm never locks users out.
 | Fewer than 3 signers on the vault | The vault refuses new deposits (L5); claims continue |
 | One relayer malicious | Cannot reach `T`; false claim signature → proven in Custody in any state and slashed in Bonds by the `FalseClaim` the honest majority relays; wrong mint signature → orphan mark, mint unaffected (H1) |
 | One relayer pausing repeatedly | Once per 7 days; an unfounded pause makes it `Inactive` |
+| No relayer sends a user's claim (none has POL above `min_submitter_pol`, the vault is paused, `claim_payments` off everywhere) | The signatures stay published: the user claims with the claim page, paying the gas; `claim-waiting` after an hour; a claim sent by two relayers at once costs one of them a reverted transaction and pays the user once (revision 9.35) |
 | Nobody submits a signed update to the vault | Every relayer's loop submits it after a random delay and is refunded from the gas pool; a relayer with no POL is visible in the digests; the claim page offers a signer set or an unpause after 1 hour and a pause after 5 minutes ([§4](#4-architecture)); if the pool is empty the update still applies, at the submitter's cost (D13) |
 | Gas pool drained by spam submissions | Only state-changing first submissions are refunded, at most `maxRefundPerTx` each and `maxRefundPerHour` in total, at a capped gas price; signed updates cannot be made up without the threshold (D13) |
 | A relayer server is compromised | The attacker gets the node wallet key, the Polygon signing key and the submitter account. **Can:** act as that relayer (approve, sign, attest, submit digests, vote, pause once), spend the little CS and POL on the server, get the relayer slashed; proofs and the threshold apply as for one malicious relayer. **Cannot** (D15): leave, change `csReturn`, rotate the signing key (all need the Polygon wallet's signature), or take the CS bond or the rewards (credited only to `csReturn`); there is no USDC bond (D18). A successful appeal after a slash returns the bond to `csReturn`. The operator rotates the key or leaves with the Polygon wallet |

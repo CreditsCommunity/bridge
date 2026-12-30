@@ -112,7 +112,9 @@ func (e *Env) ToExchange(ctx context.Context, user Wallet, amount, maxPrice stri
 
 // PageClaim is what the claim page saw of a withdrawal when it sent the claim.
 type PageClaim struct {
-	Outcome    string `json:"outcome"`    // what the vault did: "paid" or "queued"
+	// what the vault did with the claim sent: "paid" or "queued"; "already-paid" or "already-queued" when it had the
+	// withdrawal claimed before, by a relayer
+	Outcome    string `json:"outcome"`
 	Signatures int    `json:"signatures"` // the members' signatures it sent
 	Need       int    `json:"need"`       // the vault's threshold
 	Answered   int    `json:"answered"`   // the relayers whose files it read
@@ -148,6 +150,15 @@ func (e *Env) pageClaim(ctx context.Context, root string, id uint64, from Polygo
 	}
 	if err := json.Unmarshal(out, &r); err != nil {
 		return r, fmt.Errorf("claimpage.mjs printed %q: %w", out, err)
+	}
+	if r.Outcome == "claimed" {
+		_, _, queued, err := e.QueuedInVault(ctx, id)
+		if err != nil {
+			return r, err
+		}
+		if r.Outcome = "already-paid"; queued {
+			r.Outcome = "already-queued"
+		}
 	}
 	return r, nil
 }

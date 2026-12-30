@@ -90,6 +90,7 @@ const (
 	genesisEvery       = time.Minute
 	// queueEvery is well below a queue payment's turn of 30 s.
 	queueEvery        = 10 * time.Second
+	claimPayEvery     = 5 * time.Second
 	flagsEvery        = 5 * time.Minute
 	proverEvery       = time.Minute
 	bondClearEvery    = time.Minute
@@ -622,6 +623,10 @@ func (r *Relayer) wire() {
 	// after the submitter step, which says whether an update waits; it pays only while the watchdog passes, and counts
 	// the queue all the same
 	plain("QueuePay", loops.QueuePayStep).every = queueEvery
+	// the claims of the signed withdrawals, for their users: it may wait for peers, which the lane does not
+	claims := plain("ClaimPay", loops.ClaimPayStep)
+	claims.every = claimPayEvery
+	aside(claims)
 	prover := plain("Prover", loops.ProverStep)
 	prover.every, prover.group = proverEvery, "claims"
 	plain("SlashUnbound", loops.SlashUnboundStep).every = slashUnboundEvery
@@ -1329,6 +1334,11 @@ func (r *Relayer) publishStatus(v guarded, wait bool) {
 		r.log.Warn("status.json: the vault queue", "error", err)
 	} else if n > 0 {
 		s.QueueWaiting, s.QueueUSDC = n, loops.USDC(sum)
+	}
+	if n, err := loops.ClaimsWaiting(r.d.Store); err != nil {
+		r.log.Warn("status.json: the withdrawals not claimed", "error", err)
+	} else {
+		s.ClaimsWaiting = n
 	}
 	if r.firstWave {
 		s.Phase = phaseFirstWave

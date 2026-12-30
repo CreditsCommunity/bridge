@@ -30,7 +30,8 @@ import (
 
 // moneyLane are the steps of the money lane; every step not named here is the slow loop's.
 var moneyLane = []string{"Deposit", "MintOrder", "ReportMint", "Burns", "Debits", "Credits", "Withdrawal",
-	"Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Deliver", "QueuePay"}
+	"Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Deliver", "QueuePay",
+	"ClaimPay"}
 
 const (
 	// guardInterval is the pause between two runs of the guard while something is open.
@@ -169,7 +170,7 @@ func (r *Relayer) runSteps(ctx context.Context, l *loop) {
 			r.log.Warn("the cycle's budget is spent; the next one starts here", "step", t.name)
 			return
 		}
-		if l == r.whole && (t.signs || t.name == "QueuePay") {
+		if l == r.whole && (t.signs || t.name == "QueuePay" || t.name == "ClaimPay") {
 			r.renew(ctx)
 		}
 		r.freshHead(ctx, l)

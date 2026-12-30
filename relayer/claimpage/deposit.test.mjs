@@ -16,8 +16,8 @@ const js = read('./deposit.js');
 const html = read('./deposit.html');
 const page = await import(url(js));
 const {
-  readDepositConfig, parseAmount, parsePrice, parseCreditsAddress, estimate, loadDeposit, sendDeposit, VAULT_ABI,
-  USDC_ABI,
+  readDepositConfig, parseAmount, parsePrice, parseCreditsAddress, estimate, quoteRows, loadDeposit, sendDeposit,
+  VAULT_ABI, USDC_ABI,
 } = page;
 
 // --- keys
@@ -302,6 +302,21 @@ test('the estimate follows the rounding of MintParams.split', () => {
     assert.deepEqual(estimate(a), { bridge, swap, conversion, csusdc }, String(a));
     assert.equal(bridge + swap + conversion + csusdc, a);
   }
+});
+
+test('the quote says in few words what a deposit costs and gives', () => {
+  const said = (amount) => Object.fromEntries(quoteRows(amount));
+  assert.deepEqual(said(100_000_000n), {
+    'You receive': 'about 97.51 csUSDC',
+    'And, for fees on Credits': 'CS worth about 1.99 csUSDC',
+    'Fees': 'about 0.5 USDC, up to 0.1 POL and the Polygon gas',
+  });
+  assert.equal(said(5_000_000n)['You receive'], 'about 4.85 csUSDC');
+  assert.equal(said(5_000_000n)['And, for fees on Credits'], 'CS worth about 0.1 csUSDC');
+  assert.equal(said(20_000_000n)['You receive'], 'about 18.9 csUSDC');
+  assert.equal(said(1_000_000_000n)['Fees'], 'about 5.02 USDC, up to 0.1 POL and the Polygon gas');
+  // the smallest amounts are never shown as nothing, nor as more than they are
+  assert.equal(said(60_000n)['And, for fees on Credits'], 'CS worth less than 0.01 csUSDC');
 });
 
 test('the standard fees are those of the contracts’ sources', () => {
@@ -823,6 +838,8 @@ test('the page warns and explains', () => {
   assert.match(text, /catches most typing errors, not all/);
   assert.doesNotMatch(text, /about half/);
   assert.match(text, /<details>/);
+  assert.doesNotMatch(text.split('<form')[0], /%|csUSDC from|swap fee/, 'the costs are figures beside the amount');
+  assert.match(text, /members can vote other fees/);
   assert.doesNotMatch(text, /<details[^>]*\sopen/);
   assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));
   assert.ok(html.includes('0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276'));
@@ -872,8 +889,8 @@ async function boot({ w = world(), metas = meta, framed = false, wallet = true }
     return e;
   };
   const ids = Object.fromEntries(['about', 'form', 'amount', 'address', 'price', 'review', 'status', 'switch', 'result',
-    'details', 'mine', 'send', 'sent'].map((i) => [i, node(i)]));
-  for (const id of ['switch', 'result']) ids[id].hidden = true;
+    'details', 'more', 'quote', 'costs', 'mine', 'send', 'sent'].map((i) => [i, node(i)]));
+  for (const id of ['switch', 'result', 'quote']) ids[id].hidden = true;
   for (const id of ['send', 'review']) ids[id].disabled = true;
   const on = {};
   const asked = [];
@@ -910,7 +927,7 @@ async function boot({ w = world(), metas = meta, framed = false, wallet = true }
     ids.mine.listeners.change();
   };
   const all = (e) => [e, ...e.children.flatMap(all)];
-  const shown = () => all(ids.details).map((e) => e.textContent).join(' | ');
+  const shown = (id = 'details') => all(ids[id]).map((e) => e.textContent).join(' | ');
   return { ids, on, asked, w, review, tick, shown };
 }
 
@@ -929,10 +946,13 @@ test('the review shows the facts; the button waits for the checkbox; one press s
   assert.equal(p.ids.review.disabled, false);
   await p.review('100', ` ${USER} `);
   assert.equal(p.ids.result.hidden, false);
-  for (const fact of [USER, ethers.getAddress(VAULT), ethers.getAddress(TOKEN), '100 USDC', '0.1 POL', '1000 USDC',
-    '10 POL', '80002', 'about 0.5 csUSDC', 'about 97.51 csUSDC', 'no limit']) {
+  for (const fact of [USER, FROM, '100 USDC', 'about 0.5 USDC, 0.1 POL', 'about 97.51 csUSDC', '1.99 csUSDC']) {
     assert.ok(p.shown().includes(fact), `${fact} in ${p.shown()}`);
   }
+  for (const fact of [ethers.getAddress(VAULT), ethers.getAddress(TOKEN), '1000 USDC', '10 POL', '80002']) {
+    assert.ok(p.shown('more').includes(fact), `${fact} in ${p.shown('more')}`);
+  }
+  assert.doesNotMatch(p.shown(), /Highest price/, 'only when one is set');
   assert.equal(p.ids.send.disabled, true);
   p.tick();
   assert.equal(p.ids.send.disabled, false);
@@ -948,6 +968,40 @@ test('the review shows the facts; the button waits for the checkbox; one press s
   p.ids.mine.listeners.change();
   await p.ids.send.listeners.click();
   assert.equal(p.w.sent.length, 2, 'only a new review can send again');
+});
+
+test('the costs follow the amount as it is typed, and ask the wallet nothing', async () => {
+  const p = await boot();
+  const before = p.w.calls.length;
+  const type = (text) => {
+    p.ids.amount.value = text;
+    p.ids.amount.listeners.input();
+  };
+  assert.equal(p.ids.quote.hidden, true);
+  type('100');
+  assert.equal(p.ids.quote.hidden, false);
+  assert.match(p.shown('costs'), /about 97\.51 csUSDC/);
+  type('1000');
+  assert.match(p.shown('costs'), /about 975\.1 csUSDC/);
+  assert.doesNotMatch(p.shown('costs'), /97\.51/);
+  for (const none of ['', '0', '1,5', 'abc', '-3']) {
+    type('100');
+    type(none);
+    assert.equal(p.ids.quote.hidden, true, none);
+    assert.equal(p.ids.status.textContent, '', 'no error while typing');
+  }
+  assert.equal(p.w.calls.length, before);
+  // the review says it all: the quote is not said twice, and is back when the review goes
+  await p.review('100');
+  assert.equal(p.ids.quote.hidden, true);
+  p.ids.address.listeners.input();
+  assert.equal(p.ids.quote.hidden, false);
+});
+
+test('a highest price is in the review when one is set', async () => {
+  const p = await boot();
+  await p.review('100', USER, '0.03');
+  assert.match(p.shown(), /Highest price per CS \| 0\.03 csUSDC/);
 });
 
 test('without the tick nothing is sent', async () => {

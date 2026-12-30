@@ -305,18 +305,18 @@ test('the estimate follows the rounding of MintParams.split', () => {
 });
 
 test('the quote says in few words what a deposit costs and gives', () => {
-  const said = (amount) => Object.fromEntries(quoteRows(amount));
+  const said = (amount) => Object.fromEntries(quoteRows(amount).map(([name, ...lines]) => [name, lines]));
   assert.deepEqual(said(100_000_000n), {
-    'You receive': 'about 97.51 csUSDC',
-    'And, for fees on Credits': 'CS worth about 1.99 csUSDC',
-    'Fees': 'about 0.5 USDC, up to 0.1 POL and the Polygon gas',
+    'You receive on Credits': ['about 97.51 csUSDC', '+ CS worth about 1.99 USDC', '= about 99.5 USDC in all'],
+    'It costs you': ['about 0.5 USDC, up to 0.1 POL and the Polygon gas'],
   });
-  assert.equal(said(5_000_000n)['You receive'], 'about 4.85 csUSDC');
-  assert.equal(said(5_000_000n)['And, for fees on Credits'], 'CS worth about 0.1 csUSDC');
-  assert.equal(said(20_000_000n)['You receive'], 'about 18.9 csUSDC');
-  assert.equal(said(1_000_000_000n)['Fees'], 'about 5.02 USDC, up to 0.1 POL and the Polygon gas');
+  assert.deepEqual(said(5_000_000n)['You receive on Credits'],
+    ['about 4.85 csUSDC', '+ CS worth about 0.1 USDC', '= about 4.95 USDC in all']);
+  assert.deepEqual(said(20_000_000n)['You receive on Credits'],
+    ['about 18.9 csUSDC', '+ CS worth about 1 USDC', '= about 19.9 USDC in all']);
+  assert.deepEqual(said(1_000_000_000n)['It costs you'], ['about 5.02 USDC, up to 0.1 POL and the Polygon gas']);
   // the smallest amounts are never shown as nothing, nor as more than they are
-  assert.equal(said(60_000n)['And, for fees on Credits'], 'CS worth less than 0.01 csUSDC');
+  assert.equal(said(60_000n)['You receive on Credits'][1], '+ CS worth less than 0.01 USDC');
 });
 
 test('the standard fees are those of the contracts’ sources', () => {
@@ -840,6 +840,7 @@ test('the page warns and explains', () => {
   assert.match(text, /<details>/);
   assert.doesNotMatch(text.split('<h1>')[1].split('<form')[0], /%|csUSDC from|swap fee/, 'the costs are figures beside the amount');
   assert.match(text, /members can vote other fees/);
+  assert.match(text, /csUSDC is USDC on Credits: 1 csUSDC stands for 1 USDC/);
   assert.doesNotMatch(text, /<details[^>]*\sopen/);
   assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));
   assert.ok(html.includes('0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276'));
@@ -946,7 +947,8 @@ test('the review shows the facts; the button waits for the checkbox; one press s
   assert.equal(p.ids.review.disabled, false);
   await p.review('100', ` ${USER} `);
   assert.equal(p.ids.result.hidden, false);
-  for (const fact of [USER, FROM, '100 USDC', 'about 0.5 USDC, 0.1 POL', 'about 97.51 csUSDC', '1.99 csUSDC']) {
+  for (const fact of [USER, FROM, '100 USDC', 'about 0.5 USDC, 0.1 POL', 'about 97.51 csUSDC', '1.99 USDC',
+    'about 99.5 USDC in all']) {
     assert.ok(p.shown().includes(fact), `${fact} in ${p.shown()}`);
   }
   for (const fact of [ethers.getAddress(VAULT), ethers.getAddress(TOKEN), '1000 USDC', '10 POL', '80002']) {

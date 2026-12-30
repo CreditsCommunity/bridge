@@ -337,6 +337,79 @@ contract WithdrawalRefundTest is VaultTestBase {
         assertEq(usdc.balanceOf(erin), 380 * USDC);
     }
 
+    // ------------------------------------------------------------ the calldata a withdrawal is credited
+
+    /// @dev The refund `from` gets for `data` at 1 gwei, where no limit binds, with the state put back after it.
+    function _refundThenRevert(bytes memory data) internal returns (uint256 refund) {
+        uint256 snap = vm.snapshotState();
+        refund = _refundOf(sub, data);
+        vm.revertToState(snap);
+    }
+
+    /// @dev Equal up to 1,000 gas of accounting noise at 1 gwei: the junk below is worth 800,000 gas.
+    function _assertNoMore(bytes memory junk, bytes memory clean) internal {
+        uint256 withJunk = _refundThenRevert(junk);
+        uint256 without = _refundThenRevert(clean);
+        assertGt(without, 0);
+        assertLe(withJunk, without + 1_000 gwei);
+    }
+
+    function test_Credit_claimWithAJunkTail() public {
+        _start();
+        vm.txGasPrice(1 gwei);
+        bytes memory data = _claimData(_next(erin, 5 * USDC));
+        assertEq(data.length, 260 + 160 * 4, "the canonical size of a claim");
+        _assertNoMore(bytes.concat(data, new bytes(50_000)), data);
+    }
+
+    function test_Credit_claimWithJunkBetweenTheSignatures() public {
+        _start();
+        vm.txGasPrice(1 gwei);
+        Claim memory c = _next(erin, 5 * USDC);
+        bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
+        // the same arguments, with each signature 12,512 bytes after the one before it
+        bytes memory offsets;
+        bytes memory elements;
+        for (uint256 i = 0; i < 4; i++) {
+            offsets = bytes.concat(offsets, abi.encode(4 * 32 + elements.length));
+            elements = bytes.concat(elements, abi.encode(uint256(65)), sigs[i], new bytes(31 + 12_384));
+        }
+        bytes memory spread = bytes.concat(
+            abi.encodePacked(vault.claim.selector, abi.encode(c), abi.encode(uint256(7 * 32), uint256(4))),
+            offsets,
+            elements
+        );
+        _assertNoMore(spread, abi.encodeCall(vault.claim, (c, sigs)));
+    }
+
+    function test_Credit_queueCallsWithAJunkTail() public {
+        _start();
+        _queueClaims(2, 5 * USDC);
+        vm.txGasPrice(1 gwei);
+        bytes memory walk = abi.encodeCall(vault.executeQueued, (1));
+        _assertNoMore(bytes.concat(walk, new bytes(50_000)), walk);
+        bytes memory from = abi.encodeCall(vault.executeQueuedFrom, (1, 1));
+        _assertNoMore(bytes.concat(from, new bytes(50_000)), from);
+    }
+
+    function test_Credit_overLongSignatureBytesAreRefused() public {
+        _start();
+        Claim memory c = _next(erin, 5 * USDC);
+        bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
+        sigs[2] = bytes.concat(sigs[2], new bytes(1_000));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.BadSignature.selector, 2));
+        vault.claim(c, sigs);
+    }
+
+    /// @dev Signed updates keep their rule: every byte of the calldata is credited.
+    function test_Credit_signedUpdateStillCountsAllItsCalldata() public {
+        _start();
+        vm.txGasPrice(1 gwei);
+        bytes memory data = _pauseData(2);
+        uint256 junk = _refundThenRevert(bytes.concat(data, new bytes(1_000)));
+        assertGt(junk, _refundThenRevert(data) + 15_000 gwei);
+    }
+
     // ------------------------------------------------------------ receivers, re-entry, migration, pause
 
     function test_Claim_receiverRefusingOrBurningChangesNothingForTheUser() public {

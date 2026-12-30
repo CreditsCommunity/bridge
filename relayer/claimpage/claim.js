@@ -386,7 +386,7 @@ async function read(request, config, name, ...args) {
 async function checkVault(request, config) {
   const chain = BigInt(await request({ method: 'eth_chainId' }));
   if (chain !== config.chainId) {
-    throw new Error(`Wrong network: your wallet is on chain ${chain}. Switch it to chain ${config.chainId}.`);
+    throw new Error(`Wrong network: your wallet is on ${networkName(chain)}. Switch it to ${networkName(config.chainId)}.`);
   }
   let separator;
   try {
@@ -732,7 +732,9 @@ export async function sendUpdate({ config, update, request }) {
 
 // --- the page
 
-const NETWORKS = { 137: 'Polygon PoS', 80002: 'Polygon Amoy (test network)' };
+const NETWORKS = { 1: 'Ethereum', 137: 'Polygon PoS', 31337: 'Private test network',
+  80002: 'Polygon Amoy (test network)' };
+const networkName = (id) => NETWORKS[id] ?? `chain ${id}`;
 const EXPLORERS = { 137: 'https://polygonscan.com', 80002: 'https://amoy.polygonscan.com' };
 
 function boot() {

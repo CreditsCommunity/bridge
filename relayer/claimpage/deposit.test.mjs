@@ -435,7 +435,7 @@ test('the review holds what the person checks', async () => {
 });
 
 test('the wrong network and a vault that is not the bridge’s are refused', async () => {
-  await refused({ chain: 1n }, /wallet is on chain 1\. Switch it to chain 80002/);
+  await refused({ chain: 1n }, /wallet is on Ethereum\. Switch it to Polygon Amoy \(test network\)\./);
   await assert.rejects(load(world({ chain: 1n })), { wrongNetwork: true });
   await refused({ separator: separator(137n) }, /not.*confirm|could not confirm/i);
   await refused({ revert: { at: 'domainSeparator' } }, /could not confirm/i);
@@ -1228,7 +1228,7 @@ test('a network switched under a send: the send says so and the page is ready fo
 
 test('the wrong network is named and switching offered, no network added', async () => {
   const p = await boot({ w: world({ chain: 1n }) });
-  assert.match(p.ids.status.textContent, /wallet is on chain 1\. Switch it to chain 80002/);
+  assert.match(p.ids.status.textContent, /wallet is on Ethereum\. Switch it to Polygon Amoy \(test network\)\./);
   assert.equal(p.ids.switch.hidden, false);
   await p.ids.switch.listeners.click();
   assert.deepEqual(p.asked, [{ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x13882' }] }]);

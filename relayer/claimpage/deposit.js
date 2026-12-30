@@ -259,7 +259,7 @@ async function read(request, to, iface, name, ...args) {
 }
 
 const wrongNetwork = (chain, config) => Object.assign(
-  new Error(`Wrong network: your wallet is on chain ${chain}. Switch it to chain ${config.chainId}.`),
+  new Error(`Wrong network: your wallet is on ${networkName(chain)}. Switch it to ${networkName(config.chainId)}.`),
   { wrongNetwork: true });
 
 async function checkVault(request, config) {
@@ -540,7 +540,9 @@ export function outcomeText({ status, hash, id }) {
 
 // --- the page
 
-const NETWORKS = { 137: 'Polygon PoS', 80002: 'Polygon Amoy (test network)' };
+const NETWORKS = { 1: 'Ethereum', 137: 'Polygon PoS', 31337: 'Private test network',
+  80002: 'Polygon Amoy (test network)' };
+const networkName = (id) => NETWORKS[id] ?? `chain ${id}`;
 const EXPLORERS = { 137: 'https://polygonscan.com', 80002: 'https://amoy.polygonscan.com' };
 
 /** What the person checks in the review, as [name, line, ...]. */
@@ -662,8 +664,8 @@ function boot() {
     try {
       await request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x' + config.chainId.toString(16) }] });
     } catch (err) {
-      say(err?.code === 4902 ? `Your wallet does not know chain ${config.chainId}: add it in your wallet, then switch `
-        + 'to it.' : 'The wallet did not switch the network: switch it there.', true);
+      say(err?.code === 4902 ? `Your wallet does not know this network (chain id ${config.chainId}): add it there, then `
+        + 'switch to it.' : 'The wallet did not switch the network: switch it there.', true);
     }
   });
 

@@ -602,50 +602,65 @@ const utc = (seconds) => new Date(Number(seconds) * 1000).toUTCString();
 /** What the page says of a claimed withdrawal, from its loadQueued result. */
 export function queuedText(q) {
   if (!q.found) {
-    return q.complete
-      ? 'This withdrawal has been claimed and paid: it is not in the vault’s queue.'
-      : `This withdrawal has been claimed. It is not among the newest ${q.scanned} entries of the vault’s queue: it `
-        + 'was paid at once, or it is queued further back. If your claim was queued, enter its queue index (the '
-        + 'ClaimQueued event of your claim transaction shows it) and look it up again.';
+    return q.complete ? 'This withdrawal has been paid.'
+      : 'This withdrawal has been claimed, and most likely paid. If it is still waiting, enter its place in the queue '
+        + '(the ClaimQueued event of your claim transaction shows it).';
   }
-  const where = `It is entry ${q.index} of the vault’s queue. `;
-  const nobody = 'The vault pays a queued claim only when somebody asks it to: ';
+  const collect = 'press “Collect my USDC”';
   switch (q.state) {
     case 'paid':
-      return `This withdrawal has been paid. ${where}`;
+      return 'This withdrawal has been paid.';
     case 'waiting':
-      return `This claim is queued and not paid yet. ${where}It can be paid from ${utc(q.unlockTime)}. ${nobody}`
-        + 'come back then and press “Pay my queued claim”.';
+      return `Not paid yet: it has to wait until ${utc(q.unlockTime)}. Then the relayers usually pay it; you can also `
+        + `come back and ${collect}.`;
     case 'payable':
-      return `This claim is queued and can be paid now. ${where}${nobody}press “Pay my queued claim” (you pay the gas).`;
+      return `The wait is over: ${collect} (you pay the gas), or let the relayers do it.`;
     case 'limit':
-      return `This claim is queued and not paid yet. ${where}Its wait is over, but the vault’s daily limit holds it `
-        + 'back now: the limit counts the last 24 hours of all withdrawals, and an older queued claim comes first. '
-        + `${nobody}look it up again in a few hours and press “Pay my queued claim” once it is offered.`;
+      return 'Not paid yet: the vault has reached its limit for the last 24 hours. The relayers usually pay it as soon '
+        + 'as there is room; you can also look here again in a few hours.';
     case 'aside':
-      return `The payout of this queued claim failed and the vault set it aside. ${where}`
-        + (q.retry ? 'It would be paid now: press “Pay my queued claim”.'
-          : 'It would fail again now (the USDC token refuses the recipient or the transfer, or the daily limit is '
-            + 'reached). It stays yours: look it up again later.');
+      return q.retry ? `The payment failed, but it would work now: ${collect}.`
+        : 'The payment failed and would fail again now (USDC refuses the address or the transfer, or the vault has '
+          + 'reached its daily limit). It stays yours: look here again later.';
     default:
-      return `This claim is queued and not paid yet. ${where}${q.why}`;
+      return `Not paid yet. ${q.why}`;
   }
 }
+
+const usdcOf = (amount) => `${lib().formatUnits(amount, 6).replace(/\.0$/, '')} USDC`;
+
+/** What a person gets from a queued claim, as [name, line, ...]. */
+export const queuedRows = (q) => [['You receive on Polygon', usdcOf(q.amount)], ['At this address', q.to]];
+
+/** What a person gets from a loadClaim result with its claim, as [name, line, ...]. */
+export function claimRows({ claim: c }) {
+  if (c.kind !== 1) {
+    return [['You receive on Polygon', usdcOf(c.amount)], ['At this address', c.to], ['It costs you', 'the Polygon gas']];
+  }
+  return [['Moved to the new vault', usdcOf(c.amount), c.to], ['For your Credits wallet (hex)', c.creditsTo],
+    ['If the new vault does not take it, paid to', c.fallbackTo], ['It costs you', 'the Polygon gas']];
+}
+
+/** The technical details of a loadClaim result, as [name, value]. */
+export const claimDetails = (got) => [['Withdrawal number', String(got.id)], ['USDC contract', got.token],
+  ['Signatures', `${got.have} of the ${got.need} needed`]];
+
+/** What the page says of a withdrawal without the signatures it needs. */
+export const waitingText = (got) => (got.answered === 0
+  ? 'No relayer has this withdrawal yet: check the number, or try again in a few minutes.'
+  : `Not ready yet: ${got.have} of ${got.need} signatures. Try again in a few minutes.`);
 
 /** Whether the page offers to pay the queued claim of q now. */
 export const payable = (q) => Boolean(q?.found) && (q.state === 'payable' || (q.state === 'aside' && q.retry));
 
 /** What the page says of a claim that is ready to send; signers is how many the vault has. */
 export function readyText(got, signers) {
-  const found = `${got.answered} of ${got.total} relayers answered.`;
-  if (got.outcome !== 'queued') return `Ready. The vault will pay this claim at once. ${found}`;
+  if (got.outcome !== 'queued') return 'Ready. Press “Claim” and you are paid at once.';
   const more = got.have < signers
-    ? ` ${got.have} of ${signers} relayers have signed: with more signatures the vault may pay at once. Look it up `
-      + 'again in a few minutes, or claim now and wait.'
+    ? ` ${got.have} of ${signers} relayers have signed: in a few minutes, with more signatures, it may be paid at once.`
     : '';
-  return 'Ready, but the vault will queue this claim (a large amount, or the daily limit), not pay it at once. A '
-    + 'queued claim is not paid by itself: after you claim, look the withdrawal up here again and press “Pay my '
-    + `queued claim” when it is offered. ${found}${more}`;
+  return 'Ready, but this withdrawal has to wait (it is large, or the vault has reached its daily limit). Press “Claim” '
+    + `now: when the wait is over the relayers usually pay it, and you can also collect it here.${more}`;
 }
 
 /** Sends the claim of a loadClaim result: the very claim and signatures that were shown. */
@@ -718,6 +733,7 @@ export async function sendUpdate({ config, update, request }) {
 // --- the page
 
 const NETWORKS = { 137: 'Polygon PoS', 80002: 'Polygon Amoy (test network)' };
+const EXPLORERS = { 137: 'https://polygonscan.com', 80002: 'https://amoy.polygonscan.com' };
 
 function boot() {
   const $ = (id) => document.getElementById(id);
@@ -730,7 +746,8 @@ function boot() {
     e.textContent = text;
     return e;
   };
-  const rows = (list, pairs) => list.replaceChildren(...pairs.flatMap(([k, v]) => [el('dt', k), el('dd', v)]));
+  const rows = (list, pairs) => list.replaceChildren(
+    ...pairs.flatMap(([k, ...lines]) => [el('dt', k), ...lines.map((line) => el('dd', line))]));
 
   if (window.top !== window.self) return say('This page must not be shown inside another page.', true);
   let config;
@@ -740,7 +757,14 @@ function boot() {
     return say(err.message, true);
   }
   const network = `${NETWORKS[config.chainId] ?? 'chain'} (chain id ${config.chainId})`;
-  rows($('about'), [['Network', network], ['Vault', config.vault]]);
+  // the vault's contract, for whoever wants to look at it; a private network has no explorer
+  const explorer = EXPLORERS[config.chainId];
+  const contract = el(explorer ? 'a' : 'span', config.vault);
+  if (explorer) {
+    Object.assign(contract, { href: `${explorer}/address/${config.vault}`, target: '_blank', rel: 'noopener noreferrer' });
+  }
+  rows($('about'), [['Network', network], ['Vault contract', '']]);
+  $('about').lastElementChild.append(contract);
   if (!window.ethereum) {
     return say('No wallet found. Open this page in a browser with a Polygon wallet, or in your wallet’s browser.', true);
   }
@@ -762,32 +786,19 @@ function boot() {
 
   const show = (got, q = null) => {
     const c = got.claim;
-    const pairs = [['Withdrawal id', String(got.id)]];
-    if (q?.found) {
-      pairs.push(['Queue index', String(q.index)], ['Queued amount', `${lib().formatUnits(q.amount, 6)} USDC`],
-        ['Queued for', q.to]);
-      if (q.state === 'waiting') pairs.push(['Payable from', new Date(Number(q.unlockTime) * 1000).toUTCString()]);
-    }
-    if (c) {
-      pairs.push(['Amount', `${lib().formatUnits(c.amount, 6)} USDC`], ['Recipient', c.to], ['Network', network],
-        ['Token', got.token], ['Signatures', `${got.have} from current vault signers (${got.need} required)`]);
-      if (c.kind === 1) {
-        pairs.push(['Type', 'Migration: paid to the new vault (the recipient above) for your Credits wallet; to the fallback address if the new vault does not take it'],
-          ['Credits wallet (hex)', c.creditsTo], ['Fallback address', c.fallbackTo]);
-      }
-    }
-    rows($('details'), pairs);
+    rows($('details'), q?.found ? queuedRows(q) : c ? claimRows(got) : []);
+    rows($('more'), [...(c ? claimDetails(got) : [['Withdrawal number', String(got.id)]]),
+      ...(q?.found ? [['Place in the queue', String(q.index)]] : [])]);
     $('result').hidden = !c && !q?.found; // no record without the signatures, or the vault's own entry
     $('send').hidden = got.status !== 'ready' || Boolean(got.refused);
     $('send').disabled = $('send').hidden;
     $('pay').hidden = !payable(q);
     $('pay').disabled = $('pay').hidden;
     $('index-row').hidden = !(q && !q.found && !q.complete);
-    const found = `${got.answered} of ${got.total} relayers answered.`;
     if (got.status === 'claimed') {
-      say(q ? queuedText(q) : 'This withdrawal has been claimed. The vault’s queue could not be read: try again.');
+      say(q ? queuedText(q) : 'This withdrawal has been claimed. Whether it was paid could not be read: try again.');
     } else if (got.status === 'waiting') {
-      say(`Not ready: ${got.have} of ${got.need} signatures so far. ${found} Try again later.`);
+      say(waitingText(got));
     } else if (got.status === 'held') {
       say(got.migrationTime > 0n
         ? `This is a migration claim. It can be sent from ${new Date(Number(got.migrationTime) * 1000).toUTCString()}.`
@@ -823,7 +834,7 @@ function boot() {
     try {
       id = decimal($('id').value.trim(), MAX_U64);
     } catch {
-      return say('Enter the withdrawal id: a whole number.', true);
+      return say('Enter the number of the withdrawal: a whole number.', true);
     }
     say('Looking the withdrawal up…');
     try {
@@ -858,7 +869,7 @@ function boot() {
       if (mine !== turn) return;
       if (index === null) {
         say(`Sent. Transaction ${hash}. Your wallet shows when it is confirmed; look the withdrawal up again to see `
-          + 'whether the vault paid it or queued it.');
+          + 'whether it was paid or has to wait.');
         return;
       }
       $('index').value = String(index);

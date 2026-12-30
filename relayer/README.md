@@ -832,9 +832,9 @@ hours), or that does not fit the rolling daily limit, and pays it only when some
 `executeQueuedFrom`. The relayers do so by themselves ("Paying the vault's queue" below), and the page keeps its
 button for who does not want to wait and for what they leave. So the page says before the claim that it will be queued (and, when not all
 relayers have signed yet, that more signatures may avoid it), reads the queue index from the claim's transaction,
-and for a claimed withdrawal shows its entry: index, amount, recipient and state (payable from a time, payable now,
-held back by the daily limit, set aside after a failed payout, paid). When the vault would pay it, the button "Pay
-my queued claim" sends `executeQueuedFrom(index, 1)` from the user's wallet (about 180,000 gas, not refunded),
+and for a claimed withdrawal shows its entry: amount, recipient, state and, under "Technical details", index (payable from a time, payable now,
+held back by the daily limit, set aside after a failed payout, paid). When the vault would pay it, the button "Collect
+my USDC" sends `executeQueuedFrom(index, 1)` from the user's wallet (about 180,000 gas, not refunded),
 after a simulation from that account that pays exactly this entry. To find the entry the page reads at most the
 newest 256 entries of the queue; for an older one it asks for the index, which the `ClaimQueued` event of the claim
 transaction shows. It keeps nothing in the browser.

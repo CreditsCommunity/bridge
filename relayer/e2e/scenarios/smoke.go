@@ -55,44 +55,18 @@ func smoke(e *harness.Env) []Scenario {
 		{"ctl", func(ctx context.Context) (string, error) { return operator(ctx, e) }},
 		{"deposit-and-conversion", func(ctx context.Context) (string, error) {
 			// The seller's CS is what the conversion buys. The user starts with none, as a newcomer: the relayers deliver
-			// what the conversion bought (deliverCs, only for a wallet with less than 0.1 CS), and it pays the fee of the burn.
+			// what the conversion bought (deliverCs), and it pays the fee of the burn.
 			if err := e.Credits.Transfer(ctx, e.Master, seller.Public(), 600*cs); err != nil {
 				return "", err
 			}
 			if err := e.Ask(ctx, seller, 500*cs, harness.ConservativePrice); err != nil {
 				return "", err
 			}
-			before, err := e.Credits.Node.Balance(ctx, user.Public())
-			if err != nil {
-				return "", err
-			}
-			id, err := e.DepositUSDC(ctx, polygon, deposit, user.Public(), 30_000)
-			if err != nil {
-				return "", err
-			}
-			if err := e.WaitMinted(ctx, id); err != nil {
-				return "", err
-			}
-			err = e.Wait(ctx, 5*time.Minute, "the mint order to credit the user", func() (bool, error) {
-				b, err := e.Ten.Token.BalanceOf(ctx, user.Public())
-				if err == nil && b != 0 && b != credited {
-					return false, fmt.Errorf("the user holds %s csUSDC, want %s", b, credited)
-				}
-				return b == credited, err
-			})
-			if err != nil {
-				return "", err
-			}
-			var after units.CS
-			err = e.Wait(ctx, 8*time.Minute, "the CS of the conversion to reach the user", func() (bool, error) {
-				after, err = e.Credits.Node.Balance(ctx, user.Public())
-				return after > before, err
-			})
-			if err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("deposit %d minted; %s csUSDC credited; %s CS bought by the conversion and delivered", id,
-				credited, after-before), nil
+			return depositDelivered(ctx, e, polygon, user)
+		}},
+		{"deposit-to-a-wallet-with-cs", func(ctx context.Context) (string, error) {
+			// the user holds CS now: what the second conversion buys is delivered all the same
+			return depositDelivered(ctx, e, polygon, user)
 		}},
 		{"withdrawal", func(ctx context.Context) (string, error) {
 			id, err := e.BurnForEvm(ctx, user, burnAmount, recipient.Address)
@@ -121,6 +95,58 @@ func smoke(e *harness.Env) []Scenario {
 		{"history", func(ctx context.Context) (string, error) { return history(ctx, e) }},
 		{"relayers", func(ctx context.Context) (string, error) { return relayersWell(ctx, e) }},
 	}
+}
+
+// depositDelivered deposits for user and waits until the csUSDC are credited and the CS of the conversion are in its
+// wallet, with nothing left to collect.
+func depositDelivered(ctx context.Context, e *harness.Env, polygon harness.PolygonUser,
+	user harness.Wallet) (string, error) {
+	held, err := e.Ten.Token.BalanceOf(ctx, user.Public())
+	if err != nil {
+		return "", err
+	}
+	before, err := e.Credits.Node.Balance(ctx, user.Public())
+	if err != nil {
+		return "", err
+	}
+	id, err := e.DepositUSDC(ctx, polygon, deposit, user.Public(), 30_000)
+	if err != nil {
+		return "", err
+	}
+	if err := e.WaitMinted(ctx, id); err != nil {
+		return "", err
+	}
+	want := held + credited
+	err = e.Wait(ctx, 5*time.Minute, "the mint order to credit the user", func() (bool, error) {
+		b, err := e.Ten.Token.BalanceOf(ctx, user.Public())
+		if err == nil && b != held && b != want {
+			return false, fmt.Errorf("the user holds %s csUSDC, want %s", b, want)
+		}
+		return b == want, err
+	})
+	if err != nil {
+		return "", err
+	}
+	var bought units.CS
+	err = e.Wait(ctx, 8*time.Minute, "the CS of the conversion to reach the user", func() (bool, error) {
+		bought, err = delivered(ctx, e, user.Public(), before)
+		return bought > 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("deposit %d minted; %s csUSDC credited; %s CS bought by the conversion and delivered", id,
+		credited, bought), nil
+}
+
+// delivered is how much more than before the wallet holds, once Exchange has nothing for it to collect.
+func delivered(ctx context.Context, e *harness.Env, wallet [32]byte, before units.CS) (units.CS, error) {
+	claim, err := e.Ten.Exchange.CsClaimable(ctx, wallet)
+	if err != nil || claim > 0 {
+		return 0, err
+	}
+	after, err := e.Credits.Node.Balance(ctx, wallet)
+	return max(0, after-before), err
 }
 
 // operator asks the first relayer, through its control socket, for its status and for what is pending.

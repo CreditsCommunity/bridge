@@ -1143,8 +1143,8 @@ With N relayers taking turns each advances about 1/N of the claims.
 
 The vault's gas pool, filled by the POL fee of the deposits, refunds the gas of a claim, and of a queue payment that paid,
 to a member's Polygon wallet or registered submitter (`setSubmitter`): at most 0.1 POL a claim or paid entry, and only
-from what the pool holds above **half of `gasPoolTarget`** (25 POL at launch). The rest is kept for pauses and signer
-updates. So at first, until about 250 deposits have paid the fee, **nothing comes back** for withdrawals and you carry
+from what the pool holds above **half of `gasPoolTarget`** (10 POL at launch). The rest is kept for pauses and signer
+updates. So at first, until about 100 deposits have paid the fee, **nothing comes back** for withdrawals and you carry
 their gas; so do keep POL for it. Refunds are also limited by the hour: at `maxRefundPerHour` 2.5 POL all the
 withdrawals, of every sender, share **1.25 POL an hour** (about 19 claims at 280 gwei), and those above it are not
 refunded. The withdrawal is paid to the user in any case.

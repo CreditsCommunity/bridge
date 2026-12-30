@@ -42,7 +42,7 @@ func networkSuite(e *harness.Env) []Scenario {
 	m := &measures{e: e}
 	list := networkStart(m, "ctl", "deposit-and-conversion", "withdrawal", "history", "relayers")
 	list = append(list,
-		Scenario{"exchange-buy-and-claim", func(ctx context.Context) (string, error) { return buyAndClaim(ctx, e) }},
+		Scenario{"exchange-buy-delivered", func(ctx context.Context) (string, error) { return buyDelivered(ctx, e) }},
 		Scenario{"latencies", m.latencies},
 		Scenario{"refused-calls", m.refused},
 		Scenario{"wallet-calls", m.walletCalls},

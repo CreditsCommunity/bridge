@@ -25,15 +25,16 @@ import (
 const (
 	// minDelivery is the smallest claim Exchange emits: 0.001 CS.
 	minDelivery = units.CS(1000)
-	// ownFee is the CS of its own from which a depositor is left to collect its claim itself: 0.1 CS, the highest fee a
-	// wallet signs for claimCs, which costs about 0.026 CS. Less is dust that anybody could send it to stop the
-	// delivery.
-	ownFee = units.CS(100_000)
-	// sweepAfterMs is how long a claim is untouched before anybody's relayer delivers it (spec 7.6).
+	// worthDelivery is the claim from which a delivery, about 0.02 CS, is made at once: 0.1 CS.
+	worthDelivery = units.CS(100_000)
+	// settleMs is how long such a claim is left alone first, so that the credits of one batch give one delivery and a
+	// wallet that collects by itself is not raced (spec 7.6). A depositor's claim does not wait for it.
+	settleMs = 60_000
+	// sweepAfterMs is how long a smaller claim is untouched before anybody's relayer delivers it (spec 7.6).
 	sweepAfterMs = 30 * 24 * 3_600_000
-	// Exchange takes a new claim of a buy or conversion only below 768 claims. From pressureFrom up, claims are
-	// delivered without waiting 30 days until the table is below it again; one younger than pressureAgeMs is left to
-	// its owner, up to urgentFrom claims (spec 7.6). Both are low enough that a table at rest and a wave of 600 new
+	// Exchange takes a new claim of a buy or conversion only below 768 claims. From pressureFrom up, claims below
+	// worthDelivery are delivered without waiting 30 days until the table is below it again; one younger than
+	// pressureAgeMs is left to its owner, up to urgentFrom claims (spec 7.6). Both are low enough that a table at rest and a wave of 600 new
 	// claims stay below 768.
 	pressureFrom  = 128
 	urgentFrom    = 256
@@ -56,7 +57,8 @@ const (
 type Delivery struct {
 	// Credit is the conversion credit a depositor waits for.
 	Credit uint64 `json:",omitempty"`
-	// UntouchedMs is the claim's own time, of the sweep: a change makes it another claim.
+	// UntouchedMs is the claim's own time: a change makes it another claim. Of a depositor it is that of the claim last
+	// sent, and the wait after that send ends with the change.
 	UntouchedMs int64 `json:",omitempty"`
 	NotBeforeMs int64
 	Refusals    int `json:",omitempty"`
@@ -77,8 +79,8 @@ func (b *deliveryBook) of(swept bool) Deliveries {
 	return b.Depositors
 }
 
-// queue notes the depositor of a conversion. None is turned away: with no CS for the fee of claimCs, a depositor left
-// out would wait for the sweep, 30 days. The queue stays small by what Exchange holds: a wallet with a claim is one of
+// queue notes the depositor of a conversion. None is turned away: a depositor left out would wait for the sweep, 30
+// days if its claim is below worthDelivery. The queue stays small by what Exchange holds: a wallet with a claim is one of
 // at most 1,024, a credit not applied yet is within the window of 256 that CreditStep signs, and any other entry is
 // dropped when it is looked at.
 func (b *deliveryBook) queue(wallet [32]byte, credit uint64) {
@@ -198,9 +200,9 @@ func (e *Env) storeDeliveries(r *deliverRun) error {
 	return err
 }
 
-// DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have less
-// than 0.1 CS of their own, then for the claims untouched for 30 days, and from 128 claims up for younger ones, the oldest first
-// (spec 7.3 step 6, 7.6). Of those whose turn here has come, the longest due go first. A refused delivery backs off and
+// DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied, then for the
+// other claims of 0.1 CS or more left alone for a minute and the smaller ones untouched for 30 days, and from 128 claims
+// up for younger ones too, the oldest first (spec 7.3 step 6, 7.6). Of those whose turn here has come, the longest due go first. A refused delivery backs off and
 // leaves its place to the next one.
 func DeliverStep(ctx context.Context, e *Env) error {
 	if e.Ten.Exchange == nil || e.View.NowMs == 0 {
@@ -254,6 +256,9 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 			fresh = append(fresh, k)
 		case !ok || c.CS < minDelivery:
 			gone = append(gone, k)
+		case d.UntouchedMs != 0 && d.UntouchedMs != c.UntouchedSinceMs:
+			// another claim than the one sent or refused: it does not wait for that one, and draws a turn
+			run.set(false, k, Delivery{Credit: d.Credit, NotBeforeMs: e.turnAt(k, uint64(c.UntouchedSinceMs))})
 		case e.View.NowMs >= d.NotBeforeMs:
 			due = append(due, k)
 		}
@@ -272,13 +277,15 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 		if len(run.sent) >= deliveriesPerStep || i > 0 && e.late(run, sendsBy) {
 			break
 		}
-		if err := e.deliverDue(ctx, run, k, q[k], claims[k]); err != nil {
+		if err := e.send(ctx, run, false, k, q[k], claims[k]); err != nil {
 			return err
 		}
 	}
+	// a send begun just in time may end past looksBy: the looks keep the time between the two all the same
+	looks := max(looksBy, min(e.Clock.Now().Sub(run.start)+looksBy-dueSendsBy, stepBudget))
 	done := donePagesOf(e.Ten.Exchange, cert.ExchangeCredit)
 	for i, k := range fresh {
-		if i > 0 && e.late(run, looksBy) {
+		if i > 0 && e.late(run, looks) {
 			break
 		}
 		if err := e.lookAt(ctx, run, done, k, claims); err != nil {
@@ -286,7 +293,7 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 		}
 	}
 	for i, k := range gone {
-		if i > 0 && e.late(run, looksBy) {
+		if i > 0 && e.late(run, looks) {
 			break
 		}
 		if err := e.dropTaken(ctx, run, k); err != nil {
@@ -294,19 +301,6 @@ func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map
 		}
 	}
 	return nil
-}
-
-// deliverDue sends the claim of a depositor whose turn has come, unless it has ownFee of its own and collects it itself.
-func (e *Env) deliverDue(ctx context.Context, run *deliverRun, k string, d Delivery, c contracts.Claim) error {
-	own, err := e.Chain.Balance(ctx, c.Wallet)
-	if err != nil {
-		return fmt.Errorf("loops: balance: %w", err)
-	}
-	if own >= ownFee {
-		run.drop(false, k)
-		return nil
-	}
-	return e.send(ctx, run, false, k, d, c)
 }
 
 // dropTaken drops the depositor k if its wallet has no claim to deliver.
@@ -325,8 +319,7 @@ func (e *Env) dropTaken(ctx context.Context, run *deliverRun, k string) error {
 	return nil
 }
 
-// lookAt is the first look at a depositor: once its credit is applied it gets its turn, or is dropped. What CS of its
-// own it has is read when the turn comes.
+// lookAt is the first look at a depositor: once its credit is applied it gets its turn, or is dropped.
 func (e *Env) lookAt(ctx context.Context, run *deliverRun, done *donePages, k string,
 	claims map[string]contracts.Claim) error {
 	d := run.book.Depositors[k]
@@ -353,7 +346,14 @@ func longestDue(keys []string, q Deliveries) {
 	slices.SortStableFunc(keys, func(a, b string) int { return cmp.Compare(q[a].NotBeforeMs, q[b].NotBeforeMs) })
 }
 
-// sweepDue are the claims the sweep may deliver now: those untouched for 30 days, and under pressure younger ones.
+// ownDue says that the claim c is due without pressure: worth a delivery and left alone for a minute, or untouched for
+// 30 days.
+func (e *Env) ownDue(c contracts.Claim) bool {
+	return c.CS >= worthDelivery && c.UntouchedSinceMs <= e.View.NowMs-settleMs ||
+		c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs
+}
+
+// sweepDue are the claims the sweep may deliver now: those due by themselves, and under pressure younger ones.
 func (e *Env) sweepDue(run *deliverRun, claims map[string]contracts.Claim) []string {
 	pressed, minAge := len(claims) >= pressureFrom, int64(pressureAgeMs)
 	if len(claims) >= urgentFrom {
@@ -365,24 +365,26 @@ func (e *Env) sweepDue(run *deliverRun, claims map[string]contracts.Claim) []str
 			continue
 		}
 		// a queued depositor's claim goes by its own turn
-		_, queued := run.book.Depositors[k]
-		if c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs ||
-			pressed && !queued && (minAge == 0 || c.UntouchedSinceMs <= e.View.NowMs-minAge) {
+		// one whose credit is not applied yet does not keep out what is worth a delivery by itself
+		d, queued := run.book.Depositors[k]
+		queued = queued && (d.NotBeforeMs != 0 || !e.ownDue(c))
+		old := c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs
+		if old || !queued && (e.ownDue(c) ||
+			pressed && (minAge == 0 || c.UntouchedSinceMs <= e.View.NowMs-minAge)) {
 			due = append(due, k)
 		}
 	}
 	return due
 }
 
-// sweep delivers the claims nobody waits for: those untouched for 30 days and, while the table holds pressureFrom or
-// more, as many younger ones as are over that. A claim has a turn only while it is one of these, or backs off.
+// sweep delivers the claims of nobody in the queue of depositors: those due by themselves (ownDue) and, while the table
+// holds pressureFrom or more, as many others as are over that. A claim has a turn only while it is one of these, or
+// backs off.
 func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
-	pressed := len(claims) >= pressureFrom
-	isOld := func(k string) bool { return claims[k].UntouchedSinceMs <= e.View.NowMs-sweepAfterMs }
 	due := e.sweepDue(run, claims)
 	q := run.book.Swept
 	refusals := func(k string) int {
-		if d := q[k]; pressed && d.UntouchedMs == claims[k].UntouchedSinceMs {
+		if d := q[k]; d.UntouchedMs == claims[k].UntouchedSinceMs {
 			return d.Refusals
 		}
 		return 0
@@ -392,19 +394,19 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 			run.drop(true, k)
 		}
 	}
-	// the oldest first; under pressure the refused after those never tried
+	// the oldest first, the refused after those never tried
 	slices.SortFunc(due, func(a, b string) int {
 		x, y := claims[a], claims[b]
 		return cmp.Or(cmp.Compare(refusals(a), refusals(b)), cmp.Compare(x.UntouchedSinceMs, y.UntouchedSinceMs),
 			bytes.Compare(x.Wallet[:], y.Wallet[:]))
 	})
-	// the claims of this step: every old one, and of the younger only as many as bring the table below pressureFrom.
-	// Under pressure one that backs off sorts behind all that were never tried, so it takes none of their places
+	// the claims of this step: every one due by itself, and of the others only as many as bring the table below
+	// pressureFrom. One that backs off sorts behind all that were never tried, so it takes none of their places
 	over, taken := len(claims)-len(run.sent)-pressureFrom+1, 0
 	var front []string
 	wanted := map[string]bool{}
 	for _, k := range due {
-		if !isOld(k) && taken >= over {
+		if !e.ownDue(claims[k]) && taken >= over {
 			continue
 		}
 		taken++
@@ -423,9 +425,7 @@ func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]cont
 		}
 	}
 	longestDue(front, q)
-	if pressed {
-		slices.SortStableFunc(front, func(a, b string) int { return cmp.Compare(refusals(a), refusals(b)) })
-	}
+	slices.SortStableFunc(front, func(a, b string) int { return cmp.Compare(refusals(a), refusals(b)) })
 	tried := false
 	for _, k := range front {
 		if len(run.sent) >= deliveriesPerStep || tried && e.late(run, stepBudget) {
@@ -478,6 +478,7 @@ func (e *Env) send(ctx context.Context, run *deliverRun, swept bool, k string, d
 	// stored before the call with the wait of one more refusal, so that neither a crash nor a state that is a block
 	// late pays twice
 	before := d
+	d.UntouchedMs = c.UntouchedSinceMs
 	d.NotBeforeMs = e.View.NowMs + deliverBackOff(d.Refusals+1).Milliseconds()
 	run.set(swept, k, d)
 	run.sent[k] = true
@@ -499,6 +500,9 @@ func (e *Env) send(ctx context.Context, run *deliverRun, swept bool, k string, d
 	case err != nil:
 		return fmt.Errorf("loops: deliverCs to %s: %w", k, err)
 	}
+	// taken: the wait stays while the claim is seen unchanged, and the refusals before it are forgotten
+	d.Refusals = 0
+	run.set(swept, k, d)
 	if err := e.Store.SetIntentState(intent, store.IntentDone); err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}

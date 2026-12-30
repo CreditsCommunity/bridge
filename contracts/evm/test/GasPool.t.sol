@@ -371,11 +371,11 @@ contract GasPoolTest is VaultTestBase {
         _depositWithFee(sub, 100 * USDC, 0.1 ether);
         assertEq(sub.balance, 0);
         assertEq(vault.gasPool(), 0.3 ether);
-        // claim
+        // claim and queue walk: the pool is below half the target, the reserve a withdrawal never touches
+        // (WithdrawalRefund.t.sol)
         Claim memory c = Claim(1, 0, alice, 10 * USDC, bytes32(0), address(0));
         _exec(sub, abi.encodeCall(vault.claim, (c, _sigs(VaultHashes.hash(c), _r(1, 2, 3, 4)))));
         assertTrue(vault.claimed(1));
-        // executeQueued
         _exec(sub, abi.encodeCall(vault.executeQueued, (10)));
         assertEq(sub.balance, 0);
         // setSubmitter by an eligible wallet

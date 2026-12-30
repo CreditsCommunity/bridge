@@ -90,6 +90,17 @@ func (a *Anvil) advance(ctx context.Context, d time.Duration) error {
 
 // history mines up to now, a block a minute, and puts the clock of the blocks that follow on time.
 func (a *Anvil) history(ctx context.Context) error {
+	// no block of its own meanwhile: one mined between the reading of the clock and its setting makes Anvil refuse
+	if err := a.call(ctx, nil, "evm_setIntervalMining", 0); err != nil {
+		return err
+	}
+	if err := a.catchUp(ctx); err != nil {
+		return err
+	}
+	return a.call(ctx, nil, "evm_setIntervalMining", 1)
+}
+
+func (a *Anvil) catchUp(ctx context.Context) error {
 	if err := a.call(ctx, nil, "anvil_mine", hexutil.Uint64(anvilHistory/time.Minute), hexutil.Uint64(60)); err != nil {
 		return err
 	}

@@ -338,6 +338,9 @@ func (s *Service) queue(e *loops.Env, out *Status, failed *unread) {
 	if n, sum, err := e.QueueWaiting(); failed.note("vault queue", err) && n > 0 {
 		out.Queue = &QueueStatus{Waiting: n, USDC: loops.USDC(sum)}
 	}
+	if n, err := e.ClaimsWaiting(); failed.note("withdrawals", err) {
+		out.ClaimsWaiting = n
+	}
 }
 
 func (s *Service) money(ctx context.Context, e *loops.Env, out *Status, failed *unread, rec contracts.Relayer,

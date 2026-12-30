@@ -149,6 +149,9 @@ const (
 
 // Env is what the loops work with: the dependencies, and the values of the cycle.
 type Env struct {
+	// claimBudget is all the waiting for peers of one part of a ClaimPayStep, 0 for claimsBudget.
+	claimBudget time.Duration
+
 	Self      SelfInfo
 	Ten       contracts.Ten
 	Chain     credits.Chain

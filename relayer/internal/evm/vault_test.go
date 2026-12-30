@@ -92,8 +92,8 @@ func (v *vaultSource) CallContract(c context.Context, msg ethereum.CallMsg, bloc
 	if err != nil {
 		return nil, err
 	}
-	// only the queue payments are simulated on the latest state (queue.go)
-	if block == nil && m.Name != "executeQueued" && m.Name != "executeQueuedFrom" {
+	// only the payments of the queue and of claims are simulated on the latest state (queue.go, claimpay.go)
+	if block == nil && m.Name != "executeQueued" && m.Name != "executeQueuedFrom" && m.Name != "claim" {
 		return nil, errors.New("fake: latest asked")
 	}
 	v.calls = append(v.calls, fmt.Sprintf("%s%v", m.Name, args))

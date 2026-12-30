@@ -323,6 +323,10 @@ func (s *stress) outage(ctx context.Context) (string, error) {
 	if err := e.StopAll(); err != nil {
 		return "", err
 	}
+	// these withdrawals are counted as owed: no relayer claims them for their user when it is back
+	if err := e.ClaimPayments(false); err != nil {
+		return "", err
+	}
 	before, err := e.Ten.Token.NextWithdrawalID(ctx)
 	if err != nil {
 		return "", err

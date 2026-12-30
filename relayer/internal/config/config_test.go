@@ -79,6 +79,9 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Polygon.LogWindow != 5000 || c.Polygon.MinSubmitterPOL != "2" {
 		t.Errorf("polygon defaults: %+v", c.Polygon)
 	}
+	if !c.Polygon.ClaimPayments {
+		t.Errorf("claim payments are off by default")
+	}
 	if !c.Polygon.QueuePayments || c.Polygon.QueueMinUSDC != "0.1" {
 		t.Errorf("queue defaults: %+v", c.Polygon)
 	}

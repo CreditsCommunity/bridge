@@ -81,13 +81,13 @@ contract DepositTest is VaultTestBase {
     }
 
     function test_Deposit_gasFeeOptionalAtTarget() public {
-        vm.deal(address(vault), 50 ether);
-        vault.h_setGasPool(50 ether);
+        vm.deal(address(vault), 20 ether);
+        vault.h_setGasPool(20 ether);
         assertEq(vault.currentGasFee(), 0);
         _depositWith(alice, 5 * USDC, aliceCredits, 0, 0);
         _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.005 ether);
         _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.1 ether);
-        assertEq(vault.gasPool(), 50 ether + 0.005 ether + 0.1 ether);
+        assertEq(vault.gasPool(), 20 ether + 0.005 ether + 0.1 ether);
         vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
         this.dep(alice, 5 * USDC, 0.1 ether + 1);
     }

@@ -131,7 +131,8 @@ abstract contract VaultInvariantsBase is Test {
         }
     }
 
-    /// @dev I20: balance >= gasPool; POL leaves only as refunds to eligible senders within the limits in force.
+    /// @dev I20: balance >= gasPool; POL leaves only as refunds to eligible senders within the limits in force; a
+    ///      withdrawal's refund never takes the pool below half the target.
     function invariant_I20_gasPool() public view {
         assertGe(address(vault).balance, vault.gasPool(), "I20 pool");
         assertEq(address(vault).balance, h.ghostPolIn() - h.ghostRefunded(), "I20 POL accounting");
@@ -212,7 +213,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "hoursOn"
     ];
 
-    bytes32[20] internal EVENTS = [
+    bytes32[21] internal EVENTS = [
         bytes32("claimOutcomePaid"),
         "claimOutcomeQueued",
         "Claimed",
@@ -232,7 +233,8 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "setAsidePaid",
         "delayedClaim",
         "walkOnLockedHead",
-        "delayedPaid"
+        "delayedPaid",
+        "RefundedWithdrawal"
     ];
 
     mapping(bytes32 => uint256) internal _calls;
@@ -262,7 +264,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
                 _calls[ACTIONS[k]] += h.calls(ACTIONS[k]);
                 _oks[ACTIONS[k]] += h.oks(ACTIONS[k]);
             }
-            for (uint256 k = 0; k < 20; k++) {
+            for (uint256 k = 0; k < 21; k++) {
                 _events[EVENTS[k]] += h.events_(EVENTS[k]);
             }
             _events["claimNothingBurned"] += h.events_("claimNothingBurned");
@@ -293,7 +295,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
             _errs(IUsdcVault.InsufficientUserFunds.selector)
         );
         console.log("events / outcomes");
-        for (uint256 k = 0; k < 20; k++) {
+        for (uint256 k = 0; k < 21; k++) {
             console.log(string.concat(_name(EVENTS[k]), " ", vm.toString(_events[EVENTS[k]])));
             assertGt(_events[EVENTS[k]], 0, _name(EVENTS[k]));
         }

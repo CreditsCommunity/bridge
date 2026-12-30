@@ -111,7 +111,7 @@ func pendingAndAlignment(ctx context.Context, e *harness.Env) (string, error) {
 	return fmt.Sprintf("R1 to R3: nothing pending, %d channel ends aligned", channels), nil
 }
 
-// deliverCs has R1's operator deliver what the user bought: the relayers leave it, since the user holds CS.
+// deliverCs has R1's operator deliver what the user bought, before the relayers do: they leave it alone for a minute.
 func deliverCs(ctx context.Context, e *harness.Env) (string, error) {
 	user := harness.TestWallet("user")
 	if _, err := e.ToExchange(ctx, user, "5", harness.ConservativePrice); err != nil {

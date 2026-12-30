@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 // noVersions is a Registry whose admitted versions cannot be read.
@@ -93,6 +94,19 @@ func TestStatusShowsTheVaultQueue(t *testing.T) {
 	st, err := g.S.Status(ctx)
 	must(t, err)
 	if st.Queue == nil || st.Queue.Waiting != 1 || st.Queue.USDC != "600" {
+		t.Fatal(marshal(t, st))
+	}
+}
+
+// status says how many withdrawals this relayer has signed and not seen claimed.
+func TestStatusShowsTheWithdrawalsNotClaimed(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Relayers: 3, Founders: 3}, 3)
+	must(t, g.Nodes[0].st.RecordWithdrawal(store.Signed{ID: 7, ClaimHash: [32]byte{1}}))
+	g.run(t, 3)
+	st, err := g.S.Status(ctx)
+	must(t, err)
+	if st.ClaimsWaiting != 1 {
 		t.Fatal(marshal(t, st))
 	}
 }

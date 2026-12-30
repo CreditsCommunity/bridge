@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
+Status: draft, revision 9.36 (2026-12-30, decided by the owner: the vault's gas pool also refunds the gas of withdrawals, §6.3); revision 9.35 (2026-12-30, relayer only: a relayer sends the claim of each withdrawal for its user, §7.10); revision 9.34 (2026-12-30, relayer only: bought CS go straight to the wallet, §7.6); revision 9.33 (2026-12-29, relayer only: what a free getter answered is given again while the
 state of its contract is the same, §7.10); revision 9.32 (2026-12-29, decided by the owner: one delegator is enough for the delegation condition; the
 defaults are 1 donor and a largest share of 100 %, D18); revision 9.31 (2026-12-28, relayer only: no depositor is turned away from the delivery queue, §7.6); revision 9.30 (2026-12-28, approved by the owner: `getPause` and `getMarket` answer without the block
 time, so they are free getters, §5.7.3, §5.10; revision 9.29, 2026-12-27, relayer only: of the claims a relayer may deliver, the longest due go first,
@@ -76,6 +76,9 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.36 | 2026-12-30 | Decided by the owner, 2026-12-30: the fee paid at the entry pays the exit too. **Vault** (§6.3): after a successful `claim` (paid or queued), and after an `executeQueued` or `executeQueuedFrom` that paid at least one entry, an eligible sender is refunded from the gas pool, at most 0.1 POL (`MAX_GAS_FEE`) a claim or paid entry, never taking the pool below half of `gasPoolTarget` and never past half of `maxRefundPerHour`; signed updates keep their rule. `gasPoolTarget` is 20 POL at launch (50 before). No new storage, parameter or ABI change; the pool is not yet built, so no migration. A withdrawal is credited the calldata of its canonical encoding at most. The check of a claim's shape moved unchanged to `VaultSigLib`; the vault's code is 24,512 bytes (24,314 before). I20 extended. The relayers' texts follow when they send these calls |
+| 9.35 | 2026-12-30 | Relayer only. A withdrawal reaches the user's Polygon address by itself (owner, 2026-12-30): a relayer sends the vault's `claim`, which is open to anyone and pays only `to`, from its submitter account, once the signatures reach the threshold, in turn, so that one relayer advances the gas once (§4, §7.4, §7.10, §9). The claim page stays as the fallback. New setting `claim_payments` (on), alarm `claim-waiting`. No contract or certificate changes |
+| 9.34 | 2026-12-30 | Relayer only (§7.6); decided by the owner, 2026-12-30: CS arrive in the wallet directly. A depositor's claim is delivered whatever CS its wallet holds (before, one with 0.1 CS or more was left to call `claimCs`). Every other claim of 0.1 CS or more is delivered once it is 1 minute untouched, not after 30 days; a claim below 0.1 CS still waits 30 days, or goes earlier from 128 claims up as before. A refused claim goes after those never tried also below 128 claims. The relayers pay about 0.02 CS for each of these deliveries. No contract change; `claimCs` stays. |
 | 9.33 | 2026-12-29 | Relayer only. A relayer gives again the answer of a free getter while the state of its contract is the same, for at most 5 s and 5 blocks after one run, and for 60 s once a second independent run a confirmation depth later has answered the same (`credits.read_cache`, on by default). A wait for depth served by a confirmed answer is backed by two runs that agree, both possibly older than the wait (§7.10). No contract, certificate or condition to sign changes |
 | 9.32 | 2026-12-29 | Decided by the owner, 2026-12-29: node owners have already delegated their CS, locked for a year, from one wallet, so **one donor is enough**. The delegation condition stays 500,000 CS of one-year (`Anni`) delegations from wallets other than the node wallet; Attest's defaults are now `minDonors` 1 and `maxDonorShare` 1.0 (were 2 and 0.7) and its caps `minDonors` 1 to 64 and `maxDonorShare` above 0 and at most 1.0 (were 2 to 64 and at most 0.90). Both parameters stay, so a vote can ask for more donors again (lowering the risk, at once; going back waits 7 days). Attest's code changes; no certificate, answer format or vault change |
 | 9.31 | 2026-12-28 | Relayer only (§7.6). The queue of depositors was 256 and turned the next one away: after 300 cold deposits at once a load run delivered 263 claims and then none, and a depositor has no CS for the fee of `claimCs`. The queue now turns nobody away and keeps a depositor whose delivery was refused three times or more, tried once a day. A depositor is left to collect its own claim only from 0.1 CS of its own up, the highest fee a wallet signs for `claimCs`: with any balance, as before, whoever sent it 0.001 CS kept its CS out of reach for 30 days |
@@ -220,7 +223,7 @@ values of [§11](#11-parameters).
 | **Polygon wallet** | The Polygon wallet the relayer's operator manages, an ordinary key-held account (not a contract wallet): a few cents of POL, no bond (D18); it signs `Bind` and `Leave` and registers the submitter account that receives gas refunds. Bound to the node wallet at registration by signatures the Credits contract verifies (D14). Losing its key means the relayer can no longer leave or change its CS return address (F15). |
 | **CS return address** (`csReturn`) | A Credits address chosen by the operator and signed by the Polygon wallet in `Bind`, ideally kept offline. The relayer's CS bond at withdrawal and its owner share of rewards are credited there; changing it needs a new signature of the Polygon wallet (D15). |
 | **Polygon signing key** | A key the relayer software generates on the server, holding no funds, used only for EIP-712 signatures; bound to the node wallet with the Polygon wallet (D14). |
-| **Gas pool** | POL in the vault, filled by a small fee on deposits, that refunds a relayer's registered submitter account when it submits a signed update to the vault (D13, F6). |
+| **Gas pool** | POL in the vault, filled by a small fee on deposits, that refunds a relayer's registered submitter account when it submits a signed update to the vault and, within narrower limits, when it sends a user's withdrawal (D13, F6; [§6.3](#63-methods)). |
 | **Active set**, **`N`** | The relayers currently allowed to approve and sign; `N` is their number. |
 | **Threshold `T`** | How many relayers must agree: `max(2, min(floor(N/2) + 1, 7))`, so 2 of 3, 3 of 4 or 5, …, 7 from 13 relayers up. |
 | **`U`** | Agreement needed to lift a pause: `max(T, ceil(2N/3))`. |
@@ -299,8 +302,10 @@ values of [§11](#11-parameters).
   the deposit and orders it, and Token, the csUSDC ledger, credits the same amount of csUSDC to the user,
   minus a fixed fee, and converts a small part into CS from the sell offers, so the user can pay Credits
   transaction fees.
-- A user burns csUSDC on Credits. The relayers sign the withdrawal for Polygon. The user collects the
-  signatures on a static claim page and claims the USDC from `UsdcVault`, paying the Polygon gas.
+- A user burns csUSDC on Credits, naming a Polygon address. The relayers sign the withdrawal for Polygon and one of
+  them sends the claim to `UsdcVault`, so the USDC reaches that address with nothing more to do; the relayer advances
+  the Polygon gas ([§7.10](#710-certificates-and-relays), the users' claims; revision 9.35). If none does, the user
+  collects the signatures on a static claim page and claims the USDC, paying the Polygon gas.
 - On Credits, holders of CS and csUSDC trade through an order book in the Exchange contract: atomic, no
   arbiter, no capital from the team.
 
@@ -683,8 +688,8 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    that names ids of the refused range and its 7 days have passed, the shortfall only alarms and honest relayers may
    approve the unpause, for at most 6 hours, once per refused range, and only while the gap does not grow. Without such a
    decision the refused range is sent again once a day, in case the bug was repaired.
-29. **Undeliverable claims** (N8, P4, R4). Relayers call `deliverCs` for **every** claim untouched for 30 days,
-   up to 16 per cycle, oldest first ([§7.6](#76-state-digests)); a claim is **untouched** while nothing was
+29. **Undeliverable claims** (N8, P4, R4). Relayers call `deliverCs` for **every** claim untouched for 30 days
+   (from 0.1 CS up after 1 minute, revision 9.34), up to 16 per cycle, oldest first ([§7.6](#76-state-digests)); a claim is **untouched** while nothing was
    credited to it and no delivery succeeded since its last change. `deliverCs` succeeds for any wallet key, so a
    claim still untouched at 180 days (1,024 claims at 16 per hourly cycle take under 3 days, so the margin over
    the 30-day duty is wide even when cycles slow down) is one whose deliveries fail: its wallet is a contract (a conversion to a contract `creditsTo`, an owner
@@ -863,6 +868,13 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 44. **Batches help large groups less** (revision 9.19). A call reads at most 64 signatures. `Burn` and `ExchangeCredit`
    need a majority, so a call takes 16 of them with 7 relayers, 7 with 16, 3 with 33 and one with 64: at 64 relayers
    withdrawals again go one a transaction. `T` never exceeds 7, so a call always takes at least 9 mints or mint orders.
+45. **A withdrawal's refund can exceed what its sender paid** (revision 9.36, owner 2026-12-30). A contract (or
+    delegated account) submitter of a relayer that sends several withdrawals in one transaction is credited 21,000 gas
+    for each while it paid them once (0.00084 POL at 40 gwei and 0.0105 POL at 500 gwei for each after the first), and
+    the canonical calldata of its internal calls, which it did not pay (16 gas a byte: 14,400 gas for a claim with 4
+    signatures). Accepted: only an eligible submitter is refunded, at most 0.1 POL a payment and within the limits of
+    [§6.3](#63-methods); bytes beyond the canonical encoding are not credited. A `tx.origin` rule would not stop a
+    delegated account, and a cap at the votable `gasFee` would leave relayers uncovered after a low vote.
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18
@@ -926,7 +938,8 @@ proposal ([§8.7](#87-governance)) and signed to the vault by `T` relayers ([§6
   them, and lets the user send `claim` from their own wallet. When an urgent signed update (signer set,
   unpause) has its signatures but has not been applied for more than 1 hour, the page says so
   and offers a separate button to submit it at the user's own cost; it is never added to the user's
-  claim or charged automatically, and the gas pool does not refund it (F6). A `Pause` is offered 5 minutes after it
+  claim or charged automatically, and the gas pool does not refund it (F6). Nor is the user's own `claim`
+  refunded: the pool refunds a withdrawal only to a relayer's Polygon wallet or submitter ([§6.3](#63-methods)). A `Pause` is offered 5 minutes after it
   was published, while its deadline is at least 2 minutes away (revision 9.12): it lives at most 1 hour, so the
   1-hour rule would never offer it. The swap page reads the
   book from Exchange and the user's balance from Token.
@@ -2151,9 +2164,10 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
   a replay waits and the hour has no snapshot.
 - CS leave through `deliverCs(wallet)` and `claimCs()` as revision 8 §5.6, always to the claim's own wallet,
   with the built full-claim-table rules, plus (N8, P4, R4): a claim is **untouched** while nothing was credited to
-  it and no delivery succeeded since its last change; relayers deliver **every** claim untouched for 30 days, up
-  to 16 per cycle, oldest first, and from 128 claims up younger ones too, until the table is below 128
-  (revision 9.21, thresholds of 9.27, [§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
+  it and no delivery succeeded since its last change; relayers deliver **every** claim of 0.1 CS or more
+  untouched for 1 minute and every smaller one untouched for 30 days (revision 9.34), up to 16 per cycle, oldest first,
+  and from 128 claims up younger ones below 0.1 CS too, until the table is below 128 (revision 9.21, thresholds of 9.27,
+  [§7.6](#76-state-digests)); when the table holds 768 claims or more, a claim untouched for
   **180 days**, which therefore cannot be delivered (its wallet is a contract), goes to the CS dust to make room for a new one; **Exchange's CS dust joins the next
   epoch's reward pot** at each roll (I4 holds throughout: dust and pots are CS liabilities of Exchange); (Task 8b: at most 1,024 claims; a claim of at least 0.001 CS is never
   dropped or displaced; the smallest claim below 0.001 CS may go to the dust to make room; else `limit`
@@ -2802,7 +2816,7 @@ refer to).
 | `foundersInSet()` | Founders that are signers |
 | `evmWalletOf[bytes32 nodeWallet]` | Polygon wallet bound to each node wallet in the signer set, from the constructor triples and from `SignerSet` (D14); used only to accept `setSubmitter` (F6) |
 | `gasPool`, `gasFee`, `gasPoolTarget`, `maxRefundPerTx`, `maxRefundGasPrice`, `maxRefundPerHour` | POL gas pool (an internal counter) and its parameters (D13, F14) |
-| `refundedWindow` | Refunds paid in the current clock hour, one fixed bucket (`block.timestamp / 1 hour`); across a bucket boundary up to 2 × `maxRefundPerHour` can be paid within 60 minutes (accepted) |
+| `refundedWindow` | Refunds paid in the current clock hour, of signed updates and of withdrawals alike, one fixed bucket (`block.timestamp / 1 hour`); across a bucket boundary up to 2 × `maxRefundPerHour` can be paid within 60 minutes (accepted) |
 | `submitterOf[address]` | Submitter account → the Polygon wallet that registered it with `setSubmitter` (F6) |
 | `whitelist`, `isWhitelisted` | Trusted signers for immediate large claims |
 | `foundersBelowTwoSince` | Time `foundersInSet()` fell below 2 (0 otherwise) |
@@ -2872,8 +2886,8 @@ duplicates; every signer MUST be in the current signer set.
 | Method | Who | Rules |
 |---|---|---|
 | `deposit(amount, creditsTo, maxCsPrice)` payable | user | `maxCsPrice` is `uint64` in units of 10⁻⁶ csUSDC per CS, 0 = no limit, **at most 10¹²** (`MAX_CS_PRICE`, Credits' `Amt.MAX_PRICE` of 1,000,000 csUSDC per CS; above it `MaxPriceTooHigh`, revision 9.10, C-1: Credits cannot represent it and one such deposit would strand every later mint). `currentGasFee() ≤ msg.value ≤ gasFee` (`currentGasFee()` is `gasFee`, or 0 while `gasPool ≥ gasPoolTarget`), else revert; all of it is added to `gasPool` (D13, F5). The deposit page sends `gasFee` unless the pool is at least 1.5 × the target. Not paused, not `withdrawOnly`; `signers.length ≥ 3` (L5); `amount` > 0 and ≥ `minDeposit`; `creditsTo ≠ 0`; `userUsdc + amount ≤ cap`. Pulls USDC measuring the balance delta. Emits `Deposit(id, from, amount, creditsTo, maxCsPrice)` |
-| `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it (`window + amount ≤ dailyCap`: the queue cannot be paid while paused, so its head reserves nothing against these claims, and a queued claim of any size cannot stop them for the time of the pause); otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]`. An id already claimed (paid or queued) reverts `AlreadyClaimed` in every mode, paused included (not `PausedClaimRefused`), and changes nothing |
-| `executeQueued(count)`, `executeQueuedFrom(from, count)` | anyone | Not paused. `executeQueued(count)` is `executeQueuedFrom(queueHead, count)`. Walks at most `count` entries of the queue from index `from` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap. Any entry is so paid without a walk over the entries before it, whatever they are (revision 9.15, S1-3): before the walk, the oldest unlocked unpaid claim among the first 16 entries from `queueHead` (`RESERVE_SCAN`) reserves its amount, as it does in `claim`, until the walk reaches it. In the walk the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed` and **sets the entry aside** (`unlockTime` = 2⁶⁴ − 1, not `paid`; revision 9.15, S1-2 and S1-3). The refusal must be about that recipient: after a failed payout of either kind (a refused `kind 0` transfer, a failed `kind 1` migration payout) the vault tries a transfer of 0 from itself to itself, and when the token refuses that too (Circle has paused all transfers or blacklisted the vault, or the gas ran out) the whole call reverts `TokenRefusesAll` and nothing is set aside, so the queue keeps its order and its reservations until the token works again. An entry set aside has left the FIFO order: it reserves nothing, in `claim` too, a walk skips it and `queueHead` passes it, so it holds back nobody. It stays claimed and is not lost: a call that names it as `from`, or that starts behind `queueHead` and reaches it, tries it again under the same cap and reservation, and it is paid, once, when the token accepts it. A payout is tried only while at least 500,000 gas is left (`PAYOUT_GAS`), else the call reverts `LowGas`: nobody can have a good entry set aside by sending too little gas for its transfer. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. When `from ≤ queueHead`, `queueHead` then advances over the leading paid and set-aside entries among those examined. Returns how many it paid. Limits: a refused entry reserves like any other until its first payout is tried, which needs room in the window (for an entry of `dailyCap`, an empty window: up to 24 hours in which later claims are queued, not refused); the reservation looks at 16 entries, so 16 locked entries at the head switch it off until they unlock, as before. The relayers make these calls by themselves ([§7.10](#710-certificates-and-relays)); the claim page's button stays |
+| `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it (`window + amount ≤ dailyCap`: the queue cannot be paid while paused, so its head reserves nothing against these claims, and a queued claim of any size cannot stop them for the time of the pause); otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]`. An id already claimed (paid or queued) reverts `AlreadyClaimed` in every mode, paused included (not `PausedClaimRefused`), and changes nothing. A claim that succeeds, paid or queued, refunds an eligible sender from the gas pool, as a withdrawal (below); it succeeds and pays the same when nothing can be refunded |
+| `executeQueued(count)`, `executeQueuedFrom(from, count)` | anyone | Not paused. `executeQueued(count)` is `executeQueuedFrom(queueHead, count)`. Walks at most `count` entries of the queue from index `from` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap. Any entry is so paid without a walk over the entries before it, whatever they are (revision 9.15, S1-3): before the walk, the oldest unlocked unpaid claim among the first 16 entries from `queueHead` (`RESERVE_SCAN`) reserves its amount, as it does in `claim`, until the walk reaches it. In the walk the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed` and **sets the entry aside** (`unlockTime` = 2⁶⁴ − 1, not `paid`; revision 9.15, S1-2 and S1-3). The refusal must be about that recipient: after a failed payout of either kind (a refused `kind 0` transfer, a failed `kind 1` migration payout) the vault tries a transfer of 0 from itself to itself, and when the token refuses that too (Circle has paused all transfers or blacklisted the vault, or the gas ran out) the whole call reverts `TokenRefusesAll` and nothing is set aside, so the queue keeps its order and its reservations until the token works again. An entry set aside has left the FIFO order: it reserves nothing, in `claim` too, a walk skips it and `queueHead` passes it, so it holds back nobody. It stays claimed and is not lost: a call that names it as `from`, or that starts behind `queueHead` and reaches it, tries it again under the same cap and reservation, and it is paid, once, when the token accepts it. A payout is tried only while at least 500,000 gas is left (`PAYOUT_GAS`), else the call reverts `LowGas`: nobody can have a good entry set aside by sending too little gas for its transfer. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. When `from ≤ queueHead`, `queueHead` then advances over the leading paid and set-aside entries among those examined. Returns how many it paid. A call that paid at least one entry refunds an eligible sender, as a withdrawal (below); one that paid none refunds nothing. Limits: a refused entry reserves like any other until its first payout is tried, which needs room in the window (for an entry of `dailyCap`, an empty window: up to 24 hours in which later claims are queued, not refused); the reservation looks at 16 entries, so 16 locked entries at the head switch it off until they unlock, as before. The relayers make these calls by themselves ([§7.10](#710-certificates-and-relays)); the claim page's button stays |
 | `updateSigners(SignerSet, sigs)` | anyone | a **majority** (`signers.length / 2 + 1`, not `threshold()`: revision 9.10, C-3) of the current signers; `nonce = signerNonce + 1`; new set of at least 2 signers (with 1, every threshold action would be locked for ever, since `threshold()` is at least 2), sorted, ≤ 64, with a node wallet and a Polygon wallet per signer; updates `nodeWalletOf`, `signerOf` and `evmWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set (once frozen it must be empty); `freezeFounders` sets `foundersFrozen`, and `true` on an already frozen vault is a no-op (Credits sends it on every set from nonce 1). Founders are signer keys: a founder that rotates its key after the freeze stops counting as a founder, on both chains. Founders leave the founder set only by their own `FounderRemoval` or a matured removal. A key, once bound to a node wallet in `nodeWalletOf`, can never be bound to another |
 | `requestFounderRemoval(FounderRemoval, sigs)` | anyone | Signed by the founder alone: immediate. Signed by `threshold()` instead: effective after 30 days unless cancelled |
 | `cancelFounderRemoval(FounderRemovalCancel, sigs)` | anyone | A majority of `foundersInSet()`; cancels a pending threshold removal |
@@ -2931,8 +2945,8 @@ compares every entry once, at its index, and a bad one again while it is unpaid,
 
 No function transfers user USDC except `claim`/`executeQueued`/`executeQueuedFrom`. The vault holds no bond and no slash reserve (D18).
 
-**Gas pool (D13).** The submitter (`msg.sender`) of a call that applies a signed update is
-refunded from `gasPool` at the end of the call, only if it is a relayer's Polygon wallet or the
+**Gas pool (D13).** The submitter (`msg.sender`) of a call that applies a signed update, or that
+sends a withdrawal, is refunded from `gasPool` at the end of the call, only if it is a relayer's Polygon wallet or the
 submitter it registered, for a node wallet with a key in the current signer set (F6); anyone else
 may still submit, unrefunded, so a front-runner gains nothing. Refunded calls: `updateSigners`, `requestFounderRemoval`, `cancelFounderRemoval`,
 `setWhitelist`, `setCap`, `pause`, `unpause`, `permanentBlock`, `setMigration`, `setGasParams`, `setMinDeposit`. Refund = `min((gasleft at entry − gasleft before the refund + 21,000 + 16 × calldata bytes) ×
@@ -2942,12 +2956,34 @@ gas is measured before the transfer, `gasPool` and `refundedWindow` are updated 
 that reverts pays nothing and a replayed nonce reverts); the refund is sent under the reentrancy guard and, if that transfer fails, is credited back to
 the pool without reverting the update. Nothing is refunded when the pool is empty: the update still applies. The calldata term counts
 every byte of `msg.data` at 16 gas, and the 21,000 base is counted for every refunded call, so a
-submitter can pad the calldata (or batch calls) to be refunded somewhat more than it paid. This
+submitter of a signed update can pad the calldata (or batch calls) to be refunded somewhat more than it paid. This
 is accepted: only an eligible relayer's submitter is refunded, and the excess is bounded by
 `maxRefundPerTx` per call and `maxRefundPerHour` per clock hour (`refundedWindow` is one fixed
 hourly bucket, [§6.1](#61-state)). Measured on Polygon Amoy on 2026-12-09 at 60 gwei: a `pause` was
 refunded 0.014736 POL (245,600 gas) and an `unpause` 0.0092412 POL (154,020 gas).
-User calls (`deposit`, `claim`, `executeQueued`, `executeQueuedFrom`) and `setSubmitter` are not refunded, also when a relayer's submitter makes them ([§7.10](#710-certificates-and-relays), the queue). The vault rejects plain POL transfers (`receive` reverts). `gasPool` is an internal counter:
+**Withdrawals** (revision 9.36, owner 2026-12-30: the fee paid at the entry pays the exit too). A `claim` that
+succeeds (paid or queued) and an `executeQueued` or `executeQueuedFrom` that paid at least one entry are refunded to
+the same eligible senders; anyone else sends them as before, unrefunded. `payments` is 1 for a claim and the number
+of entries the walk paid. The calldata term is `16 × min(calldata bytes, canonical size)`, the canonical size being that
+of the ABI encoding of the arguments: 36 bytes for `executeQueued`, 68 for `executeQueuedFrom`, `260 + 160 ×
+sigs.length` for `claim` (every signature is 65 bytes, of a distinct current signer, or the claim reverts, so there are
+at most as many as signers). Junk after or between the arguments is so not paid for: a contract submitter would add it
+to an internal call at almost no cost. Refund = `min(gas as above × min(tx.gasprice, maxRefundGasPrice), payments × MAX_GAS_FEE
+(0.1 POL, what a deposit pays at most), maxRefundPerTx, max(gasPool − gasPoolTarget / 2, 0),
+max(maxRefundPerHour / 2 − refundedWindow, 0))`. Half of the target and half of the hourly limit are so left to the
+signed updates, a pause among them, which keep the rule above and may use all of both; `refundedWindow` counts both
+kinds. A withdrawal never depends on its refund: with the pool at the reserve the user is paid the same, and a
+receiver that refuses the POL or burns the stipend changes nothing. A call that fails, or a walk that pays nothing
+(a locked entry, one set aside and refused again), is not refunded. At the launch values the reserve is 10 POL, so
+withdrawals are refunded only once the pool holds more (from the 101st deposit at the full fee, less what updates
+took). A claim refunded by the submitter measured 309,899 gas at N = 3 and 334,709 at N = 7 (252,905 and 277,715
+before, execution only, cold storage); the refund counts the gas up to the transfer, so it falls short of the
+transaction's cost by the refund's own. **Accepted**: a contract (or delegated account) submitter that sends several
+withdrawals in one transaction is credited 21,000 gas for each while it paid them once, 21,000 gas for each after the
+first (0.00084 POL at 40 gwei, 0.0105 POL at 500 gwei), and the calldata of its internal calls, which it did not pay
+(16 gas a canonical byte: 14,400 gas for a claim with 4 signatures); both within the limits above. A claim anyone else sends costs about 11,600 gas more than before (264,523
+and 289,333: the check of who sent it).
+`deposit` and `setSubmitter` are not refunded, also when a relayer's submitter makes them. The vault rejects plain POL transfers (`receive` reverts). `gasPool` is an internal counter:
 refunds are paid from it only, and `address(this).balance ≥ gasPool` (POL forced in by
 `selfdestruct` stays unreachable, harmlessly; F14).
 
@@ -2971,8 +3007,9 @@ deposits.
 - Signer: holds the node wallet key (the node's own) and the Polygon signing key it generated; never the
   Polygon wallet ([§7.8](#78-keys)). The signing key signs vault messages and Credits certificates.
 - Submitter: sends pending signed updates to the vault from a hot Polygon account that the Polygon wallet
-  registered with `setSubmitter`; the gas pool refunds it (D13, F6). It also pays the vault's queued claims,
-  without a refund ([§7.10](#710-certificates-and-relays)). The only POL on the server is in this account.
+  registered with `setSubmitter`; the gas pool refunds it (D13, F6). It also sends the claims of the withdrawals for
+  their users and pays the vault's queued claims, advancing their gas, which the pool refunds within the limits of a
+  withdrawal ([§6.3](#63-methods), [§7.10](#710-certificates-and-relays)). The only POL on the server is in this account.
 - **Certificate pipeline** ([§7.10](#710-certificates-and-relays)): watches the source records of every
   certificate type, signs the facts it can confirm, publishes its signatures, collects the others', submits
   complete certificates and checks that they were applied.
@@ -3013,8 +3050,8 @@ first), so a restart never repeats an action with different data.
    within 10 minutes (participation). A mint of data other than the finalized deposit is reported too, while the watchdog fails
    as well: a relayer that had not signed the id signs its own data then, for the report alone and unpublished, since the id is
    minted and the signature can mint nothing (revision 9.12). After the order, certify the conversion credit to Exchange.
-6. After the conversion, call `deliverCs(to)` on Exchange for the depositor if it has claimable CS and less
-   than 0.1 CS of its own, with `max_fee` ≥ 0.03 CS.
+6. After the conversion, call `deliverCs(to)` on Exchange for the depositor if it has claimable CS, whatever CS its
+   wallet holds (revision 9.34), with `max_fee` ≥ 0.03 CS.
 7. Advance the cursor once the id is minted in Mint; the order has its own cursor.
 
 ### 7.4 Withdrawal loop
@@ -3038,6 +3075,8 @@ first), so a restart never repeats an action with different data.
    claim signed with the former key and not yet paid is signed again with the present one and published in its place.
    It is the **stored** claim, never another: with a file, or a Custody record, of another hash nothing is signed and
    the relayer alarms. Steps 3 and 4 hold for it as for a first signature.
+6. **The claim is sent for the user** (revision 9.35): from the submitter, once the signatures reach the vault's
+   threshold ([§7.10](#710-certificates-and-relays), the users' claims).
 
 ### 7.5 Watchdog, every cycle
 
@@ -3240,27 +3279,28 @@ its snapshot has); then the vault values at the finalized block with the greates
 `acc` is its 256-bit value, big-endian. It publishes the clear values, plus the POL balance of its Polygon wallet and of its
 submitter account (D13). Tally counts the digests ([§5.9.2](#592-tally)).
 
-In the same loop each relayer calls `deliverCs` on Exchange for **every** claim untouched for 30 days, up to 16
-per cycle, oldest first (P4, R4). **Early delivery** (revision 9.21): a buy or a conversion opens a claim only while the
-table holds fewer than 768, so from 128 claims up relayers also deliver claims younger than 30 days, oldest first and
-within the same 16, until the table is below 128 again (revision 9.27; 512 before). A claim credited or partly delivered less than 10 minutes ago is
-left to its owner, who may be collecting it, except from 256 claims up. A depositor's claim goes first, by its own turn.
-The queue of these depositors has no limit of its own (revision 9.31): it holds at most the 1,024 wallets with a claim
-and the depositors of the 256 credits of Exchange's window, and drops one only when its claim is gone or it has at
-least 0.1 CS of its own, the highest fee a wallet signs for `claimCs` (less would let anybody stop a delivery by
-sending dust).
+In the same loop each relayer calls `deliverCs` on Exchange, up to 16 per cycle, oldest first, so that CS reach the
+wallet they are for without a `claimCs` of its owner (revision 9.34; P4, R4). A **depositor's** claim goes first, by its
+own turn, as soon as the conversion credit is applied, whatever CS the wallet holds. **Every other** claim of at least
+0.1 CS (bought CS, cancelled asks, rewards) is due once nothing was credited to it or delivered from it for 1 minute, so
+that the credits of one batch give one delivery and a wallet that collects by itself is not raced; a claim below 0.1 CS
+is due after 30 days, one below 0.001 CS never. **Room in the table** (revision 9.21): a buy or a conversion opens a
+claim only while the table holds fewer than 768, so from 128 claims up relayers also deliver claims below 0.1 CS
+younger than 30 days, oldest first and within the same 16, until the table is below 128 again (revision 9.27; 512
+before). One of these credited or partly delivered less than 10 minutes ago is left alone, except from 256 claims up.
+The queue of depositors has no limit of its own (revision 9.31): it holds at most the 1,024 wallets with a claim and the
+depositors of the 256 credits of Exchange's window, and drops one only when its claim is gone.
 The turns are those of `deliverCs` (§7.10), by the wallet and the time the claim is untouched since, and the claim is
 read again before it is sent. That read does not show a call that is not sealed yet, so of the claims whose turn has
 come a relayer sends the longest due first, and not the oldest (revision 9.29; a depositor's claims likewise): its own
 before those it covers for another, which a relayer that is down or behind leaves to it. A step is cut after 20 s
 (revision 9.29): a relayer first sends for the depositors whose turn has come, reading and sending one after the other,
-then gives a turn to those that have none (their credits read by `getCertsDone`; whether the depositor has CS of its
-own is read when its turn comes), then sweeps. Each part takes on no claim after its share of the time (the sends 10 s
-while other work waits, the looks 12 s, the sweep 15 s), and always takes on its first. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day) and, while the
-table holds 128 or more, goes after those never tried, so that claims nobody can deliver hold nobody's place. Each
-delivery costs the relayer that sends it about 0.02 CS: with the thresholds of revision 9.27 the relayers pay it for
-every buyer's claim above 127 that its owner has not collected, more of them than before. The two thresholds leave a
-table at rest below 128 room for a wave of 600 new claims below 768.
+then gives a turn to those that have none (their credits read by `getCertsDone`), then sweeps. Each part takes on no
+claim after its share of the time (the sends 10 s while other work waits, the looks 12 s, or 2 s after the sends if those ran over, the sweep 15 s), and always
+takes on its first. A claim whose delivery was refused backs off (10 minutes, 1 hour, a day; the wait is of that claim: one that has changed since does not keep it) and goes after those never
+tried, so that claims nobody can deliver hold nobody's place. Each delivery costs the relayer that sends it about
+0.02 CS, and nobody refunds it: the relayers pay it for every claim of 0.1 CS or more that its owner has not collected
+within the minute. The two thresholds leave a table at rest below 128 room for a wave of 600 new claims below 768.
 
 In the same loop each relayer submits every signed vault update that has reached its signatures and is not
 applied yet, after a random delay of 0–120 s; the gas pool refunds the first submitter (D13). It also
@@ -3551,7 +3591,9 @@ decision that has become too old, proposes it again. An `off` change of a flag i
 30 days, when its entry is evicted; the watchdog alarms when one is still unrelayed near that age.
 
 **The vault's queue.** A queued claim is paid only by a call ([§6.3](#63-methods)), and the relayers make it from their
-submitter accounts, beside the button of the claim page. The gas is the relayer's: the pool refunds signed updates only.
+submitter accounts, beside the button of the claim page. The gas is the relayer's first: the pool refunds a call that
+paid at least one entry within the limits of a withdrawal ([§6.3](#63-methods), revision 9.36), and nothing at all while it
+is at its reserve.
 
 - **What is sent.** Only what an `eth_call` from the submitter on the latest state says pays at least one entry. The head
   of the line (the first entry from `queueHead` neither paid nor set aside) with `executeQueued(16)`; an entry behind a
@@ -3572,6 +3614,39 @@ submitter accounts, beside the button of the claim page. The gas is the relayer'
 - **Alarm** `queue-waiting`: an entry that could be paid has waited more than an hour. `status.json` and `ctl status`
   give the number of entries not paid and their sum. `queue_payments = false` switches the payments off; the count and
   the alarm stay.
+
+**The users' claims** (revision 9.35). `claim` is open to anyone and pays only the claim's `to`
+([§6.3](#63-methods)), so a relayer sends it for the user, from its registered submitter account: the USDC of a `kind 0`
+withdrawal reaches the address by itself. No contract changes. `kind 1` claims stay as in
+[§8.10](#810-migration).
+
+- **What is sent.** For each `kind 0` withdrawal this relayer signed and the vault has not claimed: the claim it signed,
+  with the signatures over exactly it of current vault signers, read from their claim files, once they are at least
+  `threshold()`. `claimed(id)` is read again and the call is simulated on the latest state right before it is sent, so
+  an id has one outcome, and a user who claimed by hand costs nobody anything.
+- **The whitelist majority.** A claim the vault would queue for want of it waits at most 2 minutes for more signatures,
+  then is sent anyway; the queue's payments pay it later.
+- **Turns.** As for the queue, with the order moved by the withdrawal's id and counted from the time the claim could be
+  sent: in the ordinary case one relayer advances the gas, once.
+- **Nothing is sent** under the conditions of the queue's payments: the vault paused, the watchdog not passed (§7.5), a
+  signed update waiting, the submitter below `min_submitter_pol`, a gas price above the relayer's highest, or a call the
+  vault would revert (USDC refusing the transfer among them; a claim that would only be queued transfers nothing and is
+  sent). A pause or an update takes the nonce of a claim payment that is not mined. A refused claim is tried after a
+  minute, then at twice the interval, at most once an hour, and holds up no other.
+- **Bounded.** A run reads 16 signed withdrawals from its place in the list and keeps the place in the store; at most 8
+  claims are on their way at once; at most 1,024 withdrawals with enough signatures are kept between runs. Withdrawals
+  signed before the upgrade are in the list.
+- **A payment left unmined.** A claim or queue payment also takes, at a raised price, the lowest nonce of one that has
+  stayed unmined for 3 minutes: another relayer may have paid what it carried, and all sent after it would wait behind
+  it. Pauses and updates keep their precedence.
+- **Cost.** About 260,000 gas for a claim with 3 members and 300,000 with 7 that the submitter pays itself; a refunded one
+  about 290,000 and 330,000, of which about 237,000 and 278,000 gas come back (at most 0.1 POL), so that 0.0016 POL at
+  30 gwei, 0.015 at 280 and 0.045 to 0.065 at 500 stay with the relayer. The relayer advances it all; at
+  `maxRefundPerHour` 2.5 POL the withdrawals share 1.25 POL of refunds an hour (relayer README, "Claiming withdrawals
+  for the users").
+- **Alarm** `claim-waiting`: a claim that could be sent has waited more than an hour. `status.json` and `ctl status` give
+  the number of withdrawals signed and not claimed. `claim_payments = false` switches it off; the claim page is the
+  fallback and stays.
 
 ### 7.11 Channel checksums
 
@@ -3753,8 +3828,9 @@ operator console, and re-send the certificates a target is missing. No order of 
 1. User calls `burnForEvm(100, 0xBob)` on Token: 0.5 to the fund, 99.5 burnt, burn request `id`.
 2. Relayers certify the request to Custody (`Burn`): record `id`.
 3. Relayers sign `Claim(id, 0, 0xBob, 99500000, 0, 0)` once the record is deep enough, and publish.
-4. The claim page fetches `T` signatures and Bob sends `claim`. Without a whitelist majority among the
-   signatures and above the rolling 1,000 USDC, it is queued for 24 hours, then `executeQueued`. If the
+4. A relayer collects `T` signatures and sends `claim` ([§7.10](#710-certificates-and-relays), the users' claims);
+   Bob does nothing. If no relayer does, the claim page fetches the signatures and Bob sends `claim`. Without a
+   whitelist majority among the signatures and above the rolling 1,000 USDC, it is queued for 24 hours, then `executeQueued`. If the
    rolling daily cap is full it waits in the queue. A single withdrawal never exceeds the daily cap: larger
    amounts are split into several burns.
 
@@ -3763,7 +3839,8 @@ operator console, and re-send the certificates a target is missing. No order of 
 - Ask: Carol sends 10,000 CS to Exchange with user data `ask|0.01` → ask id.
 - Buy: Alice calls `toExchange(101, 0)` on Token; once the credit is relayed, Exchange takes Carol's ask:
   100 csUSDC as a debit to Carol, 0.1 swap fee as a debit to the fund, the unspent rest as a debit to Alice;
-  10,000 CS to Alice's claim in Exchange; she calls `claimCs()` there.
+  10,000 CS to Alice's claim in Exchange; a relayer delivers them a minute later (`deliverCs`), or she calls
+  `claimCs()` there herself.
 - Without bids in this revision (Q1), a CS holder who wants csUSDC places an ask and waits for a buyer, the
   conversions or the buyback.
 
@@ -3966,8 +4043,9 @@ false alarm never locks users out.
 | Fewer than 3 signers on the vault | The vault refuses new deposits (L5); claims continue |
 | One relayer malicious | Cannot reach `T`; false claim signature → proven in Custody in any state and slashed in Bonds by the `FalseClaim` the honest majority relays; wrong mint signature → orphan mark, mint unaffected (H1) |
 | One relayer pausing repeatedly | Once per 7 days; an unfounded pause makes it `Inactive` |
+| No relayer sends a user's claim (none has POL above `min_submitter_pol`, the vault is paused, `claim_payments` off everywhere) | The signatures stay published: the user claims with the claim page, paying the gas; `claim-waiting` after an hour; a claim sent by two relayers at once costs one of them a reverted transaction and pays the user once (revision 9.35) |
 | Nobody submits a signed update to the vault | Every relayer's loop submits it after a random delay and is refunded from the gas pool; a relayer with no POL is visible in the digests; the claim page offers a signer set or an unpause after 1 hour and a pause after 5 minutes ([§4](#4-architecture)); if the pool is empty the update still applies, at the submitter's cost (D13) |
-| Gas pool drained by spam submissions | Only state-changing first submissions are refunded, at most `maxRefundPerTx` each and `maxRefundPerHour` in total, at a capped gas price; signed updates cannot be made up without the threshold (D13) |
+| Gas pool drained by spam submissions | Only state-changing first submissions are refunded, at most `maxRefundPerTx` each and `maxRefundPerHour` in total, at a capped gas price; signed updates cannot be made up without the threshold (D13). Withdrawals, which anyone can make many and small (each needs a burn on Credits and its fee), are refunded at most 0.1 POL a payment, only above half of `gasPoolTarget` and within half of `maxRefundPerHour`: they cannot use up what a pause or an update is refunded from (revision 9.36) |
 | A relayer server is compromised | The attacker gets the node wallet key, the Polygon signing key and the submitter account. **Can:** act as that relayer (approve, sign, attest, submit digests, vote, pause once), spend the little CS and POL on the server, get the relayer slashed; proofs and the threshold apply as for one malicious relayer. **Cannot** (D15): leave, change `csReturn`, rotate the signing key (all need the Polygon wallet's signature), or take the CS bond or the rewards (credited only to `csReturn`); there is no USDC bond (D18). A successful appeal after a slash returns the bond to `csReturn`. The operator rotates the key or leaves with the Polygon wallet |
 | Threshold malicious | Paid false claims at the normal rate (1,000 USDC per 24 h without a whitelist majority, the daily cap with one) up to the vault cap; a single pause does not stop small claims (D2); a second distinct pauser makes a full pause that does (D9), which the coalition cannot lift where `T < U`; proofs slash the signers; [§3.3](#33-what-is-not-protected) |
 | Relayer restart | Cursors and "submitted first" records; duplicates are ignored |
@@ -4012,7 +4090,7 @@ false alarm never locks users out.
 | Peers' HTTPS endpoints unreachable | Signatures posted on chain with Registry's `post` |
 | A majority certifies a `Burn` that differs from Token's request | Watchdog pause (I1, I3); an invented withdrawal, or one user's withdrawal destroyed, reimbursable from the reserve by its Token request ([§3.3](#33-what-is-not-protected) item 18) |
 | 512 burns, credits or debits in a minute (C1, N2) | Accepted; older records leave the source and stay in the relayers' archives and the call history, certified after a replay; nothing is lost and nobody is refused |
-| Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim untouched for 30 days, and from 128 claims up younger ones, so buys and conversions keep finding room below 768 (up to 16 per cycle and relayer; claims that arrive faster than they go wait); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
+| Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim of 0.1 CS or more untouched for 1 minute and every smaller one untouched for 30 days, and from 128 claims up younger small ones, so buys and conversions keep finding room below 768 (up to 16 per cycle and relayer; claims that arrive faster than they go wait); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
 | A bug leaves a shortfall (N3, P3) | The debit range is refused and the channel stops; Token paused by the watchdog; the channel resumes when the bug is repaired or after a `voidShortfall` decision (at least 21 days; Token must be unpaused for it to apply, item 28), once the bug and the owed amounts are published |
 | A stranger links a first-wave Bonds and relays `FalseClaim`s or a `SignerSet` adding honest node wallets (review C-1) | Refused or without effect: every bond but the bonds of the keys that signed the stranger's genesis is inert until its owner locks it, a founder that its set 0 names included (review N-1); owners withdraw; Bonds is redeployed |
 | `block` reaches Token before Mint with mint orders pending (review C-2) | Each order is credited in full to its `to` when it reaches Token |
@@ -4091,7 +4169,8 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 19. **Bonds:** slash reserve CS leave only by a `reserve` decision certified at `ceil(2N/3)` and held 7 days
     (D4, N4).
 20. `address(this).balance ≥ gasPool`; POL leaves the vault only as refunds to registered submitters, each ≤
-    `maxRefundPerTx`, and never touches users' USDC (D13, F6, F14).
+    `maxRefundPerTx`, and never touches users' USDC (D13, F6, F14). The refund of a withdrawal never takes the pool
+    below half of `gasPoolTarget` (§6.3).
 21. Every active relayer's node wallet, Polygon wallet and Polygon signing key are bound by `Bind` signatures
     verified in Registry, and in Bonds for its bond (D14).
 22. A relayer's CS bond and owner share of rewards are credited only to its `csReturn`; `csReturn` changes
@@ -4198,8 +4277,8 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | `bridgeFee` (the minimum) | 0.05 csUSDC | vote | ≤ 1 csUSDC |
 | `bridgeFeeRate` | 0.005 (0.5 %) | vote (majority; a raise waits 7 days, a cut applies at once) | 0 to 0.01, at most 6 decimals |
 | Swap fee | 0.1 % (taker) | vote | ≤ 1 % |
-| Gas fee on deposits (D13) | 0.1 POL at launch (owner, 2026-12-24; 0.01 POL before), 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5); rationale: about two typical updates' gas, so 500 deposits fill the target, and the pool, which pays the relayers' gas for the vault, is full early; it is the code's top, which is inclusive, so a vote can only lower it | vote, then `GasParams` | ≤ 0.1 POL |
-| Gas pool target | 50 POL; rationale: about 1,000 vault updates at a typical 0.05 POL each | vote | ≤ 500 POL |
+| Gas fee on deposits (D13) | 0.1 POL at launch (owner, 2026-12-24; 0.01 POL before), 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5); rationale: about two typical updates' gas, so 200 deposits fill the target, and the pool, which pays the relayers' gas for the vault, is full early; it is the code's top, which is inclusive, so a vote can only lower it | vote, then `GasParams` | ≤ 0.1 POL |
+| Gas pool target | 20 POL (owner, 2026-12-30; 50 POL before); rationale: the refunds of withdrawals start after about 100 deposits, and the reserve of 10 POL is ten refunds at the per-call cap, some 200 vault updates at a typical 0.05 POL. Half of it is the reserve that withdrawals are never refunded from ([§6.3](#63-methods)) | vote | ≤ 500 POL |
 | Refund caps | 1 POL per call (owner, 2026-12-25; covers 2,000,000 gas at 500 gwei), 2.5 POL per hour (two and a half calls at the per-call cap), gas price ≤ 500 gwei (Polygon PoS usually runs at tens to a few hundred gwei); only registered submitters; stipend 50,000 gas (F6) | vote | ≤ 5 POL, ≤ 25 POL, ≤ 5,000 gwei |
 | Submit delay of relayers | vault updates: random 0–120 s; certificates to Credits: turns of 15 s ([§7.10](#710-certificates-and-relays)) | relayer software | — |
 | Price band down / up (D11) | 5 % / 20 % per UTC day around `refPrice`; since revision 9.6 applied by the relayers in `BandDay` | vote | down 1–20 %, up 5–100 % (`BAND_DOWN_MAX` 20 %, `BAND_UP_MAX` 100 %, the ratchet Exchange checks per elapsed day, [§5.7.3](#573-asks-and-band)) |
@@ -4243,7 +4322,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | only after a bug: the debit range is refused and counted, the channel stops until `EXCHANGE` covers it or `voidShortfall` (two thirds, 7 days; ≤ 64 debit ids) voids the named debits (C1, N3, P3; revision 9.6) | code | — |
-| Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first, and from 128 claims up younger ones (not within 10 minutes of their last change below 256) until the table is below 128 (revisions 9.21 and 9.27), at about 0.02 CS a claim to the sending relayer; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
+| Claims (Exchange) | relayers deliver a depositor's claim at once, every other claim of 0.1 CS or more untouched for 1 minute and every smaller one (from 0.001 CS) untouched for 30 days, up to 16 per cycle, oldest first, and from 128 claims up younger small ones (not within 10 minutes of their last change below 256) until the table is below 128 (revisions 9.21, 9.27 and 9.34), at about 0.02 CS a claim to the sending relayer; a claim untouched for 180 days may be evicted to the CS dust by a new claim when the table holds 768 claims or more; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
 | Channel checksums | one counter and order-independent accumulator per channel end; alarm when the accumulators differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate in a contract; a failure of the watchdog only for a record applied and never issued on `mintOrders`, `credits`, `payouts` ([§7.11](#711-channel-checksums)) | code / relayer software | — |
 | `slashUnbound` grace | 7 days after Bonds applied the set (N5) | code | — |
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |
@@ -4530,7 +4609,7 @@ These need a decision by the project owner. Until then the text follows the curr
 | D10 | Bootstrap protection (N6) | **Decided 2026-11-06: (a).** Operational defence only (publish the Credits address after the link, with the founders' node wallets; `activateBootstrap` callable only by an applicant). Owner's assessment: a takeover needs several strangers with 1M CS (500,000 CS since D18) of one-year delegations each and gains nothing, so it is not expected; if it happens, the project redeploys and no user funds are at risk | — | — |
 | D11 | Price band (owner's proposal, 2026-11-06) | **Decided 2026-11-06.** Asks and bids within −5 % / +20 % of a daily reference price (previous day's VWAP of fills ≥ 100 csUSDC; the conservative price at the opening); anti-freeze decay after 3 idle days; all configurable by vote within hard caps ([§5.9](#573-asks-and-band)). Refines D1: free market inside the band | — | — |
 | D12 | Return of a relayer's USDC bond (owner, 2026-11-06) | **Decided 2026-11-06.** The Polygon return address is fixed when the bond is first paid; after leaving, the bond is released with the relayers' signatures from 30 days, or by the relayer alone with `reclaimBond` from 60 days if no slash reached the vault. *Superseded by D18 (2026-12-08): there is no USDC bond; `depositBond`, `releaseBond`, `reclaimBond` and `slashBond` are removed.* | — | — |
-| D13 | Gas for vault updates (owner, 2026-11-06) | **Decided 2026-11-06; fee changed 2026-12-24.** A small POL fee on deposits (0.1 POL at launch by the owner's decision of 2026-12-24, the top the code allows, so that a vote can only lower it; 0.01 POL before; 0 while the pool holds 50 POL; originally 0.0001 BNB and 0.05 BNB on BSC, converted by D23) fills a gas pool in the vault that refunds whoever submits a signed update; relayers submit automatically after a random delay; no USDC→POL conversion in the vault (a DEX call would add attack surface, sandwich risk and a dependency) ([§6.3](#63-methods)) | — | — |
+| D13 | Gas for vault updates (owner, 2026-11-06) | **Decided 2026-11-06; fee changed 2026-12-24.** A small POL fee on deposits (0.1 POL at launch by the owner's decision of 2026-12-24, the top the code allows, so that a vote can only lower it; 0.01 POL before; 0 while the pool holds its target, 20 POL since 2026-12-30 (50 before); originally 0.0001 BNB and 0.05 BNB on BSC, converted by D23) fills a gas pool in the vault that refunds whoever submits a signed update; relayers submit automatically after a random delay; no USDC→POL conversion in the vault (a DEX call would add attack surface, sandwich risk and a dependency) ([§6.3](#63-methods)) | — | — |
 | D14 | Relayer wallets (owner, 2026-11-06) | **Decided 2026-11-06.** Two wallets per relayer: the node wallet on Credits (bond, delegations, Credits transactions, rewards) and a Polygon wallet (POL, USDC bond, refunds, bond return; *the USDC bond is removed by D18*); the software generates a Polygon signing key with no funds; the three are bound by `Bind` signatures the Credits contract verifies; no separate operator or owner wallet ([§4.1](#41-identities-of-a-relayer), [§7.8](#78-keys)) | — | — |
 | D15 | Node wallet is a hot key (F1, third review) | **Decided 2026-11-06: (A).** A Credits `csReturn` address is part of `Bind`, signed by the cold Polygon wallet; the CS bond and the owner share of rewards are credited there; `setRelayerReturn` and `leave` need a Polygon-wallet signature with the next `bindNonce`; a successful appeal returns the bond to `csReturn` ([§4.1](#41-identities-of-a-relayer), [§3.2](#32-what-is-protected)) | — | — |
 | D16 | Expiry of a full pause (F4, third review) | **Decided 2026-11-06: (A).** A full pause started by a second pauser lasts at most 72 hours, then falls back to the single-level pause of D2 unless a third distinct relayer renews it (counting as its one pause per 7 days); the `mint-mismatch` full pause is unchanged ([§8.9](#89-pause-and-unpause)) | — | — |
@@ -5046,7 +5125,7 @@ must lie between 0.019 and 0.024.
 | 3 | R1 and R2 read deposit 0 in a finalized block and sign `Mint`. R3 is offline. Two signatures = `T`: R1 submits `mint` to Mint, which records mint order 0; 10 blocks later R1 and R2 sign the `MintOrder` and R2 relays it to Token | — | 100 minted: 0.502 fee (bridge fee 0.5 and the conversion's swap fee) → fund; 1.988 → `EXCHANGE` (conversion credit); 97.51 → Alice | — |
 | 3a | R2 relays the conversion credit; Exchange buys from Bob's ask at 0.020; the debits are relayed back to Token | — | `EXCHANGE` → Bob ≈ 1.988 | escrow → Alice (claimable in Exchange): ≈ 99.40 |
 | 4 | R3 comes back and sends its signature to Mint with `reportMintSigs`: it counts for participation, nothing else happens | — | — | — |
-| 5 | Alice calls `claimCs()` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.40 |
+| 5 | A relayer calls `deliverCs(Alice)` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.40 |
 | 6 | Carol deposits 500 USDC (id 1) with the 0.1 POL gas fee; R2 and R3 sign, the mint and the conversion are relayed | Carol → vault: 500; Carol → gas pool: 0.1 POL | 500 minted: 2.5 → fund, ≈ 9.94 → Bob, ≈ 0.01 → fund, 487.55 → Carol | escrow → Carol: ≈ 497.00 |
 | 7 | Carol calls `toExchange(200.20, 0.020)` on Token; the credit is relayed; Exchange takes 10,000 CS of Bob's ask; the debits are relayed | — | Carol → `EXCHANGE`: 200.20; then → Bob: 200; → fund: 0.20 | escrow → Carol (claimable): 10,000 |
 | 8 | Bob calls `burnForEvm(200, 0xBob)` on Token: burn request id 0; R1 relays it to Custody as withdrawal record 0 | — | 1.00 → fund; 199.00 burned | — |
@@ -5066,7 +5145,7 @@ must lie between 0.019 and 0.024.
 | Fee fund | — | ≈ 4.21 | — |
 | **csUSDC in circulation** | | **401.00** | |
 
-The main invariant holds: 401.00 csUSDC in circulation = 401.00 USDC of users in the vault. The gas pool is POL kept apart; it only pays refunds for updates sent to the vault.
+The main invariant holds: 401.00 csUSDC in circulation = 401.00 USDC of users in the vault. The gas pool is POL kept apart; it only pays refunds for updates sent to the vault and for withdrawals. Bob sent his own claim (step 10), which is never refunded; had a relayer sent it, the pool, below half of its 20 POL target, would still have refunded nothing ([§6.3](#63-methods)).
 
 **Rewards.** For the epoch of these deposits they are zero: a slice spends what the fund held at the epoch's start, and it was
 empty (revision 9.12). The fund of 4.21 csUSDC is spent in the next epoch, as follows. In every hour slot Token sends 1/168 of the epoch's fund to Exchange as

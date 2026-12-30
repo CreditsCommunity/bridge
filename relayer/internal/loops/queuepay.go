@@ -1,7 +1,7 @@
 package loops
 
 // The relayers pay the vault's queue (spec 6.3, 7.10): a claim the vault queued is paid by executeQueued or
-// executeQueuedFrom, which anyone may call and the gas pool does not refund. The submitter sends a call only when an
+// executeQueuedFrom, which anyone may call and the gas pool refunds within limits. The submitter sends a call only when an
 // eth_call of it says it pays at least one entry. Relayers take turns, in an order of the vault's signers, so that one
 // pays and not all.
 

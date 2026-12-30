@@ -202,6 +202,9 @@ func pauseLines(p *page, s control.Status) {
 	if x := s.Queue; x != nil {
 		p.say("vault queue: %d claims waiting, %s USDC", x.Waiting, x.USDC)
 	}
+	if n := s.ClaimsWaiting; n > 0 {
+		p.say("withdrawals signed and not claimed: %d", n)
+	}
 	if m := s.Mint; m != nil && m.Mismatch {
 		p.warn("Mint is in mismatch: %s", m.Duty)
 	}

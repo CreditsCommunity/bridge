@@ -25,7 +25,7 @@ type QueueCall struct {
 	From, Count uint64
 }
 
-// QueuePayer is a Submitter that pays the vault's queue. The vault does not refund it.
+// QueuePayer is a Submitter that pays the vault's queue. The vault refunds it within limits.
 type QueuePayer interface {
 	// SimulateQueued is an eth_call of the call from the submitter on the latest state: how many entries it would pay,
 	// the least any source says. A call the vault reverts is ErrReverted.
@@ -34,7 +34,7 @@ type QueuePayer interface {
 	SubmitQueued(ctx context.Context, call QueueCall) (common.Hash, error)
 }
 
-// queueKind is the kind of a queue payment in the sent log: what an update takes the nonce of.
+// queueKind is the kind of a queue payment in the sent log: what an update takes the nonce of (yields).
 const queueKind = "queue"
 
 func (r *vaultReader) QueueState(ctx context.Context, block uint64) (QueueState, error) {

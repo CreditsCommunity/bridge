@@ -37,7 +37,7 @@ func networkLive(e *harness.Env) []Scenario {
 				return "", err
 			}
 			left = &harness.LiveWithdrawal{ID: id, To: liveRecipient}
-			return fmt.Sprintf("withdrawal %d of %s csUSDC to %s is left to be claimed", id, burnAmount, liveRecipient), nil
+			return fmt.Sprintf("withdrawal %d of %s csUSDC to %s recorded: the relayers claim it", id, burnAmount, liveRecipient), nil
 		}},
 		Scenario{"an-empty-book", func(ctx context.Context) (string, error) {
 			// what the first deposit's conversion did not buy is still offered: the network starts with no offer

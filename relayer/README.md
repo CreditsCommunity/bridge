@@ -859,8 +859,8 @@ among them, separated by spaces. Without ten different keys the page offers noth
 - **What it trusts:** that configuration, and what the vault and its `usdc()` answer through the user's wallet. It asks
   no server (`connect-src 'none'`).
 - **The Credits address** must be canonical base58 of 32 bytes, not zero, none of the ten contracts, and an ed25519
-  public key; the function that sends checks it again. A Credits address has no checksum, so this finds about half of
-  the typing errors, and a wrong address cannot be undone. No field has a length limit that would cut a pasted text.
+  public key (a point of the prime-order subgroup); the function that sends checks it again. A Credits address has no
+  checksum: the page catches most typing errors, not all, and a wrong address cannot be undone. No field has a length limit that would cut a pasted text.
 - **Before a wallet request:** the network and the vault's domain separator, that deposits are open, the minimum, the
   room under the cap, the account's USDC and POL. The person reviews these and ticks that the address is theirs; a
   change of a field, the account or the chain voids the review.

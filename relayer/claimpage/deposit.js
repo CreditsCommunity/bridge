@@ -147,26 +147,55 @@ function power(base, exponent) {
   return out;
 }
 
-// Whether key is an ed25519 public key as RFC 8032 decodes one (5.1.3): y below p, and a point of the curve has it.
-function onCurve(key) {
-  const n = BigInt(lib().hexlify(Uint8Array.from(key).reverse()));
-  const sign = n >> 255n;
-  const y = n & ((1n << 255n) - 1n);
+const D = ((P - 121665n) * power(121666n, P - 2n)) % P;
+const SQRT_MINUS_1 = power(2n, (P - 1n) / 4n);
+const L = (1n << 252n) + 27742317777372353535851937790883648493n; // the order of the base point
+
+// a + b in extended coordinates [X, Y, Z, T], the formulas that hold for every two points of this curve, a = b too
+function add([x1, y1, z1, t1], [x2, y2, z2, t2]) {
+  const a = ((y1 - x1 + P) * (y2 - x2 + P)) % P;
+  const b = ((y1 + x1) * (y2 + x2)) % P;
+  const c = (((2n * D * t1) % P) * t2) % P;
+  const d = (2n * z1 * z2) % P;
+  const e = b - a + P;
+  const f = d - c + P;
+  const g = d + c;
+  const h = b + a;
+  return [(e * f) % P, (g * h) % P, (f * g) % P, (e * h) % P];
+}
+
+const isIdentity = ([x, y, z]) => x === 0n && y === z;
+
+// Whether key is one an ed25519 private key can have: a point of the curve with y below p (RFC 8032, 5.1.3), in the
+// subgroup of order L, and not its identity. The sign of x does not matter: a point and its negative are in the same
+// subgroups.
+function isPublicKey(key) {
+  const y = BigInt(lib().hexlify(Uint8Array.from(key).reverse())) & ((1n << 255n) - 1n);
   if (y >= P) return false;
-  const d = ((P - 121665n) * power(121666n, P - 2n)) % P;
   const y2 = (y * y) % P;
   const u = (y2 + P - 1n) % P;
-  const v = (d * y2 + 1n) % P; // never 0: -1/d is not a square
+  const v = (D * y2 + 1n) % P; // never 0: -1/d is not a square
   const v3 = (((v * v) % P) * v) % P;
-  const x = (((u * v3) % P) * power((((u * v3) % P) * v3 % P) * v % P, (P - 5n) / 8n)) % P;
+  const uv3 = (u * v3) % P;
+  let x = (uv3 * power((((uv3 * v3) % P) * v) % P, (P - 5n) / 8n)) % P;
   const vx2 = (((v * x) % P) * x) % P;
-  if (vx2 !== u && vx2 !== (P - u) % P) return false;
-  return !(u === 0n && sign === 1n); // x = 0 has no negative
+  if (vx2 !== u) {
+    if (vx2 !== (P - u) % P) return false; // no x: not on the curve
+    x = (x * SQRT_MINUS_1) % P;
+  }
+  const point = [x, y, 1n, (x * y) % P];
+  if (isIdentity(point)) return false;
+  let sum = [0n, 1n, 1n, 0n];
+  for (let bit = 252n; bit >= 0n; bit--) {
+    sum = add(sum, sum);
+    if ((L >> bit) & 1n) sum = add(sum, point);
+  }
+  return isIdentity(sum);
 }
 
 /**
  * The 32 bytes (hex) of a Credits wallet's address, for a deposit. A Credits address has no checksum, so this cannot
- * find every typing error: it refuses what no wallet can have, and the bridge's own contracts.
+ * find every typing error: it refuses what no wallet can have (most mistyped addresses) and the bridge's own contracts.
  */
 export function parseCreditsAddress(text, config) {
   if (!tenContracts(config?.contracts)) throw notConfigured();
@@ -180,7 +209,7 @@ export function parseCreditsAddress(text, config) {
   if (config.contracts.includes(trimmed)) {
     throw new Error('That is a contract of the bridge, not a wallet: a deposit to it would be lost.');
   }
-  if (!onCurve(key)) {
+  if (!isPublicKey(key)) {
     throw new Error('That is not a Credits address (it is not a valid key): check it character by character.');
   }
   return lib().hexlify(key);

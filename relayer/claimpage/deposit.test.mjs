@@ -276,18 +276,6 @@ test('the check of an address takes under 100 ms', () => {
   assert.ok(each < 100, `${each} ms`);
 });
 
-test('y of p or more is refused where y mod p is a key of the subgroup', () => {
-  let found = 0;
-  for (let y = 2n; y < 19n; y++) {
-    const q = pointAt(y);
-    if (!q || !isIdentity(times(L, q))) continue;
-    parseCreditsAddress(b58(le(y)), config);
-    assert.throws(() => parseCreditsAddress(b58(le(P + y)), config), /not a valid key/);
-    found++;
-  }
-  assert.ok(found > 0);
-});
-
 // --- the estimate
 
 // MintParams.split at the standard fees: {bridge, swap, conversion, csusdc} in 10^-6

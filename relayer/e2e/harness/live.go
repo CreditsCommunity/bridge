@@ -74,6 +74,7 @@ type LiveInfo struct {
 	AnvilRPC    string            `json:"anvil_rpc"`
 	ChainID     int               `json:"chain_id"`
 	ClaimPage   string            `json:"claim_page"`
+	DepositPage string            `json:"depositPage"`
 	Ends        time.Time         `json:"ends"`
 	Withdrawal  *LiveWithdrawal   `json:"test_withdrawal,omitempty"`
 }
@@ -517,6 +518,7 @@ type LiveStatus struct {
 	Exposed       []string      `json:"listeningBeyondLoopback"`
 	Left          time.Duration `json:"-"`
 	HoursLeft     float64       `json:"hoursLeft"`
+	DepositPage   string        `json:"depositPage"`
 }
 
 // Ready says why the network cannot be traded on, nil when it can.
@@ -715,7 +717,7 @@ func (e *Env) GoLive(ctx context.Context, dir string, port int, ends time.Time, 
 	page := filepath.Join(dir, "claim")
 	if err := claimPageCopy(filepath.Join(e.opts.repo, "relayer", "claimpage"), page, map[string]string{
 		"bridge-chain-id": strconv.Itoa(chainID), "bridge-vault": e.Vault.Hex(), "bridge-registry": c.Registry,
-		"bridge-token": c.Token}); err != nil {
+		"bridge-token": c.Token, "bridge-contracts": strings.Join(e.Contracts10(), " ")}); err != nil {
 		return none, err
 	}
 	var listens []string
@@ -744,7 +746,8 @@ func (e *Env) GoLive(ctx context.Context, dir string, port int, ends time.Time, 
 	}
 	info := LiveInfo{NetworkUUID: strconv.FormatUint(uuid, 10), Nodes: nodes, Relayers: listens, Contracts: contracts,
 		Token: c.Token, Exchange: c.Exchange, Vault: strings.ToLower(e.Vault.Hex()), USDC: e.usdc(), AnvilRPC: e.Anvil.URL,
-		ChainID: chainID, ClaimPage: "http://" + address + "/claim/", Ends: ends.UTC().Truncate(time.Second),
+		ChainID: chainID, ClaimPage: "http://" + address + "/claim/",
+		DepositPage: "http://" + address + "/claim/deposit.html", Ends: ends.UTC().Truncate(time.Second),
 		Withdrawal: withdrawal}
 	return info, WriteLiveFiles(dir, info)
 }
@@ -822,7 +825,7 @@ func loadABI(out, file, name string) (abi.ABI, error) {
 
 // Status is what status shows of the live network of dir.
 func (e *Env) Status(ctx context.Context, dir string, info LiveInfo) (LiveStatus, error) {
-	s := LiveStatus{Left: time.Until(info.Ends), BandDay: -1}
+	s := LiveStatus{Left: time.Until(info.Ends), BandDay: -1, DepositPage: info.DepositPage}
 	s.HoursLeft = math.Round(s.Left.Hours()*100) / 100
 	for _, n := range info.Nodes {
 		head := int64(-1)

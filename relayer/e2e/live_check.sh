@@ -45,6 +45,26 @@ assert "private" not in json.dumps([live, wallet]).lower()
 print("files agree with the nodes' uuid", live["network_uuid"])
 PY
 
+# the deposit page is served, with its script, and configured for this bridge
+python3 -I - "$dir" <<'PY'
+import json, os, re, sys, urllib.request
+live = json.load(open(os.path.join(sys.argv[1], "live.json")))
+status = json.load(open(os.path.join(sys.argv[1], "status.json")))
+url = live["depositPage"]
+assert url == live["claim_page"] + "deposit.html" == status["depositPage"], url
+get = lambda u: urllib.request.urlopen(u, timeout=30).read().decode()
+page = get(url)
+metas = dict(re.findall(r'<meta name="(bridge-[a-z-]+)" content="([^"]*)">', page))
+names = ["registry", "bonds", "token", "mint", "custody", "exchange", "attest", "tally", "gov", "rewards"]
+assert metas["bridge-chain-id"] == str(live["chain_id"]), metas
+assert metas["bridge-vault"].lower() == live["vault"], metas
+assert metas["bridge-registry"] == live["contracts"]["registry"], metas
+assert metas["bridge-contracts"].split(" ") == [live["contracts"][n] for n in names], metas
+assert "sendDeposit" in get(live["claim_page"] + "deposit.js")
+get(live["claim_page"] + "vendor/ethers-6.13.4.umd.min.js")
+print("the deposit page is served and configured", url)
+PY
+
 figures() { # NAME FROM TO
   { echo "### $1"; echo '```'; "$dir/build/bin/relayer-e2e" live -dir "$dir" figures "$2" "$3"; echo '```'; } |
     tee -a "$summary"

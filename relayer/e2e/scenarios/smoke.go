@@ -66,7 +66,8 @@ func smoke(e *harness.Env) []Scenario {
 			if err != nil {
 				return "", err
 			}
-			id, err := e.DepositUSDC(ctx, polygon, deposit, user.Public(), 30_000)
+			// made with the deposit page's code, as a person makes it
+			id, err := e.DepositViaPage(ctx, polygon, deposit, user.Public(), 30_000)
 			if err != nil {
 				return "", err
 			}
@@ -91,7 +92,7 @@ func smoke(e *harness.Env) []Scenario {
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("deposit %d minted; %s csUSDC credited; %s CS bought by the conversion and delivered", id,
+			return fmt.Sprintf("deposit %d made with the page and minted; %s csUSDC credited; %s CS bought by the conversion and delivered", id,
 				credited, after-before), nil
 		}},
 		{"withdrawal", func(ctx context.Context) (string, error) {

@@ -233,6 +233,23 @@ export function estimate(amount) {
   return { bridge, swap, conversion: budget - swap, csusdc: rest - budget };
 }
 
+// value in csUSDC with two decimals: figures to read, never to send
+function cents(value) {
+  const c = (value + 5_000n) / 10_000n;
+  return c === 0n && value > 0n ? 'less than 0.01' : `about ${units(c, 2)}`;
+}
+
+/** What a deposit of amount costs and gives, in a few words, as [name, value]; pol is the vault's fee once it is read. */
+export function quoteRows(amount, pol = null) {
+  const e = estimate(amount);
+  return [
+    ['You receive', `${cents(e.csusdc)} csUSDC`],
+    ['And, for fees on Credits', `CS worth ${cents(e.conversion)} csUSDC`],
+    ['Fees', `${cents(e.bridge + e.swap)} USDC, ${pol === null ? `up to ${units(MAX_GAS_FEE, 18)}` : units(pol, 18)} POL `
+      + 'and the Polygon gas'],
+  ];
+}
+
 // --- the vault and USDC, through the user's wallet
 
 async function read(request, to, iface, name, ...args) {
@@ -525,25 +542,27 @@ export function outcomeText({ status, hash, id }) {
 
 const NETWORKS = { 137: 'Polygon PoS', 80002: 'Polygon Amoy (test network)' };
 
-/** The rows of the review, as [name, value]. */
-export function reviewRows(review, config) {
-  const e = review.estimate;
+/** What the person checks in the review, as [name, value]. */
+export function reviewRows(review) {
+  return [
+    ['You deposit', `${usd(review.amount)} USDC`],
+    ['From your account', review.from],
+    ['To this Credits address', review.address],
+    ...quoteRows(review.amount, review.fee),
+    ...(review.maxCsPrice ? [['Highest price per CS', `${usd(review.maxCsPrice)} csUSDC`]] : []),
+    ['Your wallet asks', review.allowance < review.amount ? 'twice: to approve this exact amount, then to deposit'
+      : 'once: to deposit'],
+  ];
+}
+
+/** The technical details of the review, as [name, value]. */
+export function detailRows(review, config) {
   return [
     ['Network', `${NETWORKS[config.chainId] ?? 'chain'} (chain id ${config.chainId})`],
     ['Vault', config.vault],
     ['USDC contract', review.usdc],
-    ['From your account', review.from],
-    ['Amount', `${usd(review.amount)} USDC`],
-    ['POL sent with it', `${units(review.fee, 18)} POL (gas comes on top)`],
-    ['To this Credits address', review.address],
-    ['Highest price per CS', review.maxCsPrice ? `${usd(review.maxCsPrice)} csUSDC` : 'no limit'],
-    ['Bridge fee', `about ${usd(e.bridge)} csUSDC at the standard fees`],
-    ['csUSDC you receive', `about ${usd(e.csusdc)} csUSDC at the standard fees`],
-    ['Turned into CS', `about ${usd(e.conversion)} csUSDC, plus a swap fee of about ${usd(e.swap)} csUSDC; what finds `
-      + 'no CS for sale comes back as csUSDC'],
     ['Your USDC now', `${usd(review.balance)} USDC`],
     ['Your POL now', `${units(review.pol, 18)} POL`],
-    ['Wallet requests', review.allowance < review.amount ? '2: approve this exact amount, then deposit' : '1: deposit'],
   ];
 }
 
@@ -567,8 +586,7 @@ function boot() {
   } catch (err) {
     return say(err.message, true);
   }
-  rows($('about'), [['Network', `${NETWORKS[config.chainId] ?? 'chain'} (chain id ${config.chainId})`],
-    ['Vault', config.vault]]);
+  rows($('about'), [['Network', `${NETWORKS[config.chainId] ?? 'chain'} (chain id ${config.chainId})`]]);
   if (!window.ethereum) {
     return say('No wallet found. Open this page in a browser with a Polygon wallet, or in your wallet’s browser.', true);
   }
@@ -586,6 +604,17 @@ function boot() {
     for (const id of ['amount', 'address', 'price']) $(id).disabled = on;
     $('review').disabled = on;
   };
+  // the costs beside the amount, as it is typed; nothing while it is no amount, or while the review says them
+  const quote = () => {
+    let costs = null;
+    try {
+      costs = quoteRows(parseAmount($('amount').value));
+    } catch {
+      // still being typed: the review says what is wrong
+    }
+    if (costs) rows($('costs'), costs);
+    $('quote').hidden = !costs || review !== null;
+  };
   const reset = () => {
     turn++;
     if (review) review.voided = true; // a send under way asks the wallet for nothing more
@@ -594,6 +623,7 @@ function boot() {
     $('mine').checked = false;
     $('send').disabled = true;
     $('switch').hidden = true;
+    quote();
   };
   const failed = (err) => {
     say(err.message, true);
@@ -653,7 +683,9 @@ function boot() {
       const got = await loadDeposit({ config, request, from, amount, address, maxCsPrice });
       if (mine !== turn) return;
       review = got;
-      rows($('details'), reviewRows(got, config));
+      quote();
+      rows($('details'), reviewRows(got));
+      rows($('more'), detailRows(got, config));
       $('result').hidden = false;
       say('Check every line below, then tick the box.');
     } catch (err) {

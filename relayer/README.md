@@ -860,14 +860,17 @@ among them, separated by spaces. Without ten different keys the page offers noth
   no server (`connect-src 'none'`).
 - **The Credits address** must be canonical base58 of 32 bytes, not zero, none of the ten contracts, and an ed25519
   public key (a point of the prime-order subgroup); the function that sends checks it again. A Credits address has no
-  checksum: the page catches most typing errors, not all, and a wrong address cannot be undone. No field has a length limit that would cut a pasted text.
+  checksum: the page catches most typing errors, not all, and a wrong address cannot be undone. No field has a length
+  limit that would cut a pasted text.
 - **Before a wallet request:** the network and the vault's domain separator, that deposits are open, the minimum, the
   room under the cap, the account's USDC and POL. The person reviews these and ticks that the address is theirs; a
   change of a field, the account or the chain voids the review.
 - **Sending:** an approval of exactly the amount if the allowance is short, then `deposit`, each simulated first. The
   POL sent is `gasFee()`, or 0 while the pool holds at least 1.5 times its target; if it changed since the review,
   nothing is sent. One review sends one deposit: with no receipt in time the page says not to send again.
-- The bridge fee and the amount turned into CS are estimates at the standard fees: the page cannot read Credits.
+- **Costs:** beside the amount, as it is typed: the csUSDC and the CS to receive and the fees. They are estimates at the
+  standard fees: the page cannot read Credits. Network, vault, USDC contract and balances are under the review's
+  "Technical details".
 
 **Signing page.** `sign.html` is where a relayer operator signs with the Polygon wallet what `relayer setup`,
 `bind-typed-data` or `ctl leave | set-return | rotate-signer` print: a `Bind` or a `Leave`, and nothing else (the

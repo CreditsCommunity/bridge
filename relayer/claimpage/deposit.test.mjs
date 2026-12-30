@@ -838,7 +838,7 @@ test('the page warns and explains', () => {
   assert.match(text, /catches most typing errors, not all/);
   assert.doesNotMatch(text, /about half/);
   assert.match(text, /<details>/);
-  assert.doesNotMatch(text.split('<form')[0], /%|csUSDC from|swap fee/, 'the costs are figures beside the amount');
+  assert.doesNotMatch(text.split('<h1>')[1].split('<form')[0], /%|csUSDC from|swap fee/, 'the costs are figures beside the amount');
   assert.match(text, /members can vote other fees/);
   assert.doesNotMatch(text, /<details[^>]*\sopen/);
   assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));

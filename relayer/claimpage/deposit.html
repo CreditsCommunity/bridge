@@ -34,12 +34,8 @@ dd { margin: 0; overflow-wrap: anywhere; }
 <body>
 <main>
 <h1>Deposit USDC</h1>
-<p>Send native USDC on Polygon from your own wallet into the bridge vault and receive csUSDC on Credits. You pay the
-Polygon gas and the vault’s fee (both in POL).</p>
-<p>Use <strong>native USDC, not USDC.e</strong>. Credits takes a bridge fee of the larger of 0.05 csUSDC and 0.5 %.
-Of the rest, 2 % (at least 1 csUSDC from 10 csUSDC on, at most 20 csUSDC) buys CS for your address, to pay fees on
-Credits, with a swap fee of 0.1 %; what finds no CS for sale comes back as csUSDC. These are the standard fees: the
-members of the bridge can vote others, and this page cannot read them.</p>
+<p>Send USDC from Polygon and receive csUSDC on Credits, usually within a few minutes.
+Use <strong>native USDC, not USDC.e</strong>.</p>
 <p><a href="index.html">Claim USDC after a withdrawal</a></p>
 <noscript><p class="error">This page needs JavaScript.</p></noscript>
 <dl id="about"></dl>
@@ -47,10 +43,14 @@ members of the bridge can vote others, and this page cannot read them.</p>
 <form id="form">
 <label for="amount">Amount in USDC</label>
 <input id="amount" name="amount" inputmode="decimal" autocomplete="off" required>
+<div id="quote" hidden>
+<dl id="costs"></dl>
+<p>An estimate: the bridge’s members can vote other fees. If no CS is for sale, that part comes as csUSDC too.</p>
+</div>
 <label for="address">Your Credits address</label>
 <input id="address" name="address" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-<p>Copy the address from your Credits wallet. A <strong>wrong address cannot be undone</strong>: the csUSDC would be
-lost. A Credits address has no checksum: this page catches most typing errors, not all.</p>
+<p>Copy it from your Credits wallet and check it: a <strong>wrong address cannot be undone</strong>. This page catches
+most typing errors, not all.</p>
 <details>
 <summary>Highest price per CS (optional)</summary>
 <label for="price">Highest price per CS, in csUSDC (empty: no limit)</label>
@@ -65,6 +65,10 @@ lost. A Credits address has no checksum: this page catches most typing errors, n
 
 <section id="result" hidden aria-label="Review of the deposit">
 <dl id="details"></dl>
+<details>
+<summary>Technical details</summary>
+<dl id="more"></dl>
+</details>
 <p><label><input id="mine" type="checkbox">This is my address on Credits</label></p>
 <button id="send" type="button" disabled>Deposit</button>
 </section>

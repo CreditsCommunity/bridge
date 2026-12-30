@@ -515,6 +515,46 @@ test('an approval lower than the amount, edited in the wallet, stops the deposit
   assert.equal(w.sent.length, 1);
 });
 
+// the RPC answers the allowance of before the approval for `lag` reads after its receipt
+function lagging(w, lag) {
+  let left = 0;
+  const seen = { reads: 0 };
+  seen.request = async (args) => {
+    const out = await w.request(args);
+    if (args.method === 'eth_getTransactionReceipt' && w.sent.length === 1) left = lag;
+    if (args.method === 'eth_call' && args.params[0].to.toLowerCase() === TOKEN
+      && usdc.parseTransaction(args.params[0]).name === 'allowance' && w.sent.length === 1) {
+      seen.reads++;
+      if (left > 0) {
+        left--;
+        return usdc.encodeFunctionResult('allowance', [0n]);
+      }
+    }
+    return out;
+  };
+  return seen;
+}
+
+test('an allowance that lags behind the approval’s receipt is read again, five times in all', async () => {
+  const w = world();
+  const review = await load(w);
+  const rpc = lagging(w, 4);
+  assert.equal((await send(w, review, { request: rpc.request })).status, 'deposited');
+  assert.equal(rpc.reads, 5);
+  const late = world();
+  const short = await load(late);
+  const slow = lagging(late, 5);
+  await assert.rejects(send(late, short, { request: slow.request }), /approval does not cover/);
+  assert.equal(slow.reads, 5);
+  assert.equal(late.sent.length, 1);
+});
+
+test('both transactions name their chain', async () => {
+  const w = world();
+  await send(w, await load(w));
+  assert.deepEqual(w.sent.map((tx) => tx.chainId), ['0x13882', '0x13882']);
+});
+
 test('rejected at step 1 or 2: nothing more is sent, and it is said', async () => {
   const one = world({ rejectAt: 1 });
   await assert.rejects(send(one, await load(one)), /rejected.*nothing was sent/i);
@@ -858,6 +898,112 @@ test('a second Review while a deposit is being sent does not stop it', async () 
   assert.match(p.ids.sent.textContent, /Deposit 41/);
 });
 
+const fields = (p) => ['amount', 'address', 'price'].map((id) => p.ids[id].disabled);
+const off = [true, true, true];
+const open = [false, false, false];
+
+test('no field can be edited while the wallet may still pay what was reviewed', async () => {
+  for (const over of [{}, { rejectAt: 1 }, { rejectAt: 2 }, { sendError: new Error('gone') }, { status: { 1: '0x0' } },
+    { allowance: AMOUNT, noReceipt: false, status: { 1: '0x0' } }]) {
+    const p = await boot({ w: world(over) });
+    await p.review();
+    p.tick();
+    assert.deepEqual(fields(p), open);
+    const seen = [];
+    const inner = p.w.request;
+    p.w.request = (args) => {
+      if (args.method === 'eth_sendTransaction') seen.push(fields(p));
+      return inner(args);
+    };
+    const click = p.ids.send.listeners.click();
+    assert.deepEqual(fields(p), off, 'from the click');
+    await click;
+    assert.ok(seen.length >= 1);
+    for (const state of seen) assert.deepEqual(state, off);
+    if (!Object.keys(over).length) assert.equal(seen.length, 2);
+    assert.deepEqual(fields(p), open, JSON.stringify(Object.keys(over)));
+  }
+});
+
+const REJECT = /request may still be open in your wallet: reject it there/i;
+
+test('an account or chain change under a send is said, and never covers a hash or a result', async () => {
+  for (const change of [(p) => p.on.accountsChanged([OTHER]), (p) => p.on.accountsChanged([]),
+    (p) => p.on.chainChanged('0x1')]) {
+    for (const step of [1, 2]) {
+      const p = await boot();
+      await p.review();
+      p.tick();
+      let said;
+      p.w.onSend = (n) => {
+        if (n !== step) return;
+        change(p);
+        said = p.ids.status.textContent;
+      };
+      await p.ids.send.listeners.click();
+      assert.match(said, REJECT, `step ${step}`);
+      if (step === 2) {
+        assert.match(p.ids.sent.textContent, /Deposit 41/);
+        assert.doesNotMatch(p.ids.status.textContent, REJECT);
+      }
+    }
+  }
+  // once the deposit's hash is there, nothing is open in the wallet
+  const p = await boot({ w: world({ allowance: AMOUNT }) });
+  await p.review();
+  p.tick();
+  let seen;
+  p.w.onReceipt = () => {
+    p.on.accountsChanged([OTHER]);
+    seen = [p.ids.status.textContent, p.ids.sent.textContent];
+  };
+  await p.ids.send.listeners.click();
+  assert.doesNotMatch(seen[0], REJECT);
+  assert.ok(seen[1].includes(HASH(1)));
+});
+
+const UPPER = '0x' + 'F1'.repeat(20);
+
+test('an accountsChanged that names the account in use changes nothing', async () => {
+  const p = await boot();
+  await p.review();
+  p.tick();
+  for (const list of [[FROM], [UPPER], [UPPER, OTHER]]) p.on.accountsChanged(list);
+  assert.equal(p.ids.result.hidden, false);
+  assert.equal(p.ids.send.disabled, false);
+  p.w.onSend = () => p.on.accountsChanged([UPPER]);
+  p.w.onReceipt = () => p.on.accountsChanged([FROM]);
+  await p.ids.send.listeners.click();
+  assert.equal(p.w.sent.length, 2);
+  assert.match(p.ids.sent.textContent, /Deposit 41/);
+  for (const list of [[OTHER], [], [OTHER, FROM]]) {
+    const q = await boot();
+    await q.review();
+    q.tick();
+    q.on.accountsChanged(list);
+    assert.equal(q.ids.result.hidden, true, JSON.stringify(list));
+    assert.equal(q.ids.send.disabled, true);
+  }
+});
+
+test('the account just being connected does not void its own review; another one does', async () => {
+  for (const [list, kept] of [[[FROM], true], [[UPPER], true], [[OTHER], false], [[], false]]) {
+    for (const when of ['before', 'after']) {
+      const p = await boot();
+      const inner = p.w.request;
+      p.w.request = async (args) => {
+        const out = await inner(args);
+        // the wallet's event comes before its answer to eth_requestAccounts, or just after it
+        if (args.method === 'eth_requestAccounts' && when === 'before') p.on.accountsChanged(list);
+        if (args.method === 'eth_getBalance' && when === 'after') p.on.accountsChanged(list);
+        return out;
+      };
+      await p.review();
+      assert.equal(p.ids.result.hidden, !kept, `${JSON.stringify(list)} ${when}`);
+    }
+  }
+});
+
 test('a late answer of an older review is dropped', async () => {
   const p = await boot();
   const late = p.review();
@@ -885,7 +1031,6 @@ test('an account change during the approval stops the deposit; one after the has
   };
   let waiting;
   after.w.onReceipt = () => {
-    after.ids.amount.listeners.input();
     waiting = after.ids.sent.textContent;
   };
   await after.ids.send.listeners.click();

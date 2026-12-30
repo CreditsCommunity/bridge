@@ -107,7 +107,8 @@ export function readDepositConfig(get) {
 
 // a plain decimal of at most 6 decimals in millionths, or null
 function millionths(text) {
-  const m = typeof text === 'string' && text.length <= 32 && /^([0-9]+)(?:\.([0-9]{1,6}))?$/.exec(text.trim());
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  const m = trimmed.length <= 32 && /^([0-9]+)(?:\.([0-9]{1,6}))?$/.exec(trimmed);
   return m ? BigInt(m[1]) * PPM + BigInt((m[2] ?? '').padEnd(6, '0')) : null;
 }
 

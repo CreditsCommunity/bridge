@@ -46,15 +46,15 @@ members of the bridge can vote others, and this page cannot read them.</p>
 
 <form id="form">
 <label for="amount">Amount in USDC</label>
-<input id="amount" name="amount" inputmode="decimal" autocomplete="off" maxlength="32" required>
+<input id="amount" name="amount" inputmode="decimal" autocomplete="off" required>
 <label for="address">Your Credits address</label>
-<input id="address" name="address" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="44" required>
+<input id="address" name="address" autocomplete="off" autocapitalize="off" spellcheck="false" required>
 <p>Copy the address from your Credits wallet. A <strong>wrong address cannot be undone</strong>: the csUSDC would be
 lost. A Credits address has no checksum, so this page catches only about half of the typing errors.</p>
 <details>
 <summary>Highest price per CS (optional)</summary>
 <label for="price">Highest price per CS, in csUSDC (empty: no limit)</label>
-<input id="price" name="price" inputmode="decimal" autocomplete="off" maxlength="32">
+<input id="price" name="price" inputmode="decimal" autocomplete="off">
 </details>
 <button id="review" type="submit" disabled>Review</button>
 </form>

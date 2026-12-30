@@ -693,6 +693,22 @@ test('the page warns and explains', () => {
   }
 });
 
+test('no field of the page can cut what is pasted', async () => {
+  assert.doesNotMatch(html, /maxlength/i);
+  // what is pasted whole is judged whole: spaces around it go, anything more is refused
+  assert.equal(parseCreditsAddress(` \t\n ${USER}  \n`, config), hexOf(USER_KEY));
+  for (const long of [USER + 'A', 'A' + USER + USER, `${USER} ${USER}`, USER.repeat(100)]) {
+    assert.throws(() => parseCreditsAddress(long, config), /not a Credits address/);
+  }
+  assert.equal(parseAmount(' '.repeat(40) + '25.5' + ' '.repeat(40)), 25_500_000n);
+  assert.equal(parsePrice(' '.repeat(40) + '0.03 '), 30_000n);
+  assert.throws(() => parseAmount('1'.repeat(33)), /amount/i);
+  const p = await boot();
+  await p.review('100', `${' '.repeat(5)}${USER}A`);
+  assert.match(p.ids.status.textContent, /not a Credits address/);
+  assert.equal(p.ids.result.hidden, true);
+});
+
 test('the two pages link to each other', () => {
   assert.match(read('./index.html'), /href="deposit\.html"/);
   assert.match(html, /href="(index\.html|\.\/)"/);

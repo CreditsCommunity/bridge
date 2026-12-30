@@ -51,7 +51,7 @@ type claimRun struct {
 }
 
 // MigrationClaimsStep sends to the vault the signed kind 1 claims not yet on it, from migrationTime (spec 8.10): before
-// it the vault pays the fallback at once. The gas is not refunded, so each relayer makes one attempt per claim, and
+// it the vault pays the fallback at once. A refund of the gas is not counted on, so each relayer makes one attempt per claim, and
 // another only if it is certain that nothing was sent.
 //
 // It also takes off the unpaid list the claims the vault has paid, of either kind and whatever else holds the

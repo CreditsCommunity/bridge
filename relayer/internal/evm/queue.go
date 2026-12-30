@@ -25,7 +25,7 @@ type QueueCall struct {
 	From, Count uint64
 }
 
-// QueuePayer is a Submitter that pays the vault's queue. The vault does not refund it.
+// QueuePayer is a Submitter that pays the vault's queue. The vault refunds it within limits.
 type QueuePayer interface {
 	// SimulateQueued is an eth_call of the call from the submitter on the latest state: how many entries it would pay,
 	// the least any source says. A call the vault reverts is ErrReverted.

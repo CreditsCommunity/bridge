@@ -37,7 +37,7 @@ import {RevertingSubmitter} from "../mocks/RevertingSubmitter.sol";
 contract VaultHandler is VaultTestBase {
     uint256 internal constant NR = 10; // relayer pool R1..R10, each with two keys (pkOf, altPkOf)
     uint256 internal constant T0 = 1_000 hours;
-    uint256 internal constant POOL0 = 20 ether;
+    uint256 internal constant POOL0 = 25.3 ether; // just above half the target, the reserve of I20
 
     struct W {
         uint256 amount;
@@ -115,6 +115,10 @@ contract VaultHandler is VaultTestBase {
     address internal _stranger;
     bool internal _ctxPaused;
     bool internal _ctxFull;
+    bool internal _ctxWithdrawal; // the refunded call is a claim or a queue walk, not a signed update
+    uint256 internal _ctxPayments; // 1 for a claim; for a walk, the queued entries it paid
+    bool internal _ctxClaim;
+    uint256 internal _gTarget = 50 ether;
 
     // ------------------------------------------------------------- stats
     mapping(bytes32 => uint256) public calls;
@@ -208,6 +212,9 @@ contract VaultHandler is VaultTestBase {
         _ctxRefunds = 0;
         _ctxRefundedOk = 0;
         _ctxQueuedPaidId = 0;
+        _ctxWithdrawal = false;
+        _ctxClaim = false;
+        _ctxPayments = 0;
         _;
         _processLogs();
         _checkDelayed();
@@ -305,8 +312,11 @@ contract VaultHandler is VaultTestBase {
             c.fallbackTo = w.user;
         }
         bytes[] memory sigs = _sigsBy(VaultHashes.hash(c), _pick(signerMask, vault.threshold(), withWhitelist));
+        _asRelayer(wSeed >> 128);
+        _ctxClaim = true;
         try vault.claim(c, sigs) returns (IUsdcVault.ClaimOutcome o) {
             _ok("claim");
+            _ctxCallOk = true;
             if (w.submitted) {
                 violationPayout = true;
                 _violate("withdrawal accepted twice");
@@ -320,6 +330,7 @@ contract VaultHandler is VaultTestBase {
         } catch (bytes memory err) {
             claimErrors[bytes4(err)]++;
         }
+        vm.txGasPrice(0);
     }
 
     /// @notice A burn above DELAY_THRESHOLD and its claim, which no majority of the whitelist signed: it waits 24 hours.
@@ -362,9 +373,25 @@ contract VaultHandler is VaultTestBase {
             if (u > now_ && u != type(uint64).max) events_["walkOnLockedHead"]++;
         }
         uint256 from = _delayedAt.length > 0 && seed % 2 == 0 ? _delayedAt[(seed >> 8) % _delayedAt.length] : head;
+        _asRelayer(seed >> 128);
         try vault.executeQueuedFrom(from, 1 + (seed >> 64) % 32) {
             _ok("walk");
+            _ctxCallOk = true;
         } catch {}
+        vm.txGasPrice(0);
+    }
+
+    /// @dev One time in two the next vault call of this step is sent by the Polygon wallet of a current relayer, at a
+    ///      random gas price: a claim or a walk then refunded (spec 6.3 gas pool).
+    function _asRelayer(uint256 seed) internal {
+        if (seed % 2 != 0) return;
+        address[] memory cur = vault.signers();
+        address wallet = evmWalletOfR(_rByAddr[cur[(seed >> 8) % cur.length]]);
+        _ctxSender = wallet;
+        _ctxEligible = _eligible(wallet);
+        _ctxWithdrawal = true;
+        vm.txGasPrice(_bound(seed >> 16, 1 gwei, 2_000 gwei));
+        vm.prank(wallet);
     }
 
     /// @dev After every call: when a delayed entry is first seen paid, its 24 hours have passed.
@@ -689,6 +716,7 @@ contract VaultHandler is VaultTestBase {
         try vault.setGasParams(g, sigs) {
             _ok("gasParams");
             (_gMaxPerTx, _gPerHour) = (g.maxRefundPerTx, g.maxRefundPerHour);
+            _gTarget = g.gasPoolTarget;
         } catch {}
     }
 
@@ -737,11 +765,19 @@ contract VaultHandler is VaultTestBase {
         uint256 hour = now_ / 1 hours;
         uint256 used = (hour == _gRefundHour ? _gRefundInHour : 0) - _ctxRefundedOk;
         uint256 poolBefore = ghostPolIn - (ghostRefunded - _ctxRefundedOk);
-        bool expect = _ctxCallOk && _ctxEligible && poolBefore > 0 && _gPerHour > used && _gMaxPerTx > 0;
+        // a withdrawal's refund stops at half the target and at half the hourly limit, and pays nothing for a walk
+        // that paid no entry; a signed update's may use all of both
+        (uint256 floor, uint256 perHour) = _ctxWithdrawal ? (_gTarget / 2, _gPerHour / 2) : (0, _gPerHour);
+        bool expect = _ctxCallOk && _ctxEligible && poolBefore > floor && perHour > used && _gMaxPerTx > 0
+            && (!_ctxWithdrawal || _payments() > 0);
         if (expect != (_ctxRefunds > 0)) {
             violationRefund = true;
             _violate(expect ? "eligible sender not refunded" : "non-eligible sender refunded");
         }
+    }
+
+    function _payments() internal view returns (uint256) {
+        return _ctxClaim ? 1 : _ctxPayments;
     }
 
     /// @notice A whitelist from a subset of the current signers, signed by every founder in the set plus other
@@ -829,6 +865,7 @@ contract VaultHandler is VaultTestBase {
             } else if (t0 == IUsdcVault.QueuedClaimPaid.selector) {
                 events_["QueuedClaimPaid"]++;
                 _ctxQueuedPaidId = uint64(uint256(l.topics[2])) + 1;
+                _ctxPayments++;
             } else if (t0 == IUsdcVault.QueuedClaimFailed.selector) {
                 events_["QueuedClaimFailed"]++;
             } else if (t0 == IUsdcVault.MigratedToTarget.selector) {
@@ -889,6 +926,17 @@ contract VaultHandler is VaultTestBase {
         if (amount > maxRefundSeen) maxRefundSeen = amount;
         uint256 hour = now_ / 1 hours;
         if (hour != _gRefundHour) (_gRefundHour, _gRefundInHour) = (hour, 0);
+        if (_ctxWithdrawal) {
+            events_["RefundedWithdrawal"]++;
+            if (amount > _payments() * 0.1 ether || _gRefundInHour + amount > _gPerHour / 2) {
+                violationRefund = true;
+                _violate("withdrawal refund above 0.1 POL a payment or half the hourly limit");
+            }
+            if (ghostPolIn - ghostRefunded < _gTarget / 2 + amount) {
+                violationRefund = true;
+                _violate("withdrawal refund below half the target");
+            }
+        }
         if (to == _stranger) {
             violationRefund = true;
             _violate("stranger refunded");

@@ -44,7 +44,11 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows, votes, epoch, release, operator, faults, faults-chain, recovery, network, network-smoke]
+        options: ['', flows, votes, epoch, release, operator, faults, faults-chain, recovery, network, network-smoke, network-live]
+        default: ''
+      wallet_ref:
+        description: With network-live, run the live test of CreditsCommunity/wallet at this ref instead of live_check.sh
+        type: string
         default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
@@ -96,7 +100,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.e2e_fresh_executor }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.wallet_ref }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}-${{ inputs.e2e_readers }}-${{ inputs.e2e_fresh_executor }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
   cancel-in-progress: true
 
 permissions:
@@ -553,10 +557,24 @@ jobs:
           node-ref: community-v4.2.532-community.20.5.2
           hook: relayer/e2e/credits_hook.py
 
+      # for live.sh: a test network is run from this build, not built where it runs
+      - name: Node binary and its sha256
+        run: |
+          mkdir -p "$RUNNER_TEMP/node-testnet"
+          cp node/build/client/node "$RUNNER_TEMP/node-testnet/node"
+          cd "$RUNNER_TEMP/node-testnet" && sha256sum node | tee node.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: credits-node-testnet
+          path: ${{ runner.temp }}/node-testnet
+          retention-days: 30
+
   # three suites, each with a network of its own: one does not fit 75 minutes
   e2e-network:
     name: End-to-end ${{ matrix.suite }} on five real nodes
     needs: e2e-network-node
+    if: inputs.e2e != 'network-live'
     concurrency:
       group: e2e-network-${{ github.ref }}-${{ matrix.suite }}
     runs-on: ubuntu-24.04
@@ -675,6 +693,141 @@ jobs:
             /tmp/testnet-run/fund.log
             /tmp/testnet-run/n*/node.log
             /tmp/testnet-run/n*/executor.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # the private network that stays up (live.sh), held 10 minutes: the commands on it, its footprint, and nothing left
+  e2e-network-live:
+    name: A test network that stays up (live.sh)
+    needs: e2e-network-node
+    if: inputs.e2e == 'network-live'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.wallet_ref && 150 || 75 }}
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      LIVE_DIR: /tmp/credits-live
+      E2E_LIVE_HOURS: ${{ inputs.wallet_ref && '1.5' || '0.1667' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (its test network scripts)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        working-directory: node
+        run: git submodule update --init -- third-party/thrift-interface-definitions
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: credits-node-testnet
+          path: ${{ runner.temp }}/node-testnet
+
+      - name: Executors of the node's release
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler and Python packages
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+          python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: "$GITHUB_WORKSPACE/contracts/evm/scripts/install-libs.sh"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Start
+        timeout-minutes: 45
+        run: |
+          chmod +x "$RUNNER_TEMP/node-testnet/node"
+          NODE_BIN="$RUNNER_TEMP/node-testnet/node" HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            relayer/e2e/live.sh start
+
+      - name: Status, fund, deposit, claim, orders and stop
+        if: inputs.wallet_ref == ''
+        timeout-minutes: 12
+        run: relayer/e2e/live_check.sh
+
+      # the node wallet's own test: it wants a network on which nobody has traded yet
+      - uses: actions/checkout@v4
+        if: inputs.wallet_ref != ''
+        with:
+          repository: CreditsCommunity/wallet
+          ref: ${{ inputs.wallet_ref }}
+          path: wallet
+          submodules: true
+
+      - uses: actions/setup-go@v5
+        if: inputs.wallet_ref != ''
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: wallet/go.sum
+
+      - name: The node wallet's live test
+        if: inputs.wallet_ref != ''
+        timeout-minutes: 65
+        working-directory: wallet
+        run: |
+          git log -1 --format='wallet %H'
+          go generate ./thrift
+          export CREDITS_WALLET_BRIDGE_LIVE="$LIVE_DIR/live.json" CREDITS_WALLET_BRIDGE_LIVE_SH="$GITHUB_WORKSPACE/relayer/e2e/live.sh"
+          export CREDITS_WALLET_BRIDGE_TESTNET_FILE="$LIVE_DIR/wallet-testnet.json"
+          go test -tags bridge_testnet -count=1 -timeout 60m -v -run '^TestBridgeLive$' ./cmd/credits-wallet 2>&1 | tee "$RUNNER_TEMP/wallet.log"
+          grep -q -- '--- PASS: TestBridgeLive ' "$RUNNER_TEMP/wallet.log" # not skipped
+          { echo '### What each wallet action cost'; echo '```'; grep COST "$RUNNER_TEMP/wallet.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop, and no process of it left
+        if: always()
+        run: |
+          relayer/e2e/live.sh stop
+          left=$(for p in /proc/[0-9]*; do
+            if tr '\0' '\n' 2>/dev/null < "$p/environ" | grep -qx "E2E_LIVE_DIR=$LIVE_DIR"; then echo "${p#/proc/}"; fi
+          done)
+          names=$(pgrep -af 'cs\.testnet\.node=|build/client/node|anvil|ci/testnet/|relayer-e2e|bin/relayer run|relayer-executor' || true)
+          echo "marked: $left"
+          echo "by name: $names"
+          ss -ltnup
+          test -z "$left"
+          test -z "$names"
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-network-live
+          path: |
+            /tmp/credits-live/run.log
+            /tmp/credits-live/net/e2e.json
+            /tmp/credits-live/net/e2e/logs
+            /tmp/credits-live/net/e2e/summary.txt
+            /tmp/credits-live/net/tokens.log
+            /tmp/credits-live/net/fund.log
+            /tmp/credits-live/net/n*/node.log
+            /tmp/credits-live/net/n*/executor.log
           retention-days: 7
           if-no-files-found: ignore
 

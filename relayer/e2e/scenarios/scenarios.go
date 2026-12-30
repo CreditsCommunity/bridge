@@ -82,6 +82,8 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return stressOutage(env), nil
 	case "network":
 		return networkSuite(env), nil
+	case "network-live":
+		return networkLive(env), nil
 	case "network-faults":
 		return networkFaults(env), nil
 	case "network-false-claim":

@@ -747,6 +747,50 @@ last block shows a chain that started from 0. Two things differ from the harness
 block is older than the run, so the harness sends the founders' `BootstrapConditions` with their keys (the relayers
 withhold theirs; `activateBootstrap` is theirs).
 
+### A test network that stays up
+
+Test networks only: every key in it is public, and nothing in it may hold value.
+
+`relayer/e2e/live.sh start` runs five real Credits nodes, the ten contracts, three relayers and an Anvil "Polygon" on
+one Linux machine, and returns once the network can trade (some 20 minutes). It stays up for `E2E_LIVE_HOURS` (default
+8, at most 72; in a GitHub job 1.5 is 90 minutes, after the time `start` takes) or until `live.sh stop`. From any
+folder:
+
+| Command | What it does |
+| --- | --- |
+| `live.sh status` | The nodes' heads, the relayers, the pause state, the offers and the hours left. Exit 0 only while the network can trade. |
+| `live.sh fund PUBLIC_KEY [CS]` | Sends test CS to a wallet (default: 3 csUSDC worth at the day's reference price, and 10 CS). |
+| `live.sh deposit PUBLIC_KEY AMOUNT` | Mints test USDC and deposits it. AMOUNT is what the vault takes, before the bridge's fee. Returns when the csUSDC are credited and the deposit's conversion into CS is over (at most 8 minutes); prints what the conversion spent, what came back and the CS to collect. |
+| `live.sh claim WITHDRAWAL_ID` | Collects a withdrawal on Anvil. No key of the receiver is needed: another account sends it. |
+| `live.sh orders` | Places a few sell orders. Exchange's book is empty after `start`, so until then a deposit's conversion buys nothing. |
+| `live.sh stop` | Ends every process it started. |
+
+The network leaves one withdrawal to be claimed (`test_withdrawal` of `live.json`).
+
+`start` needs the node built with `CREDITS_TESTNET=ON` (artifact `credits-node-testnet` of a run of `relayer.yml` with
+`e2e=network-live`), a checkout of CreditsCommunity/node at the same release with
+`third-party/thrift-interface-definitions`, the community executor with a JDK 11, and go, thrift 0.19.0, forge (with
+the contract libraries installed), anvil, node 20, a C compiler and python3 with thriftpy2, base58 and pynacl. Take the
+artifact: do not build the node on a machine that serves something else.
+
+```sh
+NODE_BIN=$HOME/credits-node/node CREDITS_NODE=$HOME/node-checkout HARNESS_JAR=$HOME/executor/contract-executor.jar \
+  HARNESS_JDK=$HOME/jdk-11 relayer/e2e/live.sh start
+```
+
+Everything listens on loopback. The directory (`LIVE_DIR`, default `~/credits-live`) holds `live.json` (network uuid,
+nodes, contracts, vault, USDC, Anvil, claim page) and `wallet-testnet.json`, the file a wallet built with the tag
+`bridge_testnet` reads through `CREDITS_WALLET_BRIDGE_TESTNET_FILE`. From a laptop, or a phone with an ssh client,
+forward node 1, its diagnostic API, Anvil and the claim page, on the same port numbers:
+
+```sh
+ssh -N -L 9090:127.0.0.1:9090 -L 9401:127.0.0.1:9401 -L 8545:127.0.0.1:8545 -L 8640:127.0.0.1:8640 user@server
+```
+
+The claim page is then `http://127.0.0.1:8640/claim/`; the same port serves the relayers' files. In the browser's
+Polygon wallet add a network with RPC `http://127.0.0.1:8545` and chain id 31337. The other four nodes are on
+9102-9105, with diagnostic APIs on 9402-9405.
+
 ## Publishing and peers
 
 `internal/publish` writes the relayer's public files, serves them, and reads those of its peers. This is the

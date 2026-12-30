@@ -30,6 +30,9 @@ func main() {
 }
 
 func command(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "live" {
+		return liveCommand(ctx, args[1:], out)
+	}
 	fl := flag.NewFlagSet("relayer-e2e", flag.ContinueOnError)
 	mode := fl.String("mode", "harness", "harness or network")
 	work := fl.String("work", "", "work directory (new or empty)")

@@ -12,3 +12,11 @@ func TestHookEndsItsOwnRun(t *testing.T) {
 		t.Fatalf("%v:\n%s", err, out)
 	}
 }
+
+// deploy10.py outlives the node's limit of 30 s for an idle connection, however long a contract takes to build.
+func TestDeployerSurvivesALongBuild(t *testing.T) {
+	out, err := exec.Command("python3", "-B", "../test_deploy10.py").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v:\n%s", err, out)
+	}
+}

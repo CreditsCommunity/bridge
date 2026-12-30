@@ -133,14 +133,21 @@ def check_test_chain(host, port):
 
 class Deployer:
     def __init__(self, host, port, key, commit, out):
+        self.api, self.general = deploy_tx.thrift()
+        self.host, self.port, self.client = host, port, None
+        self.connect()
+        self.address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        self.key, self.pk, self.commit, self.out = key, bytes(key.verify_key), commit, out
+
+    def connect(self):
+        """A new connection: a node ends one that is idle for 30 s, and a build can take longer."""
         from thriftpy2.protocol import TBinaryProtocolFactory
         from thriftpy2.rpc import make_client
         from thriftpy2.transport import TBufferedTransportFactory
-        self.api, self.general = deploy_tx.thrift()
-        self.client = make_client(self.api.API, host=host, port=port, proto_factory=TBinaryProtocolFactory(),
+        if self.client:
+            self.client.close()
+        self.client = make_client(self.api.API, host=self.host, port=self.port, proto_factory=TBinaryProtocolFactory(),
                                   trans_factory=TBufferedTransportFactory(), timeout=150_000)
-        self.address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-        self.key, self.pk, self.commit, self.out = key, bytes(key.verify_key), commit, out
 
     def build(self, name, consts):
         """(classes, pointer, token standard) of the deploy build of name."""
@@ -165,6 +172,7 @@ class Deployer:
         """Build, deploy and verify contract name; its base58 address."""
         import base58
         classes, pointer, standard = self.build(name, consts)
+        self.connect()
         for attempt in range(1, ATTEMPTS + 1):
             address, inner, status = self.send(name, classes, pointer, standard)
             if status.message != FAILED_DEPLOY or attempt == ATTEMPTS:
